@@ -10,18 +10,23 @@ console app, and a plain command-line tool.
 
 ## What it does
 
+- **Discovers & browses endlessly** across **Movies**, **TV Shows**, and **Anime**
+  (via keyless IMDb, TVMaze, YTS, and AniList feeds) with genre chips, sort
+  controls, and dedicated full-page **Trending** grids.
 - **Searches** movies, TV shows and anime across public indexers (YTS, EZTV,
   Nyaa, animetosho, The Pirate Bay and a Torrentio sidecar).
-- **Ranks** the results by seeders and quality so you can pick the best one
-  in seconds.
-- **Downloads** the chosen release via a local Transmission daemon (the
-  actual download engine — Onyx never stores your data itself).
-- **Imports** finished downloads into a clean folder layout named in the
-  Sonarr/Radarr style, so Plex/Jellyfin recognise the files without manual
-  matching.
+- **Ranks & profiles downloads** by seeders, resolution (`Any`, `2160p`, `1080p`,
+  `720p`), quality score, or smallest size — including **Download All** with a
+  Download Profile modal that prefers season packs and falls back to individual
+  missing episodes automatically.
+- **Downloads** chosen releases via a local Transmission daemon (the actual
+  download engine — Onyx never stores your data itself).
+- **Imports & manages your NAS library fast** with non-blocking startup sync, an
+  in-memory library snapshot cache, free disk-space telemetry, Sonarr/Radarr
+  naming, and manual **Fix Match** for existing disk folders.
 - **Adds English subtitles** next to each movie/episode by default.
-- **Monitors** TV shows you care about and downloads new episodes as they
-  air (optional).
+- **Monitors** TV shows and anime series you care about and downloads new
+  episodes as they air (optional).
 - **Seeds** downloads for a configurable time/ratio before removing them,
   or keeps them until you tell it to stop.
 
@@ -48,16 +53,20 @@ run.bat web
 ./run.sh web
 ```
 
-The dashboard opens in your browser automatically — and if Transmission isn't already running, Onyx starts it for you. If it doesn't open, go to **http://localhost:3698**. The first time you log in you will use the default credentials `admin` / `1234` — the app will ask you to change them immediately, and it will not let you use the dashboard until you have.
+The dashboard opens in your browser automatically — and if Transmission isn't already running, Onyx starts it for you. If it doesn't open, go to **http://localhost:3698**. The first time you log in you will use the default credentials `admin` / `1234` (also printed in the startup logs until changed) — the app will ask you to create a new account immediately, and it will not let you use the dashboard until you have.
+
+If you ever forget your login later, click **Forgot account?** on the login screen to print single-use temporary credentials in the Onyx server / ZimaOS container logs; signing in with them prompts you to set a new username and password.
 
 From there:
 
-1. **Discover** — browse what's popular right now, or use **Search** to look
-   for a specific movie or show.
-2. Pick a release and hit download.
+1. **Discover / Movies / TV / Anime** — browse trending rails (`View all` opens a
+   full endless-scroll Trending page), explore by genre and sort order, or use
+   **Search** (`Ctrl+K`) to look for a specific title.
+2. Pick a release — or click **Download All** on TV/Anime series to pick a
+   resolution/seeders profile and queue all missing seasons or episodes.
 3. Watch progress in **Queue**.
-4. Once the download finishes, it appears in **Library**, named and foldered
-   for your media server.
+4. Once downloaded, items appear in **Library** (with disk-space status and
+   **Fix Match** if an existing folder needs manual metadata matching).
 
 ## Using the console
 
@@ -103,9 +112,10 @@ downloads/
                                                        <...>.en.srt
 ```
 
-Files in `.incomplete/` subfolders are never treated as library. If two files
-with the same name exist, identical ones are skipped and different ones get a
-`.1` / `.2` suffix.
+Files in `.incomplete/` subfolders are never treated as library. Anime series are
+imported directly into `tv-shows/` and anime films into `movies/` (no separate
+`anime/` folder is created). If two files with the same name exist, identical
+ones are skipped and different ones get a `.1` / `.2` suffix.
 
 ## Configuration
 
@@ -125,8 +135,10 @@ multi-arch image (`ghcr.io/rik-rut/onyx:latest`), so ZimaOS can import it
 directly without cloning the repository: Settings → App Store → *Import from
 compose file* → select `docker-compose.yml`. The app appears as **Onyx Media
 Discovery & Downloader**, exposing the web dashboard on port 3698 plus the
-Transmission ports (9091, 51413 tcp/udp). After a new release is published,
-re-import or update the app in ZimaOS to pull the latest image.
+Transmission ports (9091, 51413 tcp/udp). Initial default credentials
+(`admin` / `1234`) and any **Forgot account?** recovery credentials are printed
+directly to the container logs in ZimaOS. After a new release is published,
+pull/update the app in ZimaOS to fetch the latest image.
 
 The compose file:
 
@@ -169,10 +181,15 @@ x-casaos:
   architectures:
     - amd64
     - arm64
-  version: "0.1.3"
+  version: "0.1.4"
 ```
 
 ## Troubleshooting
+
+- **Forgot account / locked out** — click **Forgot account?** on the login
+  page and check the Onyx console or ZimaOS container logs for the
+  `[ACCOUNT RECOVERY]` block; sign in with those single-use credentials to
+  create a new account.
 
 - **Dashboard won't open / port busy** — something else is already using port
   3698; find it with `netstat -ano | grep :3698` and stop it, or change the
