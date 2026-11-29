@@ -7,9 +7,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from arr.auth import AuthStore
+from arr.auth import DEFAULT_PASSWORD, DEFAULT_USERNAME, AuthStore
 from arr.config.settings import Config, default_config_path
 from arr.log import get_logger
+from arr.web.library_cache import get_library_cache
 from arr.web.routes.auth import has_valid_session
 from arr.web.routes.auth import router as auth_router
 from arr.web.routes.config import router as config_router
@@ -56,8 +57,18 @@ def _dist_file(name: str) -> Path | None:
 
 
 FAVICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
-    '<text y=".9em" font-size="90">🎬</text>'
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Onyx">'
+    "<defs>"
+    '<linearGradient id="onyx-grad" x1="0%" y1="0%" x2="100%" y2="0%">'
+    '<stop offset="0%" stop-color="#ffffff"/>'
+    '<stop offset="50%" stop-color="#e2e8f0"/>'
+    '<stop offset="100%" stop-color="#818cf8"/>'
+    "</linearGradient>"
+    "</defs>"
+    '<rect width="100" height="100" rx="20" fill="#090d16"/>'
+    '<text x="52" y="58.5" text-anchor="middle" fill="url(#onyx-grad)" '
+    "font-family=\"system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif\" "
+    'font-size="24" font-weight="900" letter-spacing="4">ONYX</text>'
     "</svg>"
 )
 
@@ -72,18 +83,25 @@ async def lifespan(app: FastAPI):
     auth_store.load()
     if auth_store.must_change_credentials:
         logger.warning(
-            "Default web credentials admin / 1234 are in use - change them after the first login"
+            "Default web credentials admin / 1234 are in use — "
+            f"Username: {DEFAULT_USERNAME} | Password: {DEFAULT_PASSWORD} "
+            "(change them after the first login)"
         )
 
+    cache = app.state.library_cache
+
     async def _startup_maintenance() -> None:
-        """R2.3/R3.1: normalise downloads/ and index the disk library on startup."""
+        """R2.3/R3.1: normalise downloads/ and index the disk library in the background."""
+        cache.set_syncing(True)
         try:
             from arr.pipeline import cleanup_duplicate_folders, sync_disk_library
 
             removed = await asyncio.to_thread(cleanup_duplicate_folders, cfg)
             if removed:
                 logger.info(f"Startup cleanup removed {removed} duplicate folder(s)")
-            stats = await asyncio.to_thread(sync_disk_library, cfg)
+            stats = await asyncio.to_thread(sync_disk_library, cfg, skip_cleanup=True)
+            await asyncio.to_thread(cache.refresh, cfg, sync_stats=stats)
+            cache.mark_synced()
             logger.info(
                 "Startup library scan: "
                 f"{stats.get('movies', 0)} movie(s), {stats.get('shows', 0)} show(s), "
@@ -92,8 +110,11 @@ async def lifespan(app: FastAPI):
             )
         except Exception as e:
             logger.warning(f"Startup library maintenance failed: {e}")
+        finally:
+            cache.set_syncing(False)
 
-    await _startup_maintenance()
+    cache.set_syncing(True)
+    startup_task = asyncio.create_task(_startup_maintenance())
 
     async def _poller() -> None:
         await asyncio.sleep(1.0)
@@ -107,16 +128,19 @@ async def lifespan(app: FastAPI):
                     _sync_rpc_state,
                 )
 
-                def _run_sync_tasks() -> None:
+                def _run_sync_tasks() -> int:
                     db = _db(cfg)
                     try:
                         _sync_rpc_state(cfg, db)
-                        _poll_and_import(cfg, db)
+                        imported_count = _poll_and_import(cfg, db)
                         _apply_seeding_policy(cfg, db)
+                        return imported_count
                     finally:
                         db.close()
 
-                await asyncio.to_thread(_run_sync_tasks)
+                imported_count = await asyncio.to_thread(_run_sync_tasks)
+                if imported_count:
+                    await asyncio.to_thread(cache.refresh, cfg)
                 db = _db(cfg)
                 try:
                     await _promote_queued(cfg, db)
@@ -135,11 +159,12 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop_event.set()
-        poller_task.cancel()
-        try:
-            await poller_task
-        except (asyncio.CancelledError, Exception):
-            pass
+        for task in (startup_task, poller_task):
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         # Release the shared TPB browser (design D1: one browser per
         # process, closed on shutdown).
         from arr.indexers.browser import close_browser_session
@@ -151,6 +176,7 @@ def create_app(cfg: Config, auth_path: Path | str | None = None) -> FastAPI:
     """Create and configure the FastAPI web application instance."""
     app = FastAPI(title="Onyx Web Dashboard", version="0.1.0", lifespan=lifespan)
     app.state.cfg = cfg
+    app.state.library_cache = get_library_cache(cfg)
     app.state.auth = AuthStore(
         auth_path
         if auth_path is not None
@@ -167,7 +193,11 @@ def create_app(cfg: Config, auth_path: Path | str | None = None) -> FastAPI:
         document, static assets, and /favicon.ico stay open so the login
         page can render. The WebSocket is checked in its own handler."""
         path = request.url.path
-        if path.startswith("/api/") and path not in ("/api/auth/login", "/api/auth/status"):
+        if path.startswith("/api/") and path not in (
+            "/api/auth/login",
+            "/api/auth/status",
+            "/api/auth/forgot",
+        ):
             if not has_valid_session(request.cookies):
                 return JSONResponse({"detail": "authentication required"}, status_code=401)
         return await call_next(request)

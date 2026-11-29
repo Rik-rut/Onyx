@@ -35,23 +35,45 @@ def _imdb_like(value: Any) -> str | None:
 
 
 def annotate_availability(
-    cfg: Any, items: list[dict[str, Any]], media_type: str
+    cfg: Any,
+    items: list[dict[str, Any]],
+    media_type: str,
+    snapshot: Any = None,
 ) -> list[dict[str, Any]]:
     """Attach `in_library` / `library_status` to search or discover results (R3.2)."""
+    if snapshot is None:
+        from arr.web.library_cache import get_library_cache
+
+        snapshot = get_library_cache(cfg).get_snapshot()
+
     out: list[dict[str, Any]] = []
     for item in items:
         enriched = dict(item)
         title = str(item.get("title") or item.get("name") or "")
-        tmdb_id = item.get("id") if media_type == "tv" else None
+        alt = str(item.get("romaji_title") or "")
+        alt_titles = (alt,) if alt and alt != title else ()
+        item_kind = str(item.get("media_type") or media_type)
+        tmdb_id = item.get("id") if item_kind == "tv" else item.get("tmdb_id")
+        imdb_id = _imdb_like(item.get("imdb_id")) or _imdb_like(item.get("id"))
         try:
-            avail = check_media_availability(
-                cfg,
-                media_type=media_type,
-                title=title,
-                year=item.get("year"),
-                imdb_id=_imdb_like(item.get("imdb_id")) or _imdb_like(item.get("id")),
-                tmdb_id=int(tmdb_id) if isinstance(tmdb_id, int) else None,
-            )
+            if snapshot is not None:
+                avail = snapshot.availability(
+                    media_type=item_kind,
+                    title=title,
+                    year=item.get("year"),
+                    imdb_id=imdb_id,
+                    tmdb_id=int(tmdb_id) if isinstance(tmdb_id, int) else None,
+                    alt_titles=alt_titles,
+                )
+            else:
+                avail = check_media_availability(
+                    cfg,
+                    media_type=item_kind,
+                    title=title,
+                    year=item.get("year"),
+                    imdb_id=imdb_id,
+                    tmdb_id=int(tmdb_id) if isinstance(tmdb_id, int) else None,
+                )
         except Exception as e:
             logger.debug(f"Availability check failed for '{title}': {e}")
             avail = {}
@@ -257,12 +279,19 @@ async def get_movie_releases(
     title: str = FastQuery(..., min_length=1),
     year: OptionalInt = None,
     imdb_id: OptionalText = None,
+    alt_title: OptionalText = None,
 ) -> list[dict[str, Any]]:
     cfg = request.app.state.cfg
     logger.info(f"Searching movie releases: '{title}' (year={year}, imdb_id={imdb_id})")
     try:
         releases, scored_list, _q = await search_candidates(
-            MediaType.MOVIE, title, cfg, year=year, imdb_id=imdb_id, title=title
+            MediaType.MOVIE,
+            title,
+            cfg,
+            year=year,
+            imdb_id=imdb_id,
+            title=title,
+            alt_title=alt_title,
         )
         scored_map = {s.release.infohash: s for s in scored_list}
         out = [_release_row(r, scored_map.get(r.infohash)) for r in releases]
@@ -280,6 +309,8 @@ async def get_tv_releases(
     season: OptionalInt = None,
     episode: OptionalInt = None,
     pack: bool = False,
+    anime: bool = False,
+    alt_title: OptionalText = None,
 ) -> list[dict[str, Any]]:
     cfg = request.app.state.cfg
     ep_str = (
@@ -287,7 +318,7 @@ async def get_tv_releases(
         if season is not None and episode is not None
         else (f"Season {season}" if season is not None else "all")
     )
-    logger.info(f"Searching TV releases: '{title}' ({ep_str}, pack={pack})")
+    logger.info(f"Searching TV releases: '{title}' ({ep_str}, pack={pack}, anime={anime})")
     try:
         releases, scored_list, _q = await search_candidates(
             MediaType.TV,
@@ -300,6 +331,8 @@ async def get_tv_releases(
             # A single-episode request never offers season packs (spec:
             # "episode Releases -> no packs"); a pack search wants packs only.
             exclude_packs=(episode is not None) and (not pack),
+            anime=anime,
+            alt_title=alt_title,
         )
         scored_map = {s.release.infohash: s for s in scored_list}
         out = [_release_row(r, scored_map.get(r.infohash)) for r in releases]

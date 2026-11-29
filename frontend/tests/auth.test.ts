@@ -325,3 +325,33 @@ test('a 401 from an API call routes to /login and drops the session', async () =
   expect(currentPath()).toBe('/login');
   expect(authStatus()).toBe('unauthenticated');
 });
+
+test('Forgot account sends request to /api/auth/forgot and explains log recovery', async () => {
+  const rec = recordingFetch({
+    '/api/auth/status': statusBody(false, true),
+    '/api/auth/forgot': {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () =>
+        JSON.stringify({
+          status: 'sent',
+          expires_in_seconds: 900,
+          message: 'Temporary login credentials have been written to the Onyx server logs.',
+        }),
+    },
+  });
+  globalThis.fetch = rec.fetch;
+
+  const rendered = render(AppShell);
+  await shellReady();
+
+  const btn = rendered.container.querySelector('[data-testid="forgot-account-btn"]') as HTMLButtonElement;
+  expect(btn).toBeTruthy();
+  btn.click();
+
+  for (let i = 0; i < 12; i += 1) await null;
+  expect(rec.calls.some((c) => c.path === '/api/auth/forgot')).toBe(true);
+  const notice = rendered.container.querySelector('[data-testid="forgot-account-notice"]');
+  expect(notice?.textContent).toContain('server logs');
+});

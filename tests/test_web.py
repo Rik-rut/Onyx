@@ -718,6 +718,9 @@ def test_favicon(client: TestClient) -> None:
     assert resp.status_code == 200
     assert "image/svg+xml" in resp.headers.get("content-type", "")
     assert "<svg" in resp.text
+    assert "#090d16" in resp.text
+    assert "linearGradient" in resp.text
+    assert "ONYX" in resp.text
 
 
 def test_search_movies_annotated_with_library_status(client: TestClient, test_cfg: Config) -> None:
@@ -862,11 +865,18 @@ def test_api_discover_returns_rails_with_availability(
     tv = [{"imdb_id": "tt0903747", "title": "Breaking Bad", "year": 2008, "rating": 9.5}]
     with (
         patch("arr.metadata.imdb.ImdbClient.trending_movies", return_value=movies),
-        patch("arr.metadata.imdb.ImdbClient.top_rated_movies", return_value=movies),
         patch("arr.metadata.imdb.ImdbClient.trending_tv", return_value=tv),
         patch(
             "arr.metadata.tvmaze.TvmazeClient.search_tv_shows",
             return_value=[{"id": 3, "name": "Breaking Bad", "externals": {"imdb": "tt0903747"}}],
+        ),
+        patch(
+            "arr.metadata.anilist.AniListClient.trending",
+            return_value=(
+                [{"id": 154587, "anilist_id": 154587, "title": "Frieren", "year": 2023}],
+                1,
+                False,
+            ),
         ),
     ):
         resp = client.get("/api/discover")
@@ -876,9 +886,10 @@ def test_api_discover_returns_rails_with_availability(
     assert data["trending_movies"][0]["title"] == "Inception"
     assert data["trending_movies"][0]["in_library"] is True
     assert data["trending_movies"][0]["library_status"] == "available"
-    assert data["top_rated_movies"][0]["title"] == "Inception"
+    assert data["top_rated_movies"] == []
     assert data["trending_tv"][0]["title"] == "Breaking Bad"
     assert data["trending_tv"][0]["tmdb_id"] == 3
+    assert data["trending_anime"][0]["title"] == "Frieren"
     assert data["spotlight"]["title"] == "Inception"
     assert "Action" in data["genres"]
 
@@ -887,13 +898,14 @@ def test_api_discover_survives_offline_scrapers(client: TestClient) -> None:
     """Blocked scrapers must still render an empty-but-valid Discover page."""
     with (
         patch("arr.metadata.imdb.ImdbClient.trending_movies", return_value=[]),
-        patch("arr.metadata.imdb.ImdbClient.top_rated_movies", return_value=[]),
         patch("arr.metadata.imdb.ImdbClient.trending_tv", return_value=[]),
+        patch("arr.metadata.anilist.AniListClient.trending", return_value=([], 0, False)),
     ):
         resp = client.get("/api/discover")
     assert resp.status_code == 200
     data = resp.json()
     assert data["trending_movies"] == []
+    assert data["top_rated_movies"] == []
     assert data["spotlight"] is None
 
 
@@ -1160,6 +1172,38 @@ def test_web_startup_runs_library_maintenance(test_cfg: Config, tmp_path: Path) 
     assert "cleanup" in calls
     assert "sync" in calls
     assert pipeline is not None
+
+
+def test_web_startup_does_not_block_requests(test_cfg: Config, tmp_path: Path) -> None:
+    """Startup sync runs asynchronously so HTTP requests respond immediately."""
+    import threading
+    from unittest.mock import AsyncMock
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_sync(*_args, **_kwargs):
+        started.set()
+        release.wait(timeout=5.0)
+        return {"movies": 0, "shows": 0, "episodes": 0, "monitored": 0}
+
+    app = create_app(test_cfg, auth_path=tmp_path / "auth.toml")
+    with (
+        patch("arr.pipeline.cleanup_duplicate_folders", return_value=0),
+        patch("arr.pipeline.sync_disk_library", side_effect=slow_sync),
+        patch(
+            "arr.transmission.process.RpcClient.list_torrents",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        TestClient(app) as client,
+    ):
+        assert started.wait(timeout=1.5)
+        client.post("/api/auth/login", json={"username": "admin", "password": "1234"})
+        resp = client.get("/api/library")
+        assert resp.status_code == 200
+        assert resp.json()["syncing"] is True
+        release.set()
 
 
 def test_index_page_spa_theme_tokens(client: TestClient) -> None:

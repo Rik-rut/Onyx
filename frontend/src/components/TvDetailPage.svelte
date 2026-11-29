@@ -4,6 +4,8 @@
 <script lang="ts">
   import MediaRail from './MediaRail.svelte';
   import ReleaseDrawer from './ReleaseDrawer.svelte';
+  import DownloadProfileModal from './DownloadProfileModal.svelte';
+  import type { DownloadProfileChoice } from './DownloadProfileModal.svelte';
   import { ApiError, api, bestRelease, isDuplicateDownload, libraryBadgeLabel, libraryBadgeTone } from '../lib/api';
   import type { ReleaseItem, TvDetails } from '../lib/api';
   import { route } from '../lib/router.svelte';
@@ -16,6 +18,8 @@
     monitoredSeriesId: null as number | null,
     activeSeason: null as number | null,
     downloadingBest: false,
+    profileOpen: false,
+    downloadingAll: false,
     posterBroken: false,
   });
 
@@ -216,6 +220,53 @@
   const drawerRows = $derived((drawerState?.releases ?? []) as ReleaseItem[]);
   const currentEpisodes = $derived(episodeRows());
   const availableCount = $derived(currentEpisodes.filter((ep) => ep.available).length);
+  const profileSeasons = $derived(
+    seasons.map((season) => ({
+      season_number: Number(season.season_number),
+      episodes: season.episodes
+        .map((ep) => Number(ep.episode_number ?? 0))
+        .filter((num) => num > 0),
+    })),
+  );
+
+  async function confirmDownloadAll(choice: DownloadProfileChoice): Promise<void> {
+    const show = page.details;
+    if (!show || page.downloadingAll) return;
+    page.downloadingAll = true;
+    const chosenSeasons =
+      choice.scope === 'selected' && page.activeSeason !== null
+        ? profileSeasons.filter((s) => s.season_number === page.activeSeason)
+        : profileSeasons;
+    try {
+      const res = await api.downloadAll({
+        title: show.title,
+        tmdb_id: show.id,
+        imdb_id: show.imdb_id,
+        year: show.year,
+        anime: false,
+        seasons: chosenSeasons,
+        resolution: choice.resolution,
+        strategy: choice.strategy,
+        prefer_packs: choice.prefer_packs,
+      });
+      page.profileOpen = false;
+      const parts = [`Queued ${res.queued_count} release${res.queued_count === 1 ? '' : 's'}`];
+      if (res.skipped_existing > 0) parts.push(`${res.skipped_existing} already in library`);
+      if (res.not_found.length > 0) parts.push(`${res.not_found.length} unavailable`);
+      pushToast({
+        message: parts.join(' · '),
+        kind: res.queued_count > 0 ? 'success' : 'info',
+        ...(res.queued_count > 0 ? { actionLabel: 'Open queue', actionPath: '/queue' } : {}),
+      });
+    } catch (failure) {
+      pushToast({
+        message: `Download All failed: ${failure instanceof ApiError ? String(failure.detail) : String(failure)}`,
+        kind: 'error',
+      });
+    } finally {
+      page.downloadingAll = false;
+    }
+  }
 </script>
 
 <div class="flex flex-col gap-8" data-testid="tv-detail-page">
@@ -302,10 +353,20 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-3 pt-1" data-testid="monitor-control">
+            {#if profileSeasons.length > 0}
+              <button
+                class="inline-flex items-center gap-2 rounded-xl px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold shadow-lg shadow-indigo-950/60 transition-colors cursor-pointer"
+                type="button"
+                data-testid="download-all-btn"
+                onclick={() => (page.profileOpen = true)}
+              >
+                Download All
+              </button>
+            {/if}
             <button
               class="inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold transition-colors cursor-pointer {page.monitored
                 ? 'bg-emerald-500/15 hover:bg-rose-500/20 border border-emerald-500/40 hover:border-rose-500/40 text-emerald-300 hover:text-rose-200'
-                : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg shadow-indigo-950/60'}"
+                : 'bg-onyx-surface hover:bg-onyx-raised border border-onyx-border text-white'}"
               type="button"
               data-testid="monitor-toggle"
               onclick={toggleMonitor}
@@ -445,6 +506,16 @@
     {#if drawerState?.open}
       <ReleaseDrawer items={drawerRows} scope={'tv'} title={details?.title ?? 'Releases'} />
     {/if}
+
+    <DownloadProfileModal
+      open={page.profileOpen}
+      title={details.title}
+      seasons={profileSeasons}
+      selectedSeason={activeSeason}
+      busy={page.downloadingAll}
+      onClose={() => (page.profileOpen = false)}
+      onConfirm={confirmDownloadAll}
+    />
 
     {#if details.similar.length > 0}
       <MediaRail title="More Like This" items={details.similar} kind={'tv'} />

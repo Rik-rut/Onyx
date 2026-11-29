@@ -5,6 +5,14 @@
   import { api, ApiError } from '../lib/api';
   import type { SeriesRow } from '../lib/api';
   import { movies, shows } from '../lib/stores/library.svelte';
+  import {
+    errorText as monitoredError,
+    isLoaded as monitoredLoaded,
+    refresh as refreshMonitored,
+    refreshIfStale as refreshMonitoredIfStale,
+    removeLocal as removeMonitoredLocal,
+    series as monitoredSeries,
+  } from '../lib/stores/monitored.svelte';
   import { navigate } from '../lib/router.svelte';
   import { askConfirmation, pushToast } from '../lib/stores/ui.svelte';
 
@@ -26,44 +34,20 @@
   }
 
   const box = $state({
-    loading: null as null | Promise<void>,
-    abandoned: false,
-    loaded: false,
-    series: [] as SeriesRow[],
-    error: null as string | null,
     actionError: null as string | null,
     brokenPosters: {} as Record<number, boolean>,
   });
 
-  $effect(() => ensureLoaded());
-
-  function ensureLoaded(): void {
-    if (box.loading === null && !box.loaded && !box.abandoned) {
-      box.loading = load();
-    }
-  }
+  $effect(() => {
+    void refreshMonitoredIfStale(60_000);
+  });
 
   function failureText(failure: unknown): string {
     return failure instanceof ApiError ? failure.detail : String(failure);
   }
 
-  async function load(): Promise<void> {
-    try {
-      box.series = await api.series();
-      box.loaded = true;
-      box.error = null;
-      box.abandoned = false;
-    } catch (failure) {
-      box.error = failureText(failure);
-      box.abandoned = true;
-    }
-    box.loading = null;
-  }
-
   function retry(): void {
-    box.abandoned = false;
-    box.loading = null;
-    ensureLoaded();
+    void refreshMonitored().catch(() => void 0);
   }
 
   function posterFor(row: SeriesRow): string {
@@ -117,12 +101,12 @@
       return;
     }
     box.actionError = null;
-    box.series = box.series.filter((item) => item.id !== row.id);
+    removeMonitoredLocal(row.id);
     pushToast({ message: `Stopped monitoring ${row.title}`, kind: 'info' });
   }
 
   function cardRows(): CardRow[] {
-    return box.series.map((row) => {
+    return monitoredSeries().map((row) => {
       const imported = Math.max(0, Number(row.imported_episodes) || 0);
       const total = Math.max(0, Number(row.total_episodes) || 0);
       return {
@@ -161,10 +145,7 @@
     <button
       type="button"
       class="rounded-xl px-4 py-2 bg-onyx-surface hover:bg-onyx-raised border border-onyx-border text-xs font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer"
-      onclick={() => {
-        box.loaded = false;
-        retry();
-      }}
+      onclick={() => retry()}
     >
       Refresh
     </button>
@@ -180,7 +161,7 @@
     </div>
   {/if}
 
-  {#if box.error && !box.loaded}
+  {#if monitoredError() && !monitoredLoaded()}
     <div
       class="rounded-2xl p-6 bg-onyx-surface border border-amber-700/40 flex flex-wrap items-center justify-between gap-4"
       data-testid="monitored-error"
@@ -189,7 +170,7 @@
     >
       <div class="space-y-1">
         <p class="text-sm font-semibold text-amber-300">Could not load monitored series</p>
-        <p class="text-xs text-slate-400" data-testid="monitored-error-message">{box.error}</p>
+        <p class="text-xs text-slate-400" data-testid="monitored-error-message">{monitoredError()}</p>
       </div>
       <button
         class="rounded-xl px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
@@ -200,7 +181,7 @@
         Retry now
       </button>
     </div>
-  {:else if !box.loaded}
+  {:else if !monitoredLoaded()}
     <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 sm:gap-5" data-testid="monitored-loading" aria-live="polite">
       <span class="sr-only">Loading monitored shows…</span>
       {#each [0, 1, 2, 3, 4] as _}

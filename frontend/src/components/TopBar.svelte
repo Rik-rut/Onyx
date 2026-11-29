@@ -7,18 +7,30 @@
 
   const labels: Record<string, string> = {
     discover: 'Discover',
+    trending: 'Trending',
     movies: 'Movies',
     tv: 'TV Shows',
+    anime: 'Anime',
     search: 'Search',
     movie: 'Movie details',
     tvshow: 'TV details',
+    animedetail: 'Anime details',
     library: 'Library',
     monitored: 'Monitored',
     queue: 'Queue',
     settings: 'Settings',
   };
 
-  const viewLabel = $derived(route() ? labels[route()?.view ?? 'discover'] : 'Not Found');
+  const viewLabel = $derived.by(() => {
+    const current = route();
+    if (!current) return 'Not Found';
+    if (current.view === 'trending') {
+      if (current.params.category === 'tv') return 'Trending TV Shows';
+      if (current.params.category === 'anime') return 'Trending Anime';
+      return 'Trending Movies';
+    }
+    return labels[current.view] ?? 'Discover';
+  });
   const live = $derived(wsConnected());
 </script>
 

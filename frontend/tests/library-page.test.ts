@@ -5,7 +5,7 @@ import LibraryPage from '../src/components/LibraryPage.svelte';
 import { currentPath, navigate, route } from '../src/lib/router.svelte';
 import { formatBytes, libraryBadgeLabel } from '../src/lib/api';
 import { answerConfirmation, confirmation } from '../src/lib/stores/ui.svelte';
-import { isCached, libraryCount, seededTitles } from '../src/lib/stores/library.svelte';
+import { invalidate, isCached, libraryCount, seededTitles } from '../src/lib/stores/library.svelte';
 
 declare const globalThis: {
   fetch: (path: string, options?: Record<string, unknown>) => {
@@ -96,6 +96,8 @@ function libraryBody() {
       },
     ],
     sync: {},
+    syncing: false,
+    storage: { free_bytes: 500_000_000_000, total_bytes: 1_000_000_000_000 },
   };
 }
 
@@ -107,6 +109,9 @@ globalThis.fetch = (path: string, options?: Record<string, unknown>) => {
   bodies.push(JSON.parse(String(options?.body ?? '{}')) as Record<string, unknown>);
   const [bare] = path.split('?');
   if (bare === '/api/library') return respond(libraryBody());
+  if (bare === '/api/search/movies') {
+    return respond([{ id: 'tt999', imdb_id: 'tt999', title: 'Matched Special', year: 2022, poster: '' }]);
+  }
   if (bare.startsWith('/api/library/')) return respond({ status: 'ok' });
   if (bare === '/api/queue/import') return respond({ status: 'queued' });
   throw new Error(`unmocked path ${bare}`);
@@ -187,18 +192,20 @@ test('filter pills and the sort selector reshape the cached rows', async () => {
 });
 
 test('Rescan Library re-runs the disk scan rather than the queue import', async () => {
+  invalidate();
   navigate('/library');
   calls = [];
   const rendered = render(LibraryPage);
   await settle(() => isCached() && calls.includes('/api/library'), 24);
-  const before = calls.filter((path) => path === '/api/library').length;
+  const beforeRescan = calls.filter((path) => path === '/api/library?rescan=true').length;
 
   rendered.container.querySelector('[data-testid="rescan-library"]').click();
-  await settle(() => calls.filter((path) => path === '/api/library').length > before, 24);
+  await settle(() => calls.filter((path) => path === '/api/library?rescan=true').length > beforeRescan, 24);
   await flush();
-  expect(calls.filter((path) => path === '/api/library').length).toBe(before + 1);
+  expect(calls.filter((path) => path === '/api/library?rescan=true').length).toBe(beforeRescan + 1);
   expect(calls).not.toContain('/api/queue/import');
   expect(rendered.container.querySelector('[data-testid="library-count"]').textContent).toBe('4 titles');
+  expect(rendered.container.querySelector('[data-testid="library-storage"]')?.textContent).toContain('free');
 });
 
 test('card clicks navigate while action buttons stay isolated and delete is confirmed', async () => {
@@ -286,8 +293,10 @@ test('card clicks navigate while action buttons stay isolated and delete is conf
 });
 
 test('the search box filters the library grid locally without extra backend calls', async () => {
+  invalidate();
   navigate('/library?q=heat');
   calls = [];
+  bodies = [];
   const rendered = render(LibraryPage);
   await settle(() => isCached() && libraryCount() === 4, 24);
   await flush();
@@ -310,12 +319,24 @@ test('the search box filters the library grid locally without extra backend call
   flushSync();
   expect(rowTitles(container).length).toBe(4);
 
-  // Unmatched disk entries still match as plain, non-linked cards.
+  // Unmatched disk entries still match as plain, non-linked cards and support Fix Match.
   navigate('/library?q=special');
   await flush();
   expect(rowTitles(container)).toEqual(['Disk Only Special']);
   expect(findRow(container, 'Disk Only Special').querySelector('[data-testid="library-title-plain"]').textContent).toBe('Disk Only Special');
   expect(findRow(container, 'Disk Only Special').querySelector('[data-testid="library-link"]')).toBeNull();
+
+  // Fix Match modal opens, searches, and posts /api/library/match.
+  findRow(container, 'Disk Only Special').querySelector('[data-testid="fix-match"]').click();
+  await settle(() => container.querySelector('[data-testid="fix-match-candidate"]') !== null, 24);
+  expect(container.querySelector('[data-testid="fix-match-modal"]')).toBeTruthy();
+  (container.querySelector('[data-testid="fix-match-candidate"]') as HTMLElement).click();
+  await settle(() => calls.includes('/api/library/match'), 24);
+  expect(bodies[calls.indexOf('/api/library/match')]).toMatchObject({
+    kind: 'movie',
+    name: 'disk only special.mkv',
+    external_id: 'tt999',
+  });
 
   navigate('/library');
   globalThis.fetch = realFetch;

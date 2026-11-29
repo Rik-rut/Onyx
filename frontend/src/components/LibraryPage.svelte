@@ -7,13 +7,16 @@
   import { askConfirmation, pushToast } from '../lib/stores/ui.svelte';
   import {
     isCached,
+    isSyncing,
     libraryCount,
     movies,
     refresh,
+    refreshIfStale,
     seededTitles,
     shows,
+    storageInfo,
   } from '../lib/stores/library.svelte';
-  import type { LibraryMovie, LibraryShow } from '../lib/api';
+  import type { LibraryMovie, LibraryShow, MediaItem } from '../lib/api';
 
   type FilterKey = 'all' | 'movies' | 'tv' | 'seeding';
   type SortKey = 'title' | 'year' | 'size';
@@ -99,9 +102,21 @@
     brokenPosters: {} as Record<string, boolean>,
   });
 
+  const matchModal = $state({
+    row: null as LibraryRow | null,
+    query: '',
+    searching: false,
+    saving: false,
+    results: [] as MediaItem[],
+    error: null as string | null,
+  });
+
+  const syncing = $derived(isSyncing());
+  const storage = $derived(storageInfo());
+
   $effect(() => {
     if (pageState.pending === null) {
-      pageState.pending = refresh().then(
+      pageState.pending = refreshIfStale(60_000).then(
         () => void (pageState.failed = false),
         () => void (pageState.failed = true),
       );
@@ -170,7 +185,7 @@
     if (pageState.scanning) return;
     pageState.scanning = true;
     try {
-      await refresh();
+      await refresh(true);
       pageState.failed = false;
       pushToast({ message: `Library rescanned (${libraryCount()} titles)`, kind: 'success' });
     } catch (failure) {
@@ -181,6 +196,69 @@
       });
     } finally {
       pageState.scanning = false;
+    }
+  }
+
+  async function searchMatchCandidates(): Promise<void> {
+    const row = matchModal.row;
+    const q = matchModal.query.trim();
+    if (!row || !q || matchModal.searching) return;
+    matchModal.searching = true;
+    matchModal.error = null;
+    try {
+      matchModal.results =
+        row.kind === 'movie' ? await api.searchMovies(q) : await api.searchTv(q);
+    } catch (failure) {
+      matchModal.error = failure instanceof ApiError ? failure.detail : String(failure);
+      matchModal.results = [];
+    } finally {
+      matchModal.searching = false;
+    }
+  }
+
+  function openFixMatch(row: LibraryRow, event: MouseEvent): void {
+    event.stopPropagation();
+    matchModal.row = row;
+    matchModal.query = row.title;
+    matchModal.results = [];
+    matchModal.error = null;
+    void searchMatchCandidates();
+  }
+
+  function closeFixMatch(): void {
+    matchModal.row = null;
+    matchModal.results = [];
+    matchModal.error = null;
+  }
+
+  async function applyFixMatch(candidate: MediaItem): Promise<void> {
+    const row = matchModal.row;
+    if (!row || matchModal.saving) return;
+    const extId =
+      row.kind === 'movie'
+        ? String(candidate.imdb_id ?? candidate.id ?? '')
+        : String(candidate.tmdb_id ?? candidate.id ?? '');
+    if (!extId) return;
+    matchModal.saving = true;
+    try {
+      await api.matchLibrary({
+        kind: row.kind,
+        name: row.name,
+        external_id: extId,
+        title: candidate.title ?? candidate.name ?? row.title,
+        year: candidate.year ?? row.year,
+        poster: candidate.poster ?? null,
+      });
+      await refresh(false);
+      pushToast({
+        message: `Matched "${row.title}" to ${candidate.title ?? candidate.name}`,
+        kind: 'success',
+      });
+      closeFixMatch();
+    } catch (failure) {
+      matchModal.error = failure instanceof ApiError ? failure.detail : String(failure);
+    } finally {
+      matchModal.saving = false;
     }
   }
 
@@ -233,11 +311,28 @@
     data-testid="library-header"
   >
     <div>
-      <h1 class="text-2xl font-black text-white tracking-tight">Media Library</h1>
-      <div class="mt-1.5 flex items-center gap-3 text-xs">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <h1 class="text-2xl font-black text-white tracking-tight">Media Library</h1>
+        {#if syncing}
+          <span
+            class="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 border border-indigo-400/30 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-300"
+            data-testid="library-syncing"
+          >
+            <span class="w-2 h-2 rounded-full bg-indigo-400 animate-pulse" aria-hidden="true"></span>
+            Syncing library…
+          </span>
+        {/if}
+      </div>
+      <div class="mt-1.5 flex flex-wrap items-center gap-3 text-xs">
         <span class="font-semibold text-slate-200 font-mono" data-testid="library-count">{libraryCount()} titles</span>
         <span class="text-slate-600">•</span>
         <span class="text-sky-300 font-mono" data-testid="library-seeded">{seededTitles()} seeded</span>
+        {#if storage && storage.total_bytes > 0}
+          <span class="text-slate-600">•</span>
+          <span class="text-emerald-300 font-mono" data-testid="library-storage">
+            {formatBytes(storage.free_bytes)} free
+          </span>
+        {/if}
       </div>
     </div>
 
@@ -437,6 +532,12 @@
               >Stop seeding</button>
             {/if}
             <button
+              class="flex-1 rounded-lg px-2 py-1.5 bg-onyx-raised hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer"
+              type="button"
+              data-testid="fix-match"
+              onclick={openFixMatch.bind(null, row)}
+            >Fix Match</button>
+            <button
               class="flex-1 rounded-lg px-2 py-1.5 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
               type="button"
               data-testid="delete-library"
@@ -447,4 +548,92 @@
       </div>
     {/each}
   </section>
+
+  {#if matchModal.row}
+    <div
+      class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      data-testid="fix-match-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Fix match for ${matchModal.row.title}`}
+    >
+      <div class="w-full max-w-lg rounded-2xl bg-onyx-surface border border-onyx-border shadow-2xl overflow-hidden">
+        <div class="px-5 py-4 border-b border-onyx-border flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <h2 class="text-base font-bold text-white truncate">Fix Match</h2>
+            <p class="text-xs text-slate-400 truncate">{matchModal.row.name}</p>
+          </div>
+          <button
+            type="button"
+            class="w-8 h-8 rounded-lg bg-onyx-raised border border-onyx-border text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+            data-testid="fix-match-close"
+            onclick={closeFixMatch}
+          >
+            &times;
+          </button>
+        </div>
+
+        <div class="p-5 space-y-4">
+          <form
+            class="flex gap-2"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void searchMatchCandidates();
+            }}
+          >
+            <input
+              type="search"
+              bind:value={matchModal.query}
+              placeholder="Search title…"
+              data-testid="fix-match-input"
+              class="flex-1 rounded-xl px-3.5 py-2 bg-onyx-obsidian border border-onyx-border text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+            />
+            <button
+              type="submit"
+              disabled={matchModal.searching}
+              data-testid="fix-match-search"
+              class="rounded-xl px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+            >
+              {matchModal.searching ? 'Searching…' : 'Search'}
+            </button>
+          </form>
+
+          {#if matchModal.error}
+            <p class="text-xs text-rose-300">{matchModal.error}</p>
+          {/if}
+
+          <div class="max-h-72 overflow-y-auto divide-y divide-onyx-border/70 rounded-xl border border-onyx-border/70 bg-onyx-obsidian/50">
+            {#if matchModal.results.length === 0 && !matchModal.searching}
+              <p class="p-4 text-xs text-slate-400 text-center">No candidates found yet.</p>
+            {:else}
+              {#each matchModal.results as candidate (String(candidate.imdb_id ?? candidate.tmdb_id ?? candidate.id ?? candidate.title))}
+                <button
+                  type="button"
+                  disabled={matchModal.saving}
+                  data-testid="fix-match-candidate"
+                  class="w-full p-3 flex items-center gap-3 text-left hover:bg-white/[0.04] transition-colors cursor-pointer"
+                  onclick={() => void applyFixMatch(candidate)}
+                >
+                  <div class="w-10 h-14 rounded bg-onyx-raised overflow-hidden shrink-0">
+                    {#if candidate.poster}
+                      <img src={candidate.poster} alt="" class="w-full h-full object-cover" />
+                    {/if}
+                  </div>
+                  <div class="min-w-0 flex-1">
+                    <p class="text-sm font-semibold text-white truncate">
+                      {candidate.title ?? candidate.name}
+                    </p>
+                    <p class="text-xs text-slate-400 font-mono">
+                      {candidate.year ?? '—'} · {candidate.imdb_id ?? candidate.tmdb_id ?? candidate.id}
+                    </p>
+                  </div>
+                  <span class="text-xs font-semibold text-indigo-400">Select</span>
+                </button>
+              {/each}
+            {/if}
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>

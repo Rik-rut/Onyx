@@ -2,11 +2,14 @@
 // path, so client routes must round-trip through reloads and Back/Forward.
 export type RouteView =
   | 'discover'
+  | 'trending'
   | 'movies'
   | 'tv'
+  | 'anime'
   | 'search'
   | 'movie'
   | 'tvshow'
+  | 'animedetail'
   | 'library'
   | 'monitored'
   | 'queue'
@@ -19,12 +22,13 @@ export interface Match {
 }
 
 // Query parameters the SPA understands; anything else is dropped.
-const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre'];
+const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre', 'sort'];
 
 const STATIC_VIEWS: ReadonlyArray<[string, RouteView]> = [
   ['', 'discover'],
   ['/movies', 'movies'],
   ['/tv', 'tv'],
+  ['/anime', 'anime'],
   ['/search', 'search'],
   ['/library', 'library'],
   ['/monitored', 'monitored'],
@@ -54,13 +58,21 @@ export function resolve(path: string, query: string): Match | null {
   for (const [routePath, view] of STATIC_VIEWS) {
     if (bare === routePath) return { view, params: parseQuery(query) };
   }
-  // /movie/:imdbId and /tv/:showId detail routes.
-  const detail = /^\/(movie|tv)\/([^/?]+)$/.exec(normalized);
+  const trending = /^\/trending\/(movies|tv|anime)$/.exec(normalized);
+  if (trending) {
+    return {
+      view: 'trending',
+      params: { ...parseQuery(query), category: trending[1] },
+    };
+  }
+  // /movie/:imdbId, /tv/:showId, and /anime/:anilistId detail routes.
+  const detail = /^\/(movie|tv|anime)\/([^/?]+)$/.exec(normalized);
   if (!detail) return null;
   const [, kind, id] = detail;
-  const key = kind === 'movie' ? 'imdbId' : 'showId';
+  const key = kind === 'movie' ? 'imdbId' : kind === 'anime' ? 'anilistId' : 'showId';
+  const view: RouteView = kind === 'movie' ? 'movie' : kind === 'anime' ? 'animedetail' : 'tvshow';
   return {
-    view: kind === 'movie' ? 'movie' : 'tvshow',
+    view,
     params: { ...parseQuery(query), [key]: decodeURIComponent(id) },
   };
 }
@@ -68,11 +80,14 @@ export function resolve(path: string, query: string): Match | null {
 export function pathFor(view: RouteView, params: Record<string, string> = {}): string {
   const base: Record<RouteView, string> = {
     discover: '/',
+    trending: `/trending/${encodeURIComponent(params.category ?? 'movies')}`,
     movies: '/movies',
     tv: '/tv',
+    anime: '/anime',
     search: '/search',
     movie: `/movie/${encodeURIComponent(params.imdbId ?? '')}`,
     tvshow: `/tv/${encodeURIComponent(params.showId ?? '')}`,
+    animedetail: `/anime/${encodeURIComponent(params.anilistId ?? '')}`,
     library: '/library',
     monitored: '/monitored',
     queue: '/queue',

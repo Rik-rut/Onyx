@@ -26,6 +26,7 @@ logger = get_logger("posters")
 HIT_TTL_SECONDS = 30 * 24 * 3600
 MISS_TTL_SECONDS = 24 * 3600
 _LOCK = threading.Lock()
+_MEM_CACHE: dict[Path, tuple[float, dict[str, Any]]] = {}
 
 
 class PosterResolver:
@@ -35,6 +36,60 @@ class PosterResolver:
             library = Path(str(cfg.get("library_root", "downloads"))).resolve()
             cache_dir = library.parent / ".cache" / "arr" / "posters"
         self.cache_path = Path(cache_dir) / "posters.json"
+
+    @staticmethod
+    def _movie_keys(title: str, year: int | None, imdb_id: str | None) -> list[str]:
+        keys: list[str] = []
+        if imdb_id:
+            keys.append(f"movie:{imdb_id}")
+        keys.append(f"movie:{normalize_title(title)}:{year or ''}")
+        return keys
+
+    @staticmethod
+    def _show_keys(title: str, year: int | None, tmdb_id: int | None) -> list[str]:
+        keys: list[str] = []
+        if tmdb_id:
+            keys.append(f"tv:{int(tmdb_id)}")
+        keys.append(f"tv:{normalize_title(title)}:{year or ''}")
+        return keys
+
+    def peek_cached(
+        self,
+        kind: str,
+        title: str,
+        year: int | None,
+        external_id: str | int | None = None,
+    ) -> str | None:
+        """Return a fresh cached poster URL without making any network request."""
+        if kind == "movie":
+            keys = self._movie_keys(title, year, str(external_id) if external_id else None)
+        else:
+            tid = (
+                int(external_id)
+                if external_id is not None and str(external_id).isdigit()
+                else None
+            )
+            keys = self._show_keys(title, year, tid)
+        with _LOCK:
+            data = self._load()
+        now = time.time()
+        for key in keys:
+            entry = data.get(key)
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("url") or "")
+            if not url:
+                continue
+            if now - float(entry.get("at") or 0) <= HIT_TTL_SECONDS:
+                return url
+        return None
+
+    def set_cached(self, key: str, url: str) -> None:
+        """Persist a known poster URL directly into the disk and in-memory caches."""
+        with _LOCK:
+            data = self._load()
+            data[key] = {"url": url, "at": time.time()}
+            self._store(data)
 
     def movie_poster(self, title: str, year: int | None, imdb_id: str | None) -> str:
         if imdb_id:
@@ -87,11 +142,22 @@ class PosterResolver:
         return url
 
     def _load(self) -> dict[str, Any]:
+        resolved = self.cache_path.resolve()
+        try:
+            mtime = self.cache_path.stat().st_mtime
+        except OSError:
+            _MEM_CACHE.pop(resolved, None)
+            return {}
+        cached = _MEM_CACHE.get(resolved)
+        if cached is not None and cached[0] == mtime:
+            return dict(cached[1])
         try:
             data = json.loads(self.cache_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return data if isinstance(data, dict) else {}
+        parsed = data if isinstance(data, dict) else {}
+        _MEM_CACHE[resolved] = (mtime, parsed)
+        return dict(parsed)
 
     def _store(self, data: dict[str, Any]) -> None:
         try:
@@ -99,5 +165,10 @@ class PosterResolver:
             tmp = self.cache_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf-8")
             os.replace(tmp, self.cache_path)
+            try:
+                mtime = self.cache_path.stat().st_mtime
+            except OSError:
+                mtime = time.time()
+            _MEM_CACHE[self.cache_path.resolve()] = (mtime, dict(data))
         except OSError:
             pass

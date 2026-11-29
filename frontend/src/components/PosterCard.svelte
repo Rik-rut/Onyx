@@ -11,19 +11,29 @@
     fluid = false,
   }: {
     item: MediaItem;
-    kind: 'movie' | 'tv';
+    kind: 'movie' | 'tv' | 'anime';
     fluid?: boolean;
   } = $props();
 
   let imageBroken = $state(false);
 
-  const id = $derived(kind === 'movie' ? item.imdb_id ?? item.id : item.tmdb_id ?? item.id);
+  const id = $derived(
+    kind === 'movie'
+      ? (item.imdb_id ?? item.id)
+      : kind === 'anime'
+        ? (item.anilist_id ?? item.id)
+        : (item.tmdb_id ?? item.id),
+  );
   const clickable = $derived(id !== undefined && id !== '');
   const href = $derived(
     clickable
       ? pathFor(
-          kind === 'movie' ? 'movie' : 'tvshow',
-          kind === 'movie' ? { imdbId: String(id) } : { showId: String(id) },
+          kind === 'movie' ? 'movie' : kind === 'anime' ? 'animedetail' : 'tvshow',
+          kind === 'movie'
+            ? { imdbId: String(id) }
+            : kind === 'anime'
+              ? { anilistId: String(id) }
+              : { showId: String(id) },
         )
       : undefined,
   );

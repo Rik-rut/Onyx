@@ -2,12 +2,15 @@
      viewport while unauthenticated (no sidebar/top bar). -->
 <script lang="ts">
   import { navigate } from '../lib/router.svelte';
-  import { login, authMustChange } from '../lib/stores/auth.svelte';
+  import { forgotAccount, login } from '../lib/stores/auth.svelte';
 
   let username = '';
   let password = '';
   let error = '';
   let busy = false;
+  let forgotBusy = false;
+  let forgotNotice = '';
+  let forgotFailed = false;
 
   async function submit(): Promise<void> {
     if (busy) return;
@@ -23,6 +26,17 @@
     // AppShell's reactive state; land on the home view.
     navigate('/');
   }
+
+  async function requestRecovery(): Promise<void> {
+    if (forgotBusy) return;
+    forgotBusy = true;
+    forgotNotice = '';
+    forgotFailed = false;
+    const result = await forgotAccount();
+    forgotBusy = false;
+    forgotNotice = result.message;
+    forgotFailed = !result.ok;
+  }
 </script>
 
 <div class="min-h-screen w-full bg-onyx-obsidian text-onyx-text flex items-center justify-center px-4">
@@ -35,7 +49,9 @@
     data-testid="login-form"
   >
     <div class="space-y-1">
-      <div class="text-2xl font-bold tracking-tight">Onyx</div>
+      <div class="font-black text-2xl leading-none tracking-[0.3em] bg-gradient-to-r from-white via-slate-200 to-indigo-400 bg-clip-text text-transparent">
+        ONYX
+      </div>
       <p class="text-xs text-onyx-muted">Sign in to your media dashboard.</p>
     </div>
 
@@ -73,5 +89,29 @@
     >
       {busy ? 'Signing in…' : 'Sign in'}
     </button>
+
+    <div class="pt-1 flex justify-center">
+      <button
+        type="button"
+        disabled={forgotBusy}
+        data-testid="forgot-account-btn"
+        class="text-xs font-medium text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer disabled:opacity-50"
+        onclick={() => void requestRecovery()}
+      >
+        {forgotBusy ? 'Sending credentials to logs…' : 'Forgot account?'}
+      </button>
+    </div>
+
+    {#if forgotNotice}
+      <div
+        class="rounded-xl px-3.5 py-2.5 text-xs leading-relaxed border {forgotFailed
+          ? 'bg-red-950/30 border-red-800/60 text-red-300'
+          : 'bg-indigo-950/40 border-indigo-700/50 text-indigo-200'}"
+        data-testid="forgot-account-notice"
+        role="status"
+      >
+        {forgotNotice}
+      </div>
+    {/if}
   </form>
 </div>

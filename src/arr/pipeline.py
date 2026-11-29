@@ -174,6 +174,8 @@ async def search_candidates(
     title: str | None = None,
     season_pack: bool = False,
     exclude_packs: bool = False,
+    anime: bool = False,
+    alt_title: str | None = None,
 ) -> tuple[list[Release], list[Scored], Query]:
     q = Query(
         media_type=media_type,
@@ -186,11 +188,12 @@ async def search_candidates(
         title=title or query,
         season_pack=season_pack,
         exclude_packs=exclude_packs,
+        anime=anime,
     )
     # Metadata resolve (best effort) only if not already supplied
     try:
         if media_type == MediaType.MOVIE:
-            if not q.imdb_id and not q.year:
+            if not q.imdb_id and not q.year and not anime:
                 imdb = ImdbClient(cfg)
                 m = imdb.search_movie(query)
                 if m:
@@ -198,7 +201,7 @@ async def search_candidates(
                     q.title = m.get("title")
                     q.year = m.get("year")
         else:
-            if not q.tmdb_id and not q.imdb_id:
+            if not q.tmdb_id and not q.imdb_id and not anime:
                 tvm = TvmazeClient(cfg)
                 s = tvm.search_tv(query)
                 if s:
@@ -206,7 +209,7 @@ async def search_candidates(
                     q.title = s.get("name")
                     ext = s.get("externals") or {}
                     q.imdb_id = ext.get("imdb")
-                    q.anime = any(
+                    q.anime = q.anime or any(
                         str(g).strip().lower() == "anime"
                         for g in (s.get("genres") or [])
                     )
@@ -276,6 +279,9 @@ async def search_candidates(
         except Exception:
             pass  # numbering unknown -> legacy title-based behavior
 
+    if anime and q.episode is not None and q.anime_number_match is None:
+        q.anime_number_match = [q.episode]
+
     q.text = q.title or query
 
     releases = await _fan_out(q, cfg)
@@ -285,6 +291,33 @@ async def search_candidates(
     )
     scored = rank(releases, q, profile, cfg.values)
     accepted = [s.release for s in scored if s.rejected is None]
+
+    if (
+        not accepted
+        and alt_title
+        and alt_title.strip()
+        and alt_title.strip().lower() != (q.text or "").strip().lower()
+    ):
+        alt_q = Query(
+            media_type=q.media_type,
+            text=alt_title.strip(),
+            season=q.season,
+            episode=q.episode,
+            year=q.year,
+            imdb_id=q.imdb_id,
+            tmdb_id=q.tmdb_id,
+            title=alt_title.strip(),
+            season_pack=q.season_pack,
+            exclude_packs=q.exclude_packs,
+            anime=q.anime,
+            anime_number_match=q.anime_number_match,
+        )
+        alt_releases = await _fan_out(alt_q, cfg)
+        alt_scored = rank(alt_releases, alt_q, profile, cfg.values)
+        alt_accepted = [s.release for s in alt_scored if s.rejected is None]
+        if alt_accepted:
+            return alt_accepted, alt_scored, alt_q
+
     return accepted, scored, q
 
 
@@ -1889,7 +1922,9 @@ def _queued_tv(db: DB, title: str) -> list[dict]:
     return out
 
 
-def sync_disk_library(cfg: Config, db: DB | None = None) -> dict[str, int]:
+def sync_disk_library(
+    cfg: Config, db: DB | None = None, *, skip_cleanup: bool = False
+) -> dict[str, int]:
     """Index media already on disk and auto-monitor its TV shows (R3.1).
 
     Movies found in `downloads/movies` get an `imported` record (metadata resolved
@@ -1897,7 +1932,8 @@ def sync_disk_library(cfg: Config, db: DB | None = None) -> dict[str, int]:
     `monitored_series` with every on-disk episode marked `imported`, so missing
     and future episodes stay tracked.
     """
-    cleanup_duplicate_folders(cfg, db)
+    if not skip_cleanup:
+        cleanup_duplicate_folders(cfg, db)
     own_db = db is None
     local_db = _db(cfg) if db is None else db
     stats = {"movies": 0, "shows": 0, "episodes": 0, "monitored": 0}
@@ -1943,11 +1979,13 @@ def _record_covers_entry(rec: dict, entry: Path, media: Path | None) -> bool:
 
 
 def _sync_disk_movies(cfg: Config, db: DB) -> int:
+    from concurrent.futures import ThreadPoolExecutor
+
     movies_dir = _library_root(cfg) / "movies"
     if not movies_dir.is_dir():
         return 0
     records = [r for r in db.list_downloads() if str(r.get("media_type") or "") == "movie"]
-    added = 0
+    pending: list[tuple[Path, Path, str, int | None]] = []
     for entry in sorted(movies_dir.iterdir()):
         if entry.name.startswith("."):
             continue
@@ -1963,15 +2001,35 @@ def _sync_disk_movies(cfg: Config, db: DB) -> int:
             for r in records
         ):
             continue
-        imdb_id = None
+        pending.append((entry, media, title, year))
+
+    if not pending:
+        return 0
+
+    def _lookup_movie(item: tuple[Path, Path, str, int | None]) -> dict | None:
+        _entry, _media, title, _year = item
         try:
-            meta = ImdbClient(cfg).search_movie(title)
-            if meta:
-                imdb_id = meta.get("imdb_id") or meta.get("id")
-                title = meta.get("title") or title
-                year = meta.get("year") or year
+            return ImdbClient(cfg).search_movie(title)
         except Exception as e:
             logger.debug(f"IMDb lookup failed for '{title}': {e}")
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        metas = list(pool.map(_lookup_movie, pending))
+
+    added = 0
+    for (entry, media, title, year), meta in zip(pending, metas):
+        imdb_id = None
+        if meta:
+            imdb_id = meta.get("imdb_id") or meta.get("id")
+            title = meta.get("title") or title
+            year = meta.get("year") or year
+        if any(
+            _movie_matches(r.get("title"), r.get("year"), title, year)
+            or _record_covers_entry(r, entry, media)
+            for r in records
+        ):
+            continue
         infohash = _disk_infohash(entry)
         db.add_download(
             infohash,
@@ -1997,8 +2055,14 @@ def _sync_disk_movies(cfg: Config, db: DB) -> int:
 
 
 def _sync_disk_shows(cfg: Config, db: DB) -> tuple[int, int, int]:
+    from concurrent.futures import ThreadPoolExecutor
+
     shows = episodes = monitored = 0
-    for show_dir in _disk_shows(cfg):
+    disk_dirs = _disk_shows(cfg)
+    parsed: list[tuple[Path, str, int | None, dict | None]] = []
+    to_lookup: list[tuple[int, str]] = []
+
+    for show_dir in disk_dirs:
         title, year = _parse_title_year(show_dir.name)
         if not title or title == "Unknown":
             continue
@@ -2007,22 +2071,41 @@ def _sync_disk_shows(cfg: Config, db: DB) -> tuple[int, int, int]:
         if row is None and db.is_untracked(title):
             # The user stopped tracking this show; don't undo that on every scan.
             continue
+        idx = len(parsed)
+        parsed.append((show_dir, title, year, row))
         if row is None:
+            to_lookup.append((idx, title))
+
+    resolved_series: dict[int, Series | None] = {}
+    if to_lookup:
+
+        def _lookup_show(item: tuple[int, str]) -> tuple[int, Series | None]:
+            idx, title = item
             try:
                 client = TvmazeClient(cfg)
                 found = client.search_tv(title)
                 if found:
-                    series = client.full_series(int(found["id"]))
-                    db.add_monitored(
-                        series.tmdb_id, series.title, series.imdb_id, series.status, None
-                    )
-                    row = _find_monitored(db, series.title, series.tmdb_id)
-                    monitored += 1
-                    logger.info(
-                        f"Auto-monitoring '{series.title}' ({year}) found on disk"
-                    )
+                    return idx, client.full_series(int(found["id"]))
             except Exception as e:
                 logger.debug(f"TVMaze lookup failed for '{title}': {e}")
+            return idx, None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for idx, series in pool.map(_lookup_show, to_lookup):
+                resolved_series[idx] = series
+
+    for idx, (show_dir, title, year, row) in enumerate(parsed):
+        if row is None:
+            series = resolved_series.get(idx)
+            if series is not None:
+                db.add_monitored(
+                    series.tmdb_id, series.title, series.imdb_id, series.status, None
+                )
+                row = _find_monitored(db, series.title, series.tmdb_id)
+                monitored += 1
+                logger.info(
+                    f"Auto-monitoring '{series.title}' ({year}) found on disk"
+                )
         if row is None:
             continue
         tmdb_id = int(row.get("tmdb_id") or 0)

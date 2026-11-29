@@ -16,6 +16,19 @@ CREATE TABLE IF NOT EXISTS untracked_series (
 );
 """
 
+LIBRARY_MATCHES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS library_matches (
+    kind TEXT NOT NULL,
+    entry_name TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    title TEXT,
+    year INTEGER,
+    poster TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (kind, entry_name)
+);
+"""
+
 
 def normalize_title(title: object) -> str:
     """Comparable form of a title: lower case, punctuation and spacing collapsed."""
@@ -114,6 +127,7 @@ class DB:
                 if col not in cols:
                     self._conn.execute(f"ALTER TABLE downloads ADD COLUMN {col} {typ}")
             self._conn.execute(UNTRACKED_SCHEMA)
+            self._conn.execute(LIBRARY_MATCHES_SCHEMA)
             self._conn.commit()
         except sqlite3.OperationalError:
             pass
@@ -335,3 +349,44 @@ class DB:
                 "SELECT * FROM subtitles ORDER BY created_at DESC"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # library_matches
+    def upsert_library_match(
+        self,
+        kind: str,
+        entry_name: str,
+        external_id: str,
+        title: str | None = None,
+        year: int | None = None,
+        poster: str | None = None,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO library_matches "
+            "(kind, entry_name, external_id, title, year, poster, updated_at) "
+            "VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(kind, entry_name) DO UPDATE SET external_id=excluded.external_id, "
+            "title=excluded.title, year=excluded.year, poster=excluded.poster, "
+            "updated_at=excluded.updated_at",
+            (kind, entry_name, str(external_id), title, year, poster, time.time()),
+        )
+        self._conn.commit()
+
+    def get_library_match(self, kind: str, entry_name: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM library_matches WHERE kind=? AND entry_name=?",
+            (kind, entry_name),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_library_matches(self) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM library_matches ORDER BY updated_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_library_match(self, kind: str, entry_name: str) -> None:
+        self._conn.execute(
+            "DELETE FROM library_matches WHERE kind=? AND entry_name=?",
+            (kind, entry_name),
+        )
+        self._conn.commit()

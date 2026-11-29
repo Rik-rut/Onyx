@@ -11,14 +11,14 @@
 </script>
 
 <nav
-  class="lg:hidden fixed bottom-0 inset-x-0 z-40 flex items-center justify-around px-1 py-1.5 bg-onyx-surface/95 backdrop-blur-md border-t border-onyx-border shadow-2xl"
+  class="lg:hidden fixed bottom-0 inset-x-0 z-40 flex items-center justify-start sm:justify-around gap-1 overflow-x-auto no-scrollbar px-2 py-1.5 bg-onyx-surface/95 backdrop-blur-md border-t border-onyx-border shadow-2xl"
   aria-label="Mobile navigation"
   data-testid="mobile-nav"
 >
   {#each items as item (item.path)}
     {@const active = item.path === activePath}
     <button
-      class="relative flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 py-1 rounded-lg transition-colors cursor-pointer {active
+      class="relative flex flex-col items-center justify-center gap-0.5 shrink-0 min-w-[60px] flex-1 py-1 rounded-lg transition-colors cursor-pointer {active
         ? 'text-indigo-400'
         : 'text-slate-400 hover:text-slate-200'}"
       type="button"

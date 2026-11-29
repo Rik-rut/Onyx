@@ -1,6 +1,14 @@
 // Shared navigation table: the sidebar rail and the mobile bottom bar render
 // from this single source of truth so labels, paths, and icons never drift.
-export type NavIconKey = 'discover' | 'movies' | 'tv' | 'library' | 'monitored' | 'queue' | 'settings';
+export type NavIconKey =
+  | 'discover'
+  | 'movies'
+  | 'tv'
+  | 'anime'
+  | 'library'
+  | 'monitored'
+  | 'queue'
+  | 'settings';
 
 export interface NavItem {
   label: string;
@@ -21,6 +29,7 @@ export const NAV_SECTIONS: Array<{
       { label: 'Discover', shortLabel: 'Discover', path: '/', icon: 'discover' },
       { label: 'Movies', shortLabel: 'Movies', path: '/movies', icon: 'movies' },
       { label: 'TV Shows', shortLabel: 'TV', path: '/tv', icon: 'tv' },
+      { label: 'Anime', shortLabel: 'Anime', path: '/anime', icon: 'anime' },
     ],
   },
   {

@@ -66,17 +66,24 @@ async def auth_status(request: Request) -> JSONResponse:
 async def auth_login(body: Credentials, request: Request) -> JSONResponse:
     store = request.app.state.auth
     store.ensure_loaded()
-    if not store.verify(body.username, body.password):
+    authenticated, used_recovery = store.verify_login(body.username, body.password)
+    if not authenticated:
         return JSONResponse({"detail": "invalid username or password"}, status_code=401)
-    if store.must_change_credentials:
+    if used_recovery:
+        logger.warning(
+            "[ACCOUNT RECOVERY] Temporary recovery credentials accepted; "
+            "prompting user to create a new account."
+        )
+    elif store.must_change_credentials:
         # Never log the password or the hash; name the defaults only.
         logger.warning(
             "Login used the default credentials admin / 1234 - change them after login"
         )
     token = secrets.token_urlsafe(32)
     _SESSIONS[token] = time.time() + SESSION_TTL_SECONDS
+    active_user = body.username.strip() if used_recovery else store.username
     response = JSONResponse(
-        _status_payload({COOKIE_NAME: token}, store.username, store.must_change_credentials)
+        _status_payload({COOKIE_NAME: token}, active_user, store.must_change_credentials)
     )
     response.set_cookie(
         COOKIE_NAME,
@@ -87,6 +94,33 @@ async def auth_login(body: Credentials, request: Request) -> JSONResponse:
         max_age=SESSION_TTL_SECONDS,
     )
     return response
+
+
+@router.post("/forgot")
+async def auth_forgot(request: Request) -> JSONResponse:
+    """Issue single-use temporary login credentials into the server logs."""
+    store = request.app.state.auth
+    store.ensure_loaded()
+    ttl_seconds = 900
+    username, temp_password = store.issue_recovery_credentials(ttl_seconds=ttl_seconds)
+    logger.warning(
+        "\n============================================================\n"
+        "[ACCOUNT RECOVERY] Temporary Onyx Login Credentials\n"
+        f"Username: {username}\n"
+        f"Password: {temp_password}\n"
+        "Valid for 15 minutes (single-use). Sign in to create a new account.\n"
+        "============================================================"
+    )
+    return JSONResponse(
+        {
+            "status": "sent",
+            "expires_in_seconds": ttl_seconds,
+            "message": (
+                "Temporary login credentials have been written to the Onyx server logs. "
+                "Sign in with them to create a new account."
+            ),
+        }
+    )
 
 
 @router.post("/change-credentials")

@@ -133,3 +133,24 @@ export async function logout(): Promise<void> {
   }
   markUnauthenticated();
 }
+
+/** Request temporary single-use recovery credentials to be printed in server logs. */
+export async function forgotAccount(): Promise<{ ok: boolean; message: string }> {
+  try {
+    const data = (await request('POST', '/api/auth/forgot')) as {
+      status?: string;
+      message?: string;
+    };
+    return {
+      ok: true,
+      message:
+        data.message ||
+        'Temporary login credentials have been written to the Onyx server logs.',
+    };
+  } catch {
+    return {
+      ok: false,
+      message: 'Could not issue recovery credentials. Check server connection and retry.',
+    };
+  }
+}

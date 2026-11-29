@@ -106,6 +106,9 @@ function installMock(paths: string[], bodies: Record<string, string[]>): void {
       else if (query.includes('season=1')) payload = seasonOneReleases;
       else payload = [seasonOneReleases[0]];
     } else if (bare === '/api/queue/download/release') payload = { status: 'queued' };
+    else if (bare === '/api/queue/download/all') {
+      payload = { status: 'ok', queued: [{ infohash: 'p1' }], queued_count: 1, skipped_existing: 3, not_found: [] };
+    }
     else throw new Error(`unmocked path ${bare}`);
     return { ok: true, status: 200, statusText: 'OK', text: async () => JSON.stringify(payload) };
   };
@@ -405,5 +408,42 @@ test('related shows render as PosterCards that navigate to /tv/:id', async () =>
   related[0].click();
   await flush();
   expect(currentPath()).toBe('/tv/4001');
+  globalThis.fetch = realFetch;
+});
+
+test('Download All opens DownloadProfileModal and submits selected profile to /api/queue/download/all', async () => {
+  clearToasts();
+  closeDrawer();
+  const paths: string[] = [];
+  const bodies: Record<string, string[]> = {};
+  installMock(paths, bodies);
+  setLocation('/tv/7', '');
+  const rendered = render(TvDetailPage);
+  await until(() => rendered.container.querySelector('[data-testid="download-all-btn"]') !== null);
+
+  flushSync(() => {
+    (rendered.container.querySelector('[data-testid="download-all-btn"]') as HTMLButtonElement).click();
+  });
+  expect(rendered.container.querySelector('[data-testid="download-profile-modal"]')).toBeTruthy();
+
+  flushSync(() => {
+    (rendered.container.querySelector('[data-testid="profile-res-720p"]') as HTMLButtonElement).click();
+    (rendered.container.querySelector('[data-testid="profile-strategy-seeds"]') as HTMLButtonElement).click();
+  });
+
+  flushSync(() => {
+    (rendered.container.querySelector('[data-testid="profile-confirm-btn"]') as HTMLButtonElement).click();
+  });
+  await until(() => (bodies['/api/queue/download/all']?.length ?? 0) === 1);
+
+  const sent = JSON.parse(bodies['/api/queue/download/all'][0]);
+  expect(sent.title).toBe('Wayward Pines');
+  expect(sent.tmdb_id).toBe(7);
+  expect(sent.resolution).toBe('720p');
+  expect(sent.strategy).toBe('seeds');
+  expect(sent.prefer_packs).toBe(true);
+  expect(sent.seasons).toHaveLength(2);
+  expect(toasts().some((t) => t.message.includes('Queued 1 release') && t.message.includes('3 already in library'))).toBe(true);
+
   globalThis.fetch = realFetch;
 });

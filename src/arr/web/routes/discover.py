@@ -8,15 +8,17 @@ unreachable or bot-blocked.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi import Query as FastQuery
 
 from arr.log import get_logger
+from arr.metadata.anilist import ANIME_GENRES, AniListClient, AniListError
 from arr.metadata.imdb import ImdbClient, ImdbError
 from arr.metadata.tvmaze import TvmazeClient
 from arr.metadata.yts import YtsCatalog
@@ -41,9 +43,9 @@ DISCOVER_GENRES = [
     "Sci-Fi",
     "Thriller",
 ]
-# Movies come from YTS, which has no Anime genre; TVMaze has one.
+# Movies come from YTS, which has no Anime genre; TVMaze and AniList have their own.
 MOVIE_GENRES = [g for g in DISCOVER_GENRES if g != "Anime"]
-GENRES_BY_TYPE = {"movie": MOVIE_GENRES, "tv": list(DISCOVER_GENRES)}
+GENRES_BY_TYPE = {"movie": MOVIE_GENRES, "tv": list(DISCOVER_GENRES), "anime": list(ANIME_GENRES)}
 PAGE_SIZE = 20
 
 
@@ -120,36 +122,97 @@ def _safe(fn, *args, **kwargs) -> list[dict]:
 
 @router.get("/discover")
 async def get_discover(request: Request) -> dict[str, Any]:
-    """Trending movies, trending TV, top rated movies and a hero spotlight."""
+    """Trending movies, trending TV, trending anime, and hero spotlight."""
     cfg = request.app.state.cfg
     imdb = ImdbClient(cfg)
+    anilist = AniListClient(cfg)
     logger.info("Building Discover homepage")
     try:
-        trending_movies, top_rated, trending_tv = await asyncio.gather(
+        trending_movies, trending_tv, anime_res = await asyncio.gather(
             asyncio.to_thread(_safe, imdb.trending_movies, 20),
-            asyncio.to_thread(_safe, imdb.top_rated_movies, 20),
             asyncio.to_thread(_safe, imdb.trending_tv, 20),
+            asyncio.to_thread(lambda: _safe_trending_anime(anilist, 20)),
         )
+        trending_anime, anime_total, _anime_has_more = anime_res
+
         trending_movies = await asyncio.to_thread(
             annotate_availability, cfg, trending_movies, "movie"
         )
-        top_rated = await asyncio.to_thread(annotate_availability, cfg, top_rated, "movie")
         trending_tv = await asyncio.to_thread(_attach_show_ids, cfg, trending_tv)
         trending_tv = await asyncio.to_thread(annotate_availability, cfg, trending_tv, "tv")
+        trending_anime = await asyncio.to_thread(
+            annotate_availability, cfg, trending_anime, "tv"
+        )
 
-        candidates = trending_movies or top_rated or trending_tv
+        candidates = trending_movies or trending_tv
         spotlight = candidates[0] if candidates else None
+        totals = {
+            "trending_movies": imdb.chart_total("/chart/moviemeter/") or len(trending_movies),
+            "trending_tv": imdb.chart_total("/chart/tvmeter/") or len(trending_tv),
+            "trending_anime": anime_total or len(trending_anime),
+        }
         return {
             "spotlight": spotlight,
             "trending_movies": trending_movies,
             "trending_tv": trending_tv,
-            "top_rated_movies": top_rated,
+            "trending_anime": trending_anime,
+            "top_rated_movies": [],
+            "totals": totals,
             "genres": DISCOVER_GENRES,
             "genres_by_type": GENRES_BY_TYPE,
         }
     except Exception as e:
         logger.error(f"Discover homepage failed: {e}")
         raise HTTPException(status_code=500, detail=f"Discover unavailable: {e}") from e
+
+
+def _safe_trending_anime(anilist: AniListClient, limit: int) -> tuple[list[dict], int, bool]:
+    try:
+        return anilist.trending(page=1, limit=limit)
+    except Exception as e:
+        logger.debug(f"AniList trending failed: {e}")
+        return [], 0, False
+
+
+@router.get("/discover/trending")
+async def get_discover_trending(
+    request: Request,
+    category: Literal["movies", "tv", "anime", "top_rated"] = FastQuery("movies"),
+    page: int = FastQuery(1, ge=1),
+    limit: int = FastQuery(20, ge=1, le=50),
+) -> dict[str, Any]:
+    """Paginated trending/top-rated slices used when expanding Discover rails."""
+    cfg = request.app.state.cfg
+    imdb = ImdbClient(cfg)
+    try:
+        if category == "anime":
+            items, total, has_more = await asyncio.to_thread(
+                AniListClient(cfg).trending, page, limit
+            )
+            annotated = await asyncio.to_thread(annotate_availability, cfg, items, "tv")
+        elif category == "tv":
+            items, total = await asyncio.to_thread(imdb.trending_tv_page, page, limit)
+            items = await asyncio.to_thread(_attach_show_ids, cfg, items)
+            annotated = await asyncio.to_thread(annotate_availability, cfg, items, "tv")
+            has_more = bool(items) and page * limit < total
+        elif category == "top_rated":
+            items, total = await asyncio.to_thread(imdb.top_rated_movies_page, page, limit)
+            annotated = await asyncio.to_thread(annotate_availability, cfg, items, "movie")
+            has_more = bool(items) and page * limit < total
+        else:
+            items, total = await asyncio.to_thread(imdb.trending_movies_page, page, limit)
+            annotated = await asyncio.to_thread(annotate_availability, cfg, items, "movie")
+            has_more = bool(items) and page * limit < total
+    except Exception as e:
+        logger.error(f"Discover trending failed ({category}, page {page}): {e}")
+        raise HTTPException(status_code=502, detail=f"Could not load trending titles: {e}") from e
+    return {
+        "category": category,
+        "page": page,
+        "total": total,
+        "has_more": has_more,
+        "items": annotated,
+    }
 
 
 @router.get("/discover/genre")
@@ -179,32 +242,159 @@ async def get_discover_browse(
     request: Request,
     media_type: str = FastQuery("movie"),
     genre: str | None = None,
+    sort: str = FastQuery("popular"),
     page: int = FastQuery(1, ge=1),
 ) -> dict[str, Any]:
-    """One page of an endless Discover list: movies from YTS, shows from TVMaze."""
+    """One page of endless Discover: movies (YTS), shows (TVMaze), anime (AniList)."""
     cfg = request.app.state.cfg
-    kind = "tv" if str(media_type).lower() in ("tv", "show", "series") else "movie"
+    raw_kind = str(media_type).lower()
+    if raw_kind == "anime":
+        kind = "anime"
+    elif raw_kind in ("tv", "show", "series"):
+        kind = "tv"
+    else:
+        kind = "movie"
     genre = genre or None
-    logger.info(f"Discover browse: {kind} genre={genre or 'all'} page={page}")
+    sort_key = str(sort or "popular").strip().lower() or "popular"
+    logger.info(f"Discover browse: {kind} genre={genre or 'all'} sort={sort_key} page={page}")
     try:
-        if kind == "tv":
-            items, total = await asyncio.to_thread(
-                TvmazeClient(cfg).browse_tv, genre, page, PAGE_SIZE
+        if kind == "anime":
+            items, total, has_more = await asyncio.to_thread(
+                AniListClient(cfg).browse,
+                genre=genre,
+                sort=sort_key,
+                page=page,
+                limit=PAGE_SIZE,
             )
+            annotated = await asyncio.to_thread(annotate_availability, cfg, items, "tv")
+        elif kind == "tv":
+            tvmaze_args: tuple[Any, ...] = (
+                (genre, page, PAGE_SIZE, sort_key)
+                if sort_key != "popular"
+                else (genre, page, PAGE_SIZE)
+            )
+            items, total = await asyncio.to_thread(TvmazeClient(cfg).browse_tv, *tvmaze_args)
+            annotated = await asyncio.to_thread(annotate_availability, cfg, items, "tv")
+            has_more = bool(items) and page * PAGE_SIZE < total
         else:
-            items, total = await asyncio.to_thread(
-                YtsCatalog(cfg).browse, genre=genre, page=page, limit=PAGE_SIZE
-            )
+            yts_kwargs: dict[str, Any] = {"genre": genre, "page": page, "limit": PAGE_SIZE}
+            if sort_key != "popular":
+                yts_kwargs["sort"] = sort_key
+            items, total = await asyncio.to_thread(YtsCatalog(cfg).browse, **yts_kwargs)
+            annotated = await asyncio.to_thread(annotate_availability, cfg, items, "movie")
+            has_more = bool(items) and page * PAGE_SIZE < total
     except Exception as e:
         logger.error(f"Discover browse failed ({kind}, page {page}): {e}")
         raise HTTPException(status_code=502, detail=f"Could not load titles: {e}") from e
-    annotated = await asyncio.to_thread(annotate_availability, cfg, items, kind)
     return {
         "media_type": kind,
         "genre": genre or "",
+        "sort": sort_key,
         "page": page,
-        "has_more": bool(items) and page * PAGE_SIZE < total,
+        "has_more": has_more,
         "items": annotated,
+    }
+
+
+@router.get("/anime/{anilist_id}/details")
+async def get_anime_details(request: Request, anilist_id: int) -> dict[str, Any]:
+    """Rich anime details from keyless AniList with library status and episode list."""
+    from arr.pipeline import check_media_availability
+    from arr.web.library_cache import get_library_cache
+
+    cfg = request.app.state.cfg
+    logger.info(f"Fetching anime details for AniList ID {anilist_id}")
+    try:
+        details = await asyncio.to_thread(AniListClient(cfg).details, anilist_id)
+    except AniListError as e:
+        raise HTTPException(status_code=502, detail=f"AniList unavailable: {e}") from e
+    except Exception as e:
+        logger.error(f"Anime details failed for {anilist_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Anime details failed: {e}") from e
+
+    title = str(details.get("title") or "")
+    romaji = str(details.get("romaji_title") or "")
+    alt_titles = (romaji,) if romaji and romaji != title else ()
+    is_movie = str(details.get("format") or "").upper() == "MOVIE"
+    media_kind = "movie" if is_movie else "tv"
+
+    snapshot = get_library_cache(cfg).get_snapshot()
+    if snapshot is not None:
+        availability = snapshot.availability(
+            media_type=media_kind,
+            title=title,
+            year=details.get("year"),
+            alt_titles=alt_titles,
+        )
+    else:
+        availability = await asyncio.to_thread(
+            check_media_availability,
+            cfg,
+            media_type=media_kind,
+            title=title,
+            year=details.get("year"),
+        )
+        if not availability.get("in_library") and alt_titles:
+            alt_avail = await asyncio.to_thread(
+                check_media_availability,
+                cfg,
+                media_type=media_kind,
+                title=romaji,
+                year=details.get("year"),
+            )
+            if alt_avail.get("in_library") or alt_avail.get("status"):
+                availability = alt_avail
+
+    raw_available = availability.get("available_seasons")
+    available_seasons: dict[str, list[int]] = (
+        raw_available if isinstance(raw_available, dict) else {}
+    )
+    all_present: set[int] = {
+        int(ep) for eps_list in available_seasons.values() for ep in eps_list
+    }
+
+    episodes: list[dict[str, Any]] = []
+    if not is_movie:
+        sched = details.get("airing_schedule") or []
+        air_dates: dict[int, str] = {}
+        max_aired = 0
+        for row in sched:
+            if not isinstance(row, dict):
+                continue
+            ep_num = row.get("episode")
+            if not isinstance(ep_num, int) or ep_num < 1:
+                continue
+            max_aired = max(max_aired, ep_num)
+            ts = row.get("airingAt")
+            if isinstance(ts, (int, float)) and ts > 0:
+                air_dates[ep_num] = datetime.datetime.fromtimestamp(
+                    ts, tz=datetime.UTC
+                ).strftime("%Y-%m-%d")
+        total_eps = details.get("episodes")
+        ep_count = int(total_eps) if isinstance(total_eps, int) and total_eps > 0 else max_aired
+        ep_count = min(ep_count, 2000)
+        for num in range(1, ep_count + 1):
+            episodes.append(
+                {
+                    "episode_number": num,
+                    "name": f"Episode {num}",
+                    "air_date": air_dates.get(num),
+                    "available": num in all_present,
+                }
+            )
+
+    similar = await asyncio.to_thread(
+        annotate_availability, cfg, list(details.get("similar") or []), "tv"
+    )
+    return {
+        **details,
+        "episodes_list": episodes,
+        "episodes_count": len(episodes) if not is_movie else 1,
+        "similar": similar,
+        "in_library": bool(availability.get("in_library")),
+        "library_status": availability.get("status"),
+        "monitored": bool(availability.get("monitored")),
+        "available_seasons": available_seasons,
     }
 
 

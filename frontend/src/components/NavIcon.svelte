@@ -18,6 +18,11 @@
     <rect x="3" y="6" width="18" height="12" rx="2.5" />
     <path stroke-linecap="round" stroke-linejoin="round" d="M8.5 3l3.5 3 3.5-3M9 21h6" />
   </svg>
+{:else if icon === 'anime'}
+  <svg aria-hidden="true" class={className} fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M9.5 3.5L11 8l4.5 1.5L11 11l-1.5 4.5L8 11 3.5 9.5 8 8l1.5-4.5z" />
+    <path stroke-linecap="round" stroke-linejoin="round" d="M18 13l.9 2.6L21.5 16.5l-2.6.9L18 20l-.9-2.6-2.6-.9 2.6-.9L18 13z" />
+  </svg>
 {:else if icon === 'library'}
   <svg aria-hidden="true" class={className} fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
     <path stroke-linecap="round" stroke-linejoin="round" d="M4 19.5V5.5A1.5 1.5 0 015.5 4h2A1.5 1.5 0 019 5.5v14a1.5 1.5 0 01-1.5 1.5h-2A1.5 1.5 0 014 19.5zM9 19.5V7.5A1.5 1.5 0 0110.5 6h2A1.5 1.5 0 0114 7.5v12a1.5 1.5 0 01-1.5 1.5h-2A1.5 1.5 0 019 19.5zM14.5 6.5l4.2-1.2a1.2 1.2 0 011.5.85l2.1 12.2a1.2 1.2 0 01-.85 1.4l-4.2 1.2a1.2 1.2 0 01-1.5-.85L13.65 7.9a1.2 1.2 0 01.85-1.4z" />

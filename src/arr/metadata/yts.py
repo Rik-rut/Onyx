@@ -29,13 +29,14 @@ class YtsCatalog:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def browse(
-        self, *, genre: str | None, page: int, limit: int = 20
+        self, *, genre: str | None, page: int, limit: int = 20, sort: str = "popular"
     ) -> tuple[list[dict[str, Any]], int]:
-        """One page of movies, most downloaded first. Returns (items, total matches)."""
+        """One page of movies ordered by popularity, rating, or newest. Returns (items, total)."""
+        sort_map = {"popular": "download_count", "rating": "rating", "newest": "year"}
         params: dict[str, Any] = {
             "page": max(1, page),
             "limit": limit,
-            "sort_by": "download_count",
+            "sort_by": sort_map.get(str(sort or "popular").lower(), "download_count"),
             "order_by": "desc",
         }
         if genre:

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import re
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from arr.core.models import MediaType, Release
+from arr.core.parsing import Scored
 from arr.log import get_logger
 from arr.pipeline import (
     _rpc,
@@ -14,6 +16,7 @@ from arr.pipeline import (
     download_magnet,
     enqueue_release,
     remove_download_and_files,
+    search_candidates,
 )
 from arr.transmission.process import RpcClient
 
@@ -432,3 +435,332 @@ async def trigger_import(request: Request) -> dict[str, str]:
     except Exception as e:
         logger.error(f"Import failed: {e}")
         raise HTTPException(status_code=500, detail=f"Import failed: {e}") from e
+
+
+_RES_PATTERNS: dict[str, re.Pattern[str]] = {
+    "2160p": re.compile(r"(2160p|\b4k\b|\buhd\b)", re.I),
+    "1080p": re.compile(r"1080p", re.I),
+    "720p": re.compile(r"720p", re.I),
+}
+
+
+class DownloadAllSeasonSpec(BaseModel):
+    """Target season and episode numbers for bulk Download All."""
+
+    season_number: int = Field(ge=0)
+    episodes: list[int] = Field(default_factory=list)
+
+
+class DownloadAllRequest(BaseModel):
+    """Profile-driven bulk download request for a TV show or Anime series."""
+
+    title: str = Field(min_length=1)
+    alt_title: str | None = None
+    tmdb_id: int | None = None
+    imdb_id: str | None = None
+    year: int | None = None
+    anime: bool = False
+    seasons: list[DownloadAllSeasonSpec] = Field(default_factory=list)
+    resolution: Literal["any", "2160p", "1080p", "720p"] = "1080p"
+    strategy: Literal["score", "seeds", "size"] = "score"
+    prefer_packs: bool = True
+
+
+def _matches_resolution(release: Release, resolution: str) -> bool:
+    """Return True if a release satisfies the requested resolution profile."""
+    if resolution == "any":
+        return True
+    pattern = _RES_PATTERNS.get(resolution)
+    if pattern is None:
+        return True
+    haystack = " ".join(
+        part
+        for part in (
+            release.resolution or "",
+            release.quality or "",
+            release.title or "",
+            release.raw_title or "",
+        )
+        if part
+    )
+    return bool(pattern.search(haystack))
+
+
+def _score_value(scored_item: Scored | None) -> int:
+    if scored_item is None:
+        return 0
+    raw = scored_item.score
+    if isinstance(raw, dict):
+        return max(
+            0,
+            1000 - int(raw.get("resolution_rank", 10)) * 100 + int(raw.get("seeders", 0)),
+        )
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    return 0
+
+
+def _pick_release(
+    candidates: list[Release],
+    scored: list[Scored],
+    *,
+    resolution: str,
+    strategy: str,
+    pack_only: bool = False,
+) -> Release | None:
+    """Select the highest-priority release matching resolution & strategy."""
+    score_by_hash = {
+        s.release.infohash.lower(): _score_value(s) for s in scored if s.rejected is None
+    }
+    rejected_hashes = {s.release.infohash.lower() for s in scored if s.rejected is not None}
+    pool = candidates if candidates else [s.release for s in scored if s.rejected is None]
+
+    matched: list[tuple[Release, int]] = []
+    for rel in pool:
+        if not (rel.magnet or rel.infohash):
+            continue
+        key = rel.infohash.lower()
+        if key in rejected_hashes:
+            continue
+        if pack_only and not rel.is_pack:
+            continue
+        if not _matches_resolution(rel, resolution):
+            continue
+        matched.append((rel, score_by_hash.get(key, 0)))
+
+    if not matched:
+        return None
+
+    if strategy == "seeds":
+        matched.sort(key=lambda pair: (-int(pair[0].seeds), -pair[1]))
+    elif strategy == "size":
+        matched.sort(
+            key=lambda pair: (
+                int(pair[0].size_bytes) if int(pair[0].size_bytes) > 0 else (1 << 62),
+                -int(pair[0].seeds),
+                -pair[1],
+            )
+        )
+    else:
+        matched.sort(key=lambda pair: (-pair[1], -int(pair[0].seeds)))
+    return matched[0][0]
+
+
+def _episode_exists(
+    snap: Any,
+    cfg: Any,
+    body: DownloadAllRequest,
+    *,
+    season_num: int,
+    episode_num: int | None,
+) -> bool:
+    """Check whether a season/episode is already in library or actively queued."""
+    titles = [body.title]
+    if body.alt_title and body.alt_title.strip() and body.alt_title != body.title:
+        titles.append(body.alt_title)
+
+    for candidate_title in titles:
+        if snap is not None:
+            avail = snap.availability(
+                media_type="tv",
+                title=candidate_title,
+                year=body.year,
+                imdb_id=body.imdb_id,
+                tmdb_id=body.tmdb_id,
+                season=season_num,
+                episode=episode_num,
+            )
+        else:
+            avail = check_media_availability(
+                cfg,
+                media_type="tv",
+                title=candidate_title,
+                year=body.year,
+                imdb_id=body.imdb_id,
+                tmdb_id=body.tmdb_id,
+                season=season_num,
+                episode=episode_num,
+            )
+        if avail.get("in_library") or avail.get("status") == "queued":
+            return True
+    return False
+
+
+async def _try_enqueue(
+    rel: Release,
+    cfg: Any,
+    body: DownloadAllRequest,
+    *,
+    season_num: int,
+    episode_num: int | None,
+    seen_hashes: set[str],
+    queued: list[dict[str, Any]],
+) -> bool:
+    """Enqueue a chosen release once, guarding duplicate hashes in the same batch."""
+    h = rel.infohash.lower()
+    if h and h in seen_hashes:
+        return True
+    ok, _msg = await enqueue_release(
+        rel,
+        cfg,
+        media_type="tv",
+        season=season_num,
+        episode=episode_num,
+        imdb_id=body.imdb_id,
+        tmdb_id=body.tmdb_id,
+        year=body.year,
+        force=True,
+    )
+    if not ok:
+        return False
+    if h:
+        seen_hashes.add(h)
+    queued.append(
+        {
+            "title": rel.title,
+            "season": season_num,
+            "episode": episode_num,
+            "infohash": rel.infohash,
+            "is_pack": bool(rel.is_pack),
+            "resolution": rel.resolution or rel.quality or "",
+            "seeds": int(rel.seeds),
+        }
+    )
+    return True
+
+
+@router.post("/download/all")
+async def download_all_with_profile(
+    request: Request, body: DownloadAllRequest
+) -> dict[str, Any]:
+    """Download missing seasons/episodes matching a chosen resolution & priority profile."""
+    cfg = request.app.state.cfg
+    cache = getattr(request.app.state, "library_cache", None)
+    snap = cache.get_snapshot() if cache is not None else None
+
+    queued: list[dict[str, Any]] = []
+    not_found: list[dict[str, Any]] = []
+    skipped_existing = 0
+    seen_hashes: set[str] = set()
+
+    logger.info(
+        f"Download All '{body.title}': seasons={len(body.seasons)}, "
+        f"res={body.resolution}, strategy={body.strategy}, prefer_packs={body.prefer_packs}"
+    )
+
+    for spec in body.seasons:
+        season_num = int(spec.season_number)
+        unique_eps = sorted({int(e) for e in spec.episodes if int(e) > 0})
+        missing_eps: list[int] = []
+
+        if unique_eps:
+            for ep_num in unique_eps:
+                exists = await asyncio.to_thread(
+                    _episode_exists, snap, cfg, body, season_num=season_num, episode_num=ep_num
+                )
+                if exists:
+                    skipped_existing += 1
+                else:
+                    missing_eps.append(ep_num)
+            if not missing_eps:
+                continue
+        else:
+            exists = await asyncio.to_thread(
+                _episode_exists, snap, cfg, body, season_num=season_num, episode_num=None
+            )
+            if exists:
+                skipped_existing += 1
+                continue
+
+        # Try a matching season pack first when enabled & sensible (>1 missing ep or whole season).
+        pack_queued = False
+        if body.prefer_packs and (not unique_eps or len(missing_eps) > 1 or len(unique_eps) == 1):
+            candidates, scored, _q = await search_candidates(
+                MediaType.TV,
+                body.title,
+                cfg,
+                season=season_num,
+                episode=None,
+                year=body.year,
+                imdb_id=body.imdb_id,
+                tmdb_id=body.tmdb_id,
+                title=body.title,
+                season_pack=True,
+                anime=body.anime,
+                alt_title=body.alt_title,
+            )
+            chosen_pack = _pick_release(
+                candidates,
+                scored,
+                resolution=body.resolution,
+                strategy=body.strategy,
+                pack_only=True,
+            )
+            if chosen_pack is not None:
+                pack_queued = await _try_enqueue(
+                    chosen_pack,
+                    cfg,
+                    body,
+                    season_num=season_num,
+                    episode_num=None,
+                    seen_hashes=seen_hashes,
+                    queued=queued,
+                )
+
+        if pack_queued:
+            continue
+
+        if not unique_eps:
+            not_found.append({"season": season_num, "episode": None})
+            continue
+
+        # Fall back to individual missing episodes when no matching pack was found.
+        for ep_num in missing_eps:
+            candidates, scored, _q = await search_candidates(
+                MediaType.TV,
+                body.title,
+                cfg,
+                season=season_num,
+                episode=ep_num,
+                year=body.year,
+                imdb_id=body.imdb_id,
+                tmdb_id=body.tmdb_id,
+                title=body.title,
+                season_pack=False,
+                anime=body.anime,
+                alt_title=body.alt_title,
+            )
+            chosen_ep = _pick_release(
+                candidates,
+                scored,
+                resolution=body.resolution,
+                strategy=body.strategy,
+                pack_only=False,
+            )
+            if chosen_ep is not None:
+                ok = await _try_enqueue(
+                    chosen_ep,
+                    cfg,
+                    body,
+                    season_num=season_num,
+                    episode_num=ep_num,
+                    seen_hashes=seen_hashes,
+                    queued=queued,
+                )
+                if ok:
+                    continue
+            not_found.append({"season": season_num, "episode": ep_num})
+
+    if queued and cache is not None:
+        try:
+            await asyncio.to_thread(cache.refresh, cfg)
+        except Exception as e:
+            logger.debug(f"Cache refresh after download_all failed: {e}")
+
+    return {
+        "status": "ok",
+        "queued": queued,
+        "queued_count": len(queued),
+        "skipped_existing": skipped_existing,
+        "not_found": not_found,
+    }

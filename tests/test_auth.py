@@ -67,3 +67,38 @@ def test_change_credentials_accepts_simple_password(tmp_path: Path) -> None:
     store.change_credentials("a", "b")
     store.load()
     assert store.verify("a", "b") is True
+
+
+def test_recovery_credentials_are_single_use_and_preserve_account_until_used(
+    tmp_path: Path,
+) -> None:
+    store = AuthStore(tmp_path / "auth.toml")
+    store.load()
+    store.change_credentials("owner", "secret99")
+    assert store.must_change_credentials is False
+
+    rec_user, rec_pass = store.issue_recovery_credentials(ttl_seconds=60)
+    assert rec_user
+    assert rec_pass
+
+    # Existing credentials remain intact in auth.toml when recovery is issued.
+    assert store.verify_login("owner", "secret99") == (True, False)
+
+    # Recovery credentials work once and trigger must_change_credentials.
+    assert store.verify_login(rec_user, "wrong") == (False, False)
+    assert store.verify_login(rec_user, rec_pass) == (True, True)
+    assert store.must_change_credentials is True
+
+    # Single-use: a second attempt with the same recovery password fails.
+    assert store.verify_login(rec_user, rec_pass) == (False, False)
+
+
+def test_recovery_credentials_expire_after_ttl(tmp_path: Path, monkeypatch) -> None:
+    store = AuthStore(tmp_path / "auth.toml")
+    store.load()
+    now = 100.0
+    monkeypatch.setattr("arr.auth.time.monotonic", lambda: now)
+
+    rec_user, rec_pass = store.issue_recovery_credentials(ttl_seconds=30)
+    now = 135.0
+    assert store.verify_login(rec_user, rec_pass) == (False, False)

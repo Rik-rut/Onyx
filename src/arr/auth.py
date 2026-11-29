@@ -59,6 +59,9 @@ class AuthStore:
         self.must_change_credentials = True
         self.created_at: float | None = None
         self._loaded = False
+        self._recovery_username: str | None = None
+        self._recovery_hash: str | None = None
+        self._recovery_expires_at: float = 0.0
 
     def ensure_loaded(self) -> None:
         """Read the file on first access (idempotent afterwards); seed if absent."""
@@ -83,11 +86,48 @@ class AuthStore:
             return False
         return hmac.compare_digest(_compute_hash(self.password_hash, password), self.password_hash)
 
+    def _clear_recovery(self) -> None:
+        self._recovery_username = None
+        self._recovery_hash = None
+        self._recovery_expires_at = 0.0
+
+    def issue_recovery_credentials(self, ttl_seconds: int = 900) -> tuple[str, str]:
+        """Generate single-use in-memory recovery credentials without altering auth.toml."""
+        username = "recovery"
+        password = secrets.token_urlsafe(9)
+        self._recovery_username = username
+        self._recovery_hash = _hash_password(password)
+        self._recovery_expires_at = time.monotonic() + max(1, int(ttl_seconds))
+        return username, password
+
+    def verify_login(self, username: str, password: str) -> tuple[bool, bool]:
+        """Verify stored credentials or a live single-use recovery credential pair.
+
+        Returns ``(authenticated, used_recovery)``.
+        """
+        if self.verify(username, password):
+            return True, False
+        if self._recovery_username is None or self._recovery_hash is None:
+            return False, False
+        if time.monotonic() > self._recovery_expires_at:
+            self._clear_recovery()
+            return False, False
+        user_ok = hmac.compare_digest(username.strip(), self._recovery_username)
+        pass_ok = hmac.compare_digest(
+            _compute_hash(self._recovery_hash, password), self._recovery_hash
+        )
+        if user_ok and pass_ok:
+            self._clear_recovery()
+            self.must_change_credentials = True
+            return True, True
+        return False, False
+
     def change_credentials(self, username: str, password: str) -> None:
         """Store a new username/password (any non-empty values) and clear the flag."""
         self.username = username
         self.password_hash = _hash_password(password)
         self.must_change_credentials = False
+        self._clear_recovery()
         self._write()
 
     def _seed(self) -> None:

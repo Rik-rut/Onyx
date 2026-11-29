@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { render } from '@testing-library/svelte';
 import BrowsePage from '../src/components/BrowsePage.svelte';
 import { currentPath, route, setLocation } from '../src/lib/router.svelte';
-import { lastLoad, visible } from '../src/lib/stores/browse.svelte';
+import { clearBrowseCache, lastLoad, visible } from '../src/lib/stores/browse.svelte';
 import type { MediaItem } from '../src/lib/api';
 
 declare const globalThis: {
@@ -42,6 +42,19 @@ for (let index = 1; index <= 12; index += 1) {
   });
 }
 
+const animeItems: MediaItem[] = [];
+for (let index = 1; index <= 6; index += 1) {
+  animeItems.push({
+    id: 1000 + index,
+    anilist_id: 1000 + index,
+    title: `Anime ${index}`,
+    year: 2020 + index,
+    poster: '',
+    rating: 8.5,
+    genres: ['Fantasy', 'Action'],
+  });
+}
+
 const browseCalls: string[] = [];
 
 // The mock backend filters server-side: /api/discover/browse answers with the
@@ -54,7 +67,8 @@ globalThis.fetch = (path: string) => {
     statusText: 'OK',
     text: async () => {
       const query = new URLSearchParams(path.slice(path.indexOf('?') + 1));
-      const pool = query.get('media_type') === 'tv' ? tvItems : movieItems;
+      const mt = query.get('media_type');
+      const pool = mt === 'tv' ? tvItems : mt === 'anime' ? animeItems : movieItems;
       const genre = query.get('genre') ?? '';
       const filtered = genre === ''
         ? pool
@@ -170,6 +184,38 @@ test('an empty genre page shows the No results panel and loads no further pages'
   expect(page.container.querySelectorAll('[data-testid="poster-card"]')).toHaveLength(0);
   // Zero rows means nothing to scroll into view: exactly one request.
   expect(countCalls((call) => call.includes('genre=Noir'))).toBe(1);
+});
+
+test('the /anime route, sort selector, and tab cache work across switches', async () => {
+  clearBrowseCache();
+  browseCalls.length = 0;
+  setLocation('/movies', '');
+  const page = render(BrowsePage);
+  await waitForLoad();
+  const moviesBeforeSwitch = countCalls((c) => c.includes('media_type=movie') && c.includes('page=1'));
+  expect(moviesBeforeSwitch).toBe(1);
+
+  setLocation('/anime', '');
+  await waitForLoad();
+  expect(route()?.view).toBe('anime');
+  expect(page.container.querySelector('[data-testid="browse-page"]')?.getAttribute('data-view')).toBe('anime');
+  const animeCards = page.container.querySelectorAll('[data-testid="poster-card"][data-kind="anime"]');
+  expect(animeCards.length).toBeGreaterThanOrEqual(4);
+  expect(animeCards[0]?.getAttribute('data-id')).toBe('1001');
+
+  // Sort selector triggers a sorted fetch and updates URL.
+  const sortEl = page.container.querySelector('[data-testid="browse-sort"]') as HTMLSelectElement;
+  sortEl.value = 'rating';
+  sortEl.dispatchEvent(new Event('change', { bubbles: true }));
+  await waitForLoad();
+  expect(route()?.params?.sort).toBe('rating');
+  expect(countCalls((c) => c.includes('media_type=anime') && c.includes('sort=rating'))).toBeGreaterThanOrEqual(1);
+
+  // Returning to /movies restores cached feed without refetching page 1.
+  setLocation('/movies', '');
+  await waitForLoad();
+  expect(countCalls((c) => c.includes('media_type=movie') && c.includes('page=1'))).toBe(moviesBeforeSwitch);
+  expect(visible()[0]?.imdb_id).toBe('tt001');
 
   globalThis.fetch = realFetch;
 });

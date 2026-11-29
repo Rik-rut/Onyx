@@ -296,3 +296,90 @@ def _movie() -> dict:
         "genres": ["Sci-Fi"],
         "media_type": "movie",
     }
+
+
+def test_imdb_chart_page_slices_and_enriches_on_demand(tmp_path: Path) -> None:
+    from arr.metadata.imdb import ImdbClient
+
+    cfg = make_cfg(tmp_path)
+    fake_raw = [
+        {
+            "id": f"tt{i:07d}",
+            "imdb_id": f"tt{i:07d}",
+            "title": f"Movie {i}",
+            "year": 2020,
+            "poster": "p.jpg",
+        }
+        for i in range(1, 51)
+    ]
+    imdb = ImdbClient(cfg, cache_dir=tmp_path)
+    with patch.object(ImdbClient, "_chart_raw", return_value=fake_raw):
+        page2, total = imdb.trending_movies_page(page=2, limit=20)
+    assert total == 50
+    assert len(page2) == 20
+    assert page2[0]["title"] == "Movie 21"
+
+
+def test_discover_trending_paginates_all_categories(client: TestClient) -> None:
+    with (
+        patch("arr.metadata.imdb.ImdbClient.trending_movies_page", return_value=([_movie()], 100)),
+        patch(
+            "arr.metadata.imdb.ImdbClient.trending_tv_page",
+            return_value=([{"imdb_id": "tt0903747", "title": "Breaking Bad", "year": 2008}], 100),
+        ),
+        patch(
+            "arr.metadata.tvmaze.TvmazeClient.search_tv_shows",
+            return_value=[{"id": 3, "name": "Breaking Bad", "externals": {"imdb": "tt0903747"}}],
+        ),
+        patch("arr.metadata.imdb.ImdbClient.top_rated_movies_page", return_value=([_movie()], 250)),
+        patch(
+            "arr.metadata.anilist.AniListClient.trending",
+            return_value=(
+                [{"id": 21, "anilist_id": 21, "title": "One Piece", "media_type": "tv"}],
+                500,
+                True,
+            ),
+        ),
+    ):
+        r_movies = client.get("/api/discover/trending?category=movies&page=2&limit=20")
+        assert r_movies.status_code == 200
+        assert r_movies.json()["has_more"] is True
+        assert r_movies.json()["total"] == 100
+
+        r_tv = client.get("/api/discover/trending?category=tv&page=1&limit=20")
+        assert r_tv.status_code == 200
+        assert r_tv.json()["items"][0]["tmdb_id"] == 3
+
+        r_top = client.get("/api/discover/trending?category=top_rated&page=1&limit=20")
+        assert r_top.status_code == 200
+        assert r_top.json()["total"] == 250
+
+        r_anime = client.get("/api/discover/trending?category=anime&page=1&limit=20")
+        assert r_anime.status_code == 200
+        assert r_anime.json()["items"][0]["title"] == "One Piece"
+        assert r_anime.json()["has_more"] is True
+
+
+def test_browse_sort_across_providers(tmp_path: Path, client: TestClient) -> None:
+    cfg = make_cfg(tmp_path)
+    with respx.mock:
+        route = respx.get(f"{YTS}/api/v2/list_movies.json").mock(
+            return_value=httpx.Response(200, json=YTS_PAGE)
+        )
+        YtsCatalog(cfg, cache_dir=tmp_path).browse(genre=None, page=1, sort="rating")
+    assert route.calls.last.request.url.params["sort_by"] == "rating"
+
+    # TVMaze sort ordering
+    shows_with_years = [
+        {**SHOWS[0], "premiered": "2010-01-01"},  # weight=10, rating=7.1, year=2010
+        {**SHOWS[1], "premiered": "2024-01-01"},  # weight=90, rating=6.5, year=2024
+        {**SHOWS[2], "premiered": "2018-01-01"},  # weight=50, rating=8.4, year=2018
+    ]
+    tvm = TvmazeClient(cfg, cache_dir=tmp_path)
+    with patch.object(TvmazeClient, "shows_catalog", return_value=shows_with_years):
+        by_pop, _ = tvm.browse_tv(None, 1, 20, sort="popular")
+        by_rat, _ = tvm.browse_tv(None, 1, 20, sort="rating")
+        by_new, _ = tvm.browse_tv(None, 1, 20, sort="newest")
+    assert [s["title"] for s in by_pop] == ["Loud Comedy", "Space Show", "Quiet Drama"]
+    assert [s["title"] for s in by_rat] == ["Space Show", "Quiet Drama", "Loud Comedy"]
+    assert [s["title"] for s in by_new] == ["Loud Comedy", "Space Show", "Quiet Drama"]

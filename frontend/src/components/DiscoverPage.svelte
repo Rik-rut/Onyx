@@ -1,11 +1,19 @@
 <!-- Discover home (/): cinematic mixed Hero Spotlight + Trending Movies,
-     Trending TV Shows, and Top Rated Movies rails simultaneously. -->
+     Trending TV Shows, and Trending Anime rails simultaneously. -->
 <script lang="ts">
   import MediaRail from './MediaRail.svelte';
   import PosterCard from './PosterCard.svelte';
   import { libraryBadgeLabel, libraryBadgeTone } from '../lib/api';
   import { navigate, pathFor } from '../lib/router.svelte';
-  import { ensureLoaded, errorText, failures, isLoading, payload, retryNow } from '../lib/stores/discover.svelte';
+  import {
+    ensureLoaded,
+    errorText,
+    failures,
+    isLoading,
+    payload,
+    retryNow,
+    trendingTotal,
+  } from '../lib/stores/discover.svelte';
 
   $effect(() => ensureLoaded());
 
@@ -119,13 +127,31 @@
     {/if}
 
     {#if feed.trending_movies?.length}
-      <MediaRail title="Trending Movies" items={feed.trending_movies} kind={'movie'} />
+      <MediaRail
+        title="Trending Movies"
+        items={feed.trending_movies}
+        kind={'movie'}
+        viewAllPath="/trending/movies"
+        total={trendingTotal('movies')}
+      />
     {/if}
     {#if feed.trending_tv?.length}
-      <MediaRail title="Trending TV Shows" items={feed.trending_tv} kind={'tv'} />
+      <MediaRail
+        title="Trending TV Shows"
+        items={feed.trending_tv}
+        kind={'tv'}
+        viewAllPath="/trending/tv"
+        total={trendingTotal('tv')}
+      />
     {/if}
-    {#if feed.top_rated_movies?.length}
-      <MediaRail title="Top Rated Movies" items={feed.top_rated_movies} kind={'movie'} />
+    {#if feed.trending_anime?.length}
+      <MediaRail
+        title="Trending Anime"
+        items={feed.trending_anime}
+        kind={'anime'}
+        viewAllPath="/trending/anime"
+        total={trendingTotal('anime')}
+      />
     {/if}
   {:else if failCount > 0}
     <div

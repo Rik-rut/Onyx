@@ -47,7 +47,7 @@ def test_top_level_casaos_block_has_required_fields() -> None:
     assert casaos["index"] == "/"
     assert casaos["port_map"] == "3698"
     assert casaos["scheme"] == "http"
-    assert casaos["version"] == "0.1.3"
+    assert casaos["version"] == "0.1.4"
     assert casaos["category"] == "Media"
     assert casaos["architectures"] == ["amd64", "arm64"]
 
@@ -67,6 +67,10 @@ def test_icon_points_at_the_repo_asset() -> None:
     assert icon.endswith("/master/assets/onyx.svg")
     # The asset must exist in the repo (the URL path mirrors it).
     assert (REPO_ROOT / "assets" / "onyx.svg").is_file()
+    svg = (REPO_ROOT / "assets" / "onyx.svg").read_text(encoding="utf-8")
+    assert "#090d16" in svg
+    assert "linearGradient" in svg
+    assert "ONYX" in svg
 
 
 def test_no_service_level_casaos_blocks() -> None:

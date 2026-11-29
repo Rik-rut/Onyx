@@ -52,6 +52,9 @@ def _is_tv_genre(show: dict, wanted: str) -> bool:
     return any(wanted == g.lower() or wanted in g.lower() for g in show.get("genres") or [])
 
 
+_CATALOG_MEM: dict[tuple[str, str, int], tuple[float, float, list[dict]]] = {}
+
+
 class TvmazeClient:
     def __init__(self, cfg, cache_dir: Path | None = None):
         self.cfg = cfg
@@ -259,15 +262,25 @@ class TvmazeClient:
         per-show `weight` popularity score.
         """
         ttl = float(self.cfg.get("cache_ttl_hours", 24)) * 3600
+        pages = max(1, int(self.cfg.get("tvmaze_catalog_pages", 4) or 4))
         path = self._catalog_cache_path()
-        if path.exists() and (time.time() - path.stat().st_mtime) <= ttl:
+        mem_key = (self.base, str(self.cache_dir.resolve()), pages)
+        now = time.time()
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = -1.0
+        mem = _CATALOG_MEM.get(mem_key)
+        if mem is not None and mem[0] == mtime and (now - mem[1]) <= min(ttl, 600.0):
+            return mem[2]
+        if path.exists() and (now - mtime) <= ttl:
             try:
                 cached = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(cached, list):
+                    _CATALOG_MEM[mem_key] = (mtime, now, cached)
                     return cached
             except (OSError, ValueError):
                 pass
-        pages = max(1, int(self.cfg.get("tvmaze_catalog_pages", 4) or 4))
         shows: list[dict] = []
         seen_ids: set[int] = set()
         for page in range(pages):
@@ -294,6 +307,7 @@ class TvmazeClient:
                 try:
                     cached = json.loads(path.read_text(encoding="utf-8"))
                     if isinstance(cached, list):
+                        _CATALOG_MEM[mem_key] = (mtime, now, cached)
                         return cached
                 except (OSError, ValueError):
                     pass
@@ -302,6 +316,11 @@ class TvmazeClient:
             tmp_path = path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(shows), encoding="utf-8")
             os.replace(tmp_path, path)
+            try:
+                new_mtime = path.stat().st_mtime
+            except OSError:
+                new_mtime = now
+            _CATALOG_MEM[mem_key] = (new_mtime, now, shows)
         except OSError:
             pass
         return shows
@@ -332,7 +351,20 @@ class TvmazeClient:
         }
 
     @staticmethod
-    def _ranked(shows: list[dict]) -> list[dict]:
+    def _ranked(shows: list[dict], sort: str = "popular") -> list[dict]:
+        mode = str(sort or "popular").lower()
+        if mode == "rating":
+            return sorted(
+                shows,
+                key=lambda s: (float(s.get("rating") or 0), int(s.get("weight") or 0)),
+                reverse=True,
+            )
+        if mode == "newest":
+            return sorted(
+                shows,
+                key=lambda s: (int(s.get("year") or 0), int(s.get("weight") or 0)),
+                reverse=True,
+            )
         return sorted(
             shows,
             key=lambda s: (int(s.get("weight") or 0), float(s.get("rating") or 0)),
@@ -344,13 +376,15 @@ class TvmazeClient:
         catalog = [self._catalog_item(s) for s in self.shows_catalog()]
         return [s for s in self._ranked(catalog) if s["title"]][:limit]
 
-    def browse_tv(self, genre: str | None, page: int, limit: int = 20) -> tuple[list[dict], int]:
-        """One page of the cached catalogue, most popular first, optionally in one genre."""
+    def browse_tv(
+        self, genre: str | None, page: int, limit: int = 20, sort: str = "popular"
+    ) -> tuple[list[dict], int]:
+        """One page of the cached catalogue, ranked by sort mode, optionally in one genre."""
         wanted = str(genre or "").strip().lower()
         catalog = [self._catalog_item(s) for s in self.shows_catalog()]
         if wanted:
             catalog = [s for s in catalog if _is_tv_genre(s, wanted)]
-        ranked = self._ranked(catalog)
+        ranked = self._ranked(catalog, sort=sort)
         start = (max(1, page) - 1) * limit
         return ranked[start : start + limit], len(ranked)
 

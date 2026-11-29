@@ -421,3 +421,107 @@ def test_poster_resolver_caches_hits_and_misses(tmp_path: Path) -> None:
         assert resolver.movie_poster("Heat", 1995, "tt0113277") == ""
         assert resolver.movie_poster("Heat", 1995, "tt0113277") == ""
     assert failing == ["tt0113277"]
+
+
+def test_poster_resolver_peek_and_set_cached(tmp_path: Path) -> None:
+    cfg = make_cfg(tmp_path)
+    resolver = PosterResolver(cfg)
+    assert resolver.peek_cached("movie", "Inception", 2010, "tt1375666") is None
+
+    resolver.set_cached("movie:tt1375666", "https://img.example/inception.jpg")
+    assert (
+        resolver.peek_cached("movie", "Inception", 2010, "tt1375666")
+        == "https://img.example/inception.jpg"
+    )
+    # Empty miss values should return None on peek.
+    resolver.set_cached("tv:99", "")
+    assert resolver.peek_cached("tv", "Empty Show", 2024, 99) is None
+    # Fresh instance reads from disk/memory cache cleanly.
+    resolver2 = PosterResolver(cfg)
+    assert (
+        resolver2.peek_cached("movie", "Inception", 2010, "tt1375666")
+        == "https://img.example/inception.jpg"
+    )
+
+
+def test_library_endpoint_uses_snapshot_until_rescan(
+    client: TestClient, test_cfg: Config
+) -> None:
+    make_movie(test_cfg)
+    sync_calls = 0
+
+    def counting_sync(*_args, **_kwargs):
+        nonlocal sync_calls
+        sync_calls += 1
+        return {"movies": 1, "shows": 0, "episodes": 0, "monitored": 0}
+
+    with (
+        patch("arr.pipeline.cleanup_duplicate_folders", return_value=0),
+        patch("arr.pipeline.sync_disk_library", side_effect=counting_sync),
+        patch(
+            "arr.transmission.process.RpcClient.list_torrents",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        first = client.get("/api/library")
+        assert first.status_code == 200
+        assert sync_calls == 1
+
+        # Second call returns cached snapshot without re-running sync_disk_library.
+        second = client.get("/api/library")
+        assert second.status_code == 200
+        assert sync_calls == 1
+
+        # Explicit rescan=true triggers sync again.
+        rescan = client.get("/api/library?rescan=true")
+        assert rescan.status_code == 200
+        assert sync_calls == 2
+
+
+def test_library_storage_telemetry_and_fix_match(
+    client: TestClient, test_cfg: Config
+) -> None:
+    make_movie(test_cfg, name="Mystery Film (2020)")
+    with (
+        patch("arr.pipeline.cleanup_duplicate_folders", return_value=0),
+        patch(
+            "arr.pipeline.sync_disk_library",
+            return_value={"movies": 0, "shows": 0, "episodes": 0, "monitored": 0},
+        ),
+        patch(
+            "arr.transmission.process.RpcClient.list_torrents",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        initial = client.get("/api/library").json()
+        assert initial["storage"]["total_bytes"] > 0
+        assert initial["storage"]["free_bytes"] >= 0
+
+        resp = client.post(
+            "/api/library/match",
+            json={
+                "kind": "movie",
+                "name": "Mystery Film (2020)",
+                "external_id": "tt1375666",
+                "title": "Inception",
+                "year": 2010,
+                "poster": "https://img.example/inception.jpg",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "matched"
+
+        updated = client.get("/api/library").json()
+        movie = updated["movies"][0]
+        assert movie["imdb_id"] == "tt1375666"
+        assert movie["title"] == "Inception"
+        assert movie["year"] == 2010
+        assert movie["poster"] == "https://img.example/inception.jpg"
+
+        missing = client.post(
+            "/api/library/match",
+            json={"kind": "movie", "name": "../outside", "external_id": "tt1"},
+        )
+        assert missing.status_code == 404

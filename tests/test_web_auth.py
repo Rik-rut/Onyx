@@ -195,3 +195,51 @@ def test_full_login_flow_end_to_end(client: TestClient) -> None:
     assert relogin.json()["username"] == "onyx"
     assert relogin.json()["must_change_credentials"] is False
     assert client.get("/api/config").status_code == 200
+
+
+def test_forgot_account_logs_recovery_credentials_and_prompts_new_account(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Establish an existing non-default account first.
+    _login(client, "admin", "1234")
+    client.post("/api/auth/change-credentials", json={"username": "alice", "password": "oldpass"})
+    client.post("/api/auth/logout")
+    assert client.get("/api/auth/status").json()["authenticated"] is False
+
+    # Unauthenticated forgot request works without session and hides password from JSON.
+    with caplog.at_level("WARNING"):
+        forgot = client.post("/api/auth/forgot")
+    assert forgot.status_code == 200
+    body = forgot.json()
+    assert body["status"] == "sent"
+    assert "Password:" not in str(body)
+
+    log_text = "\n".join(r.message for r in caplog.records if r.levelname == "WARNING")
+    assert "[ACCOUNT RECOVERY]" in log_text
+    rec_user = next(
+        line.split("Username:", 1)[1].strip()
+        for line in log_text.splitlines()
+        if line.strip().startswith("Username:")
+    )
+    rec_pass = next(
+        line.split("Password:", 1)[1].strip()
+        for line in log_text.splitlines()
+        if line.strip().startswith("Password:")
+    )
+    assert rec_pass not in forgot.text
+
+    # Logging in with temporary credentials triggers must_change_credentials=True.
+    rec_login = _login(client, rec_user, rec_pass)
+    assert rec_login.status_code == 200
+    assert rec_login.json()["must_change_credentials"] is True
+
+    # Creating a new account persists and clears must_change_credentials.
+    changed = client.post(
+        "/api/auth/change-credentials", json={"username": "bob", "password": "newpass"}
+    )
+    assert changed.status_code == 200
+    assert changed.json()["must_change_credentials"] is False
+
+    client.post("/api/auth/logout")
+    assert _login(client, rec_user, rec_pass).status_code == 401
+    assert _login(client, "bob", "newpass").status_code == 200

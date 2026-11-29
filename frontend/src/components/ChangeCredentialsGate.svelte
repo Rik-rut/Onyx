@@ -38,9 +38,9 @@
     data-testid="credentials-gate"
   >
     <div class="space-y-1">
-      <div class="text-lg font-bold tracking-tight">Change your credentials</div>
+      <div class="text-lg font-bold tracking-tight">Create your new account</div>
       <p class="text-xs text-onyx-muted">
-        You signed in with the default account. Choose a new username and password to continue.
+        Choose a new username and password for this Onyx dashboard to continue.
       </p>
     </div>
 

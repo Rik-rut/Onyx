@@ -54,6 +54,30 @@ export const TV_GENRES: readonly string[] = [
   'Thriller',
 ];
 
+export const ANIME_GENRES: readonly string[] = [
+  'Action',
+  'Adventure',
+  'Comedy',
+  'Drama',
+  'Fantasy',
+  'Horror',
+  'Mecha',
+  'Mystery',
+  'Psychological',
+  'Romance',
+  'Sci-Fi',
+  'Slice of Life',
+  'Sports',
+  'Supernatural',
+  'Thriller',
+];
+
+export const BROWSE_SORTS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'popular', label: 'Popular' },
+  { value: 'rating', label: 'Top Rated' },
+  { value: 'newest', label: 'Newest' },
+];
+
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
@@ -112,13 +136,19 @@ export interface MediaItem {
   id?: string | number;
   imdb_id?: string;
   tmdb_id?: number;
+  anilist_id?: number;
   title?: string;
+  romaji_title?: string | null;
   name?: string;
   year?: number | null;
   rating?: number | string | null;
+  format?: string;
+  episodes?: number | null;
   genres?: string[];
   poster?: string;
+  banner?: string;
   overview?: string;
+  media_type?: 'movie' | 'tv';
   in_library?: boolean;
   library_status?: 'available' | 'partial' | 'monitored' | 'queued' | null;
   available_seasons?: Record<string, number[]>;
@@ -129,14 +159,25 @@ export interface DiscoverPayload {
   spotlight: MediaItem | null;
   trending_movies: MediaItem[];
   trending_tv: MediaItem[];
+  trending_anime?: MediaItem[];
   top_rated_movies: MediaItem[];
+  totals?: Record<string, number>;
   genres: string[];
   genres_by_type: Record<string, string[]>;
 }
 
+export interface TrendingPayload {
+  category: 'movies' | 'tv' | 'anime' | 'top_rated';
+  page: number;
+  total: number;
+  has_more: boolean;
+  items: MediaItem[];
+}
+
 export interface BrowsePayload {
-  media_type: 'movie' | 'tv';
+  media_type: 'movie' | 'tv' | 'anime';
   genre: string;
+  sort?: string;
   page: number;
   has_more: boolean;
   items: MediaItem[];
@@ -215,6 +256,40 @@ export interface LibraryPayload {
   movies: LibraryMovie[];
   shows: LibraryShow[];
   sync: Record<string, unknown>;
+  syncing?: boolean;
+  storage?: { free_bytes: number; total_bytes: number };
+}
+
+export interface AnimeDetails {
+  id: number;
+  anilist_id: number;
+  title: string;
+  romaji_title: string | null;
+  native_title: string | null;
+  year: number | null;
+  rating: number | null;
+  format: string;
+  status: string;
+  episodes: number | null;
+  duration: number | null;
+  genres: string[];
+  poster: string;
+  banner: string;
+  studios: string[];
+  overview: string;
+  media_type: 'movie' | 'tv';
+  episodes_list: Array<{
+    episode_number: number;
+    name: string;
+    air_date: string | null;
+    available: boolean;
+  }>;
+  episodes_count: number;
+  in_library: boolean;
+  library_status: 'available' | 'partial' | 'monitored' | 'queued' | null;
+  monitored: boolean;
+  available_seasons: Record<string, number[]>;
+  similar: MediaItem[];
 }
 
 export interface SeriesRow {
@@ -279,6 +354,35 @@ export interface ConfigValues {
   subtitles_forced_only: boolean;
   max_download_speed_kbps: number | null;
   max_upload_speed_kbps: number | null;
+}
+
+export type DownloadProfileResolution = 'any' | '2160p' | '1080p' | '720p';
+export type DownloadProfileStrategy = 'score' | 'seeds' | 'size';
+
+export interface DownloadAllSeasonSpec {
+  season_number: number;
+  episodes: number[];
+}
+
+export interface DownloadAllPayload {
+  title: string;
+  alt_title?: string;
+  tmdb_id?: number;
+  imdb_id?: string | null;
+  year?: number | null;
+  anime?: boolean;
+  seasons: DownloadAllSeasonSpec[];
+  resolution: DownloadProfileResolution;
+  strategy: DownloadProfileStrategy;
+  prefer_packs: boolean;
+}
+
+export interface DownloadAllResult {
+  status: string;
+  queued: Array<Record<string, unknown>>;
+  queued_count: number;
+  skipped_existing: number;
+  not_found: Array<{ season: number; episode: number | null }>;
 }
 
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -367,8 +471,28 @@ export const api = {
     return (await request('GET', `${BASE}/discover`)) as DiscoverPayload;
   },
 
-  async browse(mediaType: 'movie' | 'tv', genre?: string, page = 1): Promise<BrowsePayload> {
-    return (await request('GET', `${BASE}/discover/browse${buildQuery({ media_type: mediaType, genre, page })}`)) as BrowsePayload;
+  async trending(
+    category: 'movies' | 'tv' | 'anime' | 'top_rated',
+    page = 1,
+    limit = 20,
+  ): Promise<TrendingPayload> {
+    return (await request(
+      'GET',
+      `${BASE}/discover/trending${buildQuery({ category, page, limit })}`,
+    )) as TrendingPayload;
+  },
+
+  async browse(
+    mediaType: 'movie' | 'tv' | 'anime',
+    genre?: string,
+    page = 1,
+    sort?: string,
+  ): Promise<BrowsePayload> {
+    const sortParam = sort && sort !== 'popular' ? sort : undefined;
+    return (await request(
+      'GET',
+      `${BASE}/discover/browse${buildQuery({ media_type: mediaType, genre, sort: sortParam, page })}`,
+    )) as BrowsePayload;
   },
 
   async genreBrowse(genre: string, mediaType: 'movie' | 'tv'): Promise<Record<string, unknown>> {
@@ -391,16 +515,49 @@ export const api = {
     return (await request('GET', `${BASE}/tv/${showId}/details`)) as TvDetails;
   },
 
-  async releasesMovie(title: string, year?: number, imdbId?: string): Promise<ReleaseItem[]> {
-    return (await request('GET', `${BASE}/releases/movie${buildQuery({ title, year, imdb_id: imdbId })}`)) as ReleaseItem[];
+  async animeDetails(anilistId: number): Promise<AnimeDetails> {
+    return (await request('GET', `${BASE}/anime/${anilistId}/details`)) as AnimeDetails;
   },
 
-  async releasesTv(title: string, season?: number, episode?: number, pack = false): Promise<ReleaseItem[]> {
-    return (await request('GET', `${BASE}/releases/tv${buildQuery({ title, season, episode, pack })}`)) as ReleaseItem[];
+  async releasesMovie(
+    title: string,
+    year?: number,
+    imdbId?: string,
+    altTitle?: string,
+  ): Promise<ReleaseItem[]> {
+    return (await request(
+      'GET',
+      `${BASE}/releases/movie${buildQuery({ title, year, imdb_id: imdbId, alt_title: altTitle || undefined })}`,
+    )) as ReleaseItem[];
+  },
+
+  async releasesTv(
+    title: string,
+    season?: number,
+    episode?: number,
+    pack = false,
+    anime = false,
+    altTitle?: string,
+  ): Promise<ReleaseItem[]> {
+    return (await request(
+      'GET',
+      `${BASE}/releases/tv${buildQuery({
+        title,
+        season,
+        episode,
+        pack,
+        anime: anime ? true : undefined,
+        alt_title: altTitle || undefined,
+      })}`,
+    )) as ReleaseItem[];
   },
 
   async downloadRelease(release: ReleaseItem, target: Record<string, unknown>, force = false): Promise<Record<string, unknown>> {
     return (await request('POST', `${BASE}/queue/download/release`, { ...release, ...target, force })) as Record<string, unknown>;
+  },
+
+  async downloadAll(payload: DownloadAllPayload): Promise<DownloadAllResult> {
+    return (await request('POST', `${BASE}/queue/download/all`, payload)) as DownloadAllResult;
   },
 
   async downloadMagnet(magnet: string): Promise<Record<string, unknown>> {
@@ -430,12 +587,24 @@ export const api = {
     return (await request('POST', `${BASE}/queue/${encodeURIComponent(String(id))}/delete`, { confirm })) as Record<string, unknown>;
   },
 
-  async library(): Promise<LibraryPayload> {
-    return (await request('GET', `${BASE}/library`)) as LibraryPayload;
+  async library(rescan = false): Promise<LibraryPayload> {
+    const query = rescan ? '?rescan=true' : '';
+    return (await request('GET', `${BASE}/library${query}`)) as LibraryPayload;
   },
 
   async libraryAction(action: string, kind: 'movie' | 'tv', name: string, confirm = false): Promise<Record<string, unknown>> {
     return (await request('POST', `${BASE}/library/${action}`, { kind, name, confirm })) as Record<string, unknown>;
+  },
+
+  async matchLibrary(payload: {
+    kind: 'movie' | 'tv';
+    name: string;
+    external_id: string;
+    title?: string | null;
+    year?: number | null;
+    poster?: string | null;
+  }): Promise<Record<string, unknown>> {
+    return (await request('POST', `${BASE}/library/match`, payload)) as Record<string, unknown>;
   },
 
   async series(): Promise<SeriesRow[]> {

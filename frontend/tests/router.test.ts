@@ -5,6 +5,11 @@ test('static views resolve from the history path', () => {
   expect(resolve('/', '').view).toBe('discover');
   expect(resolve('/movies', '').view).toBe('movies');
   expect(resolve('/tv/', '').view).toBe('tv');
+  expect(resolve('/anime', '').view).toBe('anime');
+  expect(resolve('/trending/movies', '').view).toBe('trending');
+  expect(resolve('/trending/tv', '').params.category).toBe('tv');
+  expect(resolve('/trending/anime', '').params.category).toBe('anime');
+  expect(resolve('/trending/invalid', '')).toBe(null);
   expect(resolve('/queue', '').view).toBe('queue');
   expect(resolve('/settings', '').view).toBe('settings');
 });
@@ -22,22 +27,29 @@ test('detail routes extract typed params', () => {
   expect(show.view).toBe('tvshow');
   expect(show.params.showId).toBe('456');
   expect(show.params.q).toBe('breaking bad');
+  const anime = resolve('/anime/21', '');
+  expect(anime.view).toBe('animedetail');
+  expect(anime.params.anilistId).toBe('21');
 });
 
-test('query parsing keeps only q and genre', () => {
-  const matched = resolve('/search', '?q=the%20lake&genre=Comedy&csrf=abc');
+test('query parsing keeps only q, genre, and sort', () => {
+  const matched = resolve('/search', '?q=the%20lake&genre=Comedy&sort=rating&csrf=abc');
   expect(matched.view).toBe('search');
-  expect(matched.params).toEqual({ q: 'the lake', genre: 'Comedy' });
+  expect(matched.params).toEqual({ q: 'the lake', genre: 'Comedy', sort: 'rating' });
 });
 
 test('pathFor round-trips through resolve', () => {
   for (const [view, params] of [
     ['discover', {}],
+    ['trending', { category: 'movies' }],
+    ['trending', { category: 'anime' }],
     ['queue', {}],
     ['search', { q: 'the lake' }],
-    ['tv', { genre: 'Drama' }],
+    ['tv', { genre: 'Drama', sort: 'rating' }],
+    ['anime', { genre: 'Fantasy' }],
     ['movie', { imdbId: 'tt1375666' }],
     ['tvshow', { showId: '456' }],
+    ['animedetail', { anilistId: '21' }],
   ]) {
     const path = pathFor(view, params);
     const [bare, query] = path.split('?', 2);

@@ -1,12 +1,13 @@
-// Reactive Discover feed: lazily fetches /api/discover once and keeps a
-// scheduled retry window so a failed scrape degrades to an error panel instead
-// of blanking the page.
+// Reactive Discover feed: lazily fetches /api/discover once, keeps a scheduled
+// retry window on failure, and tracks total counts per trending category.
 import { api } from '../../lib/api';
 import type { DiscoverPayload } from '../../lib/api';
 
 declare const globalThis: {
   setTimeout: (callback: () => void, ms: number) => unknown;
 };
+
+export type TrendingCategory = 'movies' | 'tv' | 'anime';
 
 export const RETRY_MS = 5000;
 
@@ -17,7 +18,20 @@ const feed = $state({
   retryScheduled: false,
 });
 
+const totals = $state<Record<TrendingCategory, number>>({
+  movies: 0,
+  tv: 0,
+  anime: 0,
+});
+
 let pendingAttempt: Promise<DiscoverPayload | null> = Promise.resolve(null);
+
+function initTotals(value: DiscoverPayload): void {
+  const counts = value.totals ?? {};
+  totals.movies = counts.trending_movies ?? value.trending_movies?.length ?? 0;
+  totals.tv = counts.trending_tv ?? value.trending_tv?.length ?? 0;
+  totals.anime = counts.trending_anime ?? value.trending_anime?.length ?? 0;
+}
 
 function attempt(): Promise<DiscoverPayload | null> {
   feed.retryScheduled = false;
@@ -27,6 +41,7 @@ function attempt(): Promise<DiscoverPayload | null> {
       feed.payload = value;
       feed.failures = 0;
       feed.loading = false;
+      initTotals(value);
       return value;
     },
     () => {
@@ -40,6 +55,10 @@ function attempt(): Promise<DiscoverPayload | null> {
     },
   );
   return pendingAttempt;
+}
+
+export function trendingTotal(category: TrendingCategory): number {
+  return totals[category];
 }
 
 export function lastAttempt(): Promise<DiscoverPayload | null> {

@@ -11,7 +11,6 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from arr.db import DB
-from arr.interactive.library_view import get_library_movies, get_library_shows
 from arr.log import get_logger
 from arr.metadata.matching import pick_match
 from arr.metadata.posters import PosterResolver
@@ -26,6 +25,7 @@ from arr.pipeline import (
     _rpc,
     remove_download_and_files,
 )
+from arr.web.library_cache import get_library_cache
 
 logger = get_logger("library")
 router = APIRouter(prefix="/api", tags=["library"])
@@ -37,6 +37,15 @@ class LibraryItemRequest(BaseModel):
     kind: Literal["movie", "tv"]
     name: str
     confirm: bool = False
+
+
+class LibraryMatchRequest(BaseModel):
+    kind: Literal["movie", "tv"]
+    name: str
+    external_id: str
+    title: str | None = None
+    year: int | None = None
+    poster: str | None = None
 
 
 class MonitorSeriesRequest(BaseModel):
@@ -110,70 +119,22 @@ async def _live_torrents(cfg: Any) -> dict[str, dict[str, Any]] | None:
     return {str(t.get("hashString", "")).lower(): t for t in torrents if t.get("hashString")}
 
 
-def _library_payload(
-    cfg: Any,
-    live: dict[str, dict[str, Any]],
-    raw_movies: list[dict[str, Any]],
-    raw_shows: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    db = _db(cfg)
-    try:
-        movies: list[dict[str, Any]] = []
-        for raw in raw_movies:
-            entry = Path(str(raw["path"]))
-            title, year = _title_and_year(entry)
-            records = _records_for(db, entry)
-            movies.append(
-                {
-                    "name": entry.name,
-                    "title": title or entry.name,
-                    "year": year,
-                    "path": str(entry),
-                    "file_count": raw["file_count"],
-                    "size_mb": round(raw["size_mb"], 1),
-                    "primary_ext": raw["primary_ext"],
-                    "imdb_id": next((r["imdb_id"] for r in records if r.get("imdb_id")), None),
-                    "seeding": any(_hash_live(r, live) for r in records),
-                    "poster": _poster_url("movie", entry.name),
-                }
-            )
-        shows: list[dict[str, Any]] = []
-        for raw in raw_shows:
-            entry = Path(str(raw["path"]))
-            title, year = _title_and_year(entry)
-            row = _find_monitored(db, title)
-            records = _records_for(db, entry)
-            shows.append(
-                {
-                    "name": entry.name,
-                    "title": title or entry.name,
-                    "year": year,
-                    "path": str(entry),
-                    "seasons_count": raw["seasons_count"],
-                    "episodes_count": raw["episodes_count"],
-                    "monitored_count": raw.get("monitored_count", 0),
-                    "missing": raw.get("missing", []),
-                    "monitored": row is not None,
-                    "monitored_id": int(row["id"]) if row else None,
-                    "tmdb_id": int(row["tmdb_id"]) if row else None,
-                    "seeding": any(_hash_live(r, live) for r in records),
-                    "poster": _poster_url("tv", entry.name),
-                }
-            )
-        return movies, shows
-    finally:
-        db.close()
-
-
-def _hash_live(rec: dict[str, Any], live: dict[str, dict[str, Any]]) -> bool:
-    return bool(rec.get("infohash")) and str(rec["infohash"]).lower() in live
-
-
 def _cover_url(cfg: Any, kind: str, entry: Path) -> str:
     title, year = _title_and_year(entry)
     resolver = PosterResolver(cfg)
     db = _db(cfg)
     try:
+        manual = db.get_library_match(kind, entry.name)
+        if manual:
+            if manual.get("poster"):
+                return str(manual["poster"])
+            ext_id = str(manual.get("external_id") or "")
+            m_title = str(manual.get("title") or title)
+            m_year = manual.get("year") if manual.get("year") is not None else year
+            if kind == "movie":
+                return resolver.movie_poster(m_title, m_year, ext_id or None)
+            tid = int(ext_id) if ext_id.isdigit() else None
+            return resolver.show_poster(m_title, m_year, tid)
         if kind == "movie":
             imdb = next((r["imdb_id"] for r in _records_for(db, entry) if r.get("imdb_id")), None)
             return resolver.movie_poster(title, year, imdb)
@@ -240,24 +201,47 @@ def _track(cfg: Any, title: str, year: int | None) -> dict[str, Any]:
 
 
 @router.get("/library")
-async def get_library(request: Request) -> dict[str, Any]:
+async def get_library(request: Request, rescan: bool = False) -> dict[str, Any]:
     cfg = request.app.state.cfg
-    lib_root = Path(str(cfg.get("library_root", "downloads"))).resolve()
-    movies_dir = lib_root / "movies"
-    tv_dir = lib_root / "tv-shows"
+    cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
 
-    logger.info(f"Scanning media library root: {lib_root}")
     try:
-        from arr.pipeline import cleanup_duplicate_folders, sync_disk_library
-
-        # R2.3/R3.1: a rescan collapses leftover raw folders and re-indexes disk media.
-        await asyncio.to_thread(cleanup_duplicate_folders, cfg)
-        sync_stats = await asyncio.to_thread(sync_disk_library, cfg)
-        raw_movies = await asyncio.to_thread(get_library_movies, movies_dir, cfg)
-        raw_shows = await asyncio.to_thread(get_library_shows, tv_dir, cfg)
         live = await _live_torrents(cfg) or {}
-        movies, shows = await asyncio.to_thread(_library_payload, cfg, live, raw_movies, raw_shows)
-        return {"movies": movies, "shows": shows, "sync": sync_stats}
+        snapshot = cache.get_snapshot()
+
+        if rescan or (not cache.synced and not cache.syncing):
+            from arr.pipeline import cleanup_duplicate_folders, sync_disk_library
+
+            cache.set_syncing(True)
+            try:
+                await asyncio.to_thread(cleanup_duplicate_folders, cfg)
+                sync_stats = await asyncio.to_thread(sync_disk_library, cfg, skip_cleanup=True)
+                refreshed = await asyncio.to_thread(
+                    cache.refresh, cfg, live_torrents=live, sync_stats=sync_stats
+                )
+                cache.mark_synced()
+            finally:
+                cache.set_syncing(False)
+            movies, shows = refreshed.movies, refreshed.shows
+            sync_out = refreshed.sync_stats
+            storage_out = refreshed.disk_space
+        elif snapshot is None:
+            refreshed = await asyncio.to_thread(cache.refresh, cfg, live_torrents=live)
+            movies, shows = refreshed.movies, refreshed.shows
+            sync_out = refreshed.sync_stats
+            storage_out = refreshed.disk_space
+        else:
+            movies, shows = snapshot.with_live_torrents(live)
+            sync_out = snapshot.sync_stats
+            storage_out = snapshot.disk_space
+
+        return {
+            "movies": movies,
+            "shows": shows,
+            "sync": sync_out,
+            "syncing": cache.syncing,
+            "storage": storage_out,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to scan library: {e}") from e
 
@@ -305,6 +289,13 @@ async def delete_library_item(request: Request, body: LibraryItemRequest) -> dic
     untracked = False
     if body.kind == "tv":
         untracked = await asyncio.to_thread(_untrack_for_delete, cfg, entry)
+    db = _db(cfg)
+    try:
+        db.delete_library_match(body.kind, body.name)
+    finally:
+        db.close()
+    cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
+    await asyncio.to_thread(cache.refresh, cfg)
     logger.info(
         f"Deleted library entry '{body.name}' "
         f"({torrents_removed} torrent(s), {files_removed} path(s))"
@@ -337,6 +328,8 @@ async def remove_library_seed(request: Request, body: LibraryItemRequest) -> dic
         if str(torrent.get("hashString", "")).lower() in infohashes:
             await rpc.remove(torrent["id"], delete_data=False)
             removed += 1
+    cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
+    await asyncio.to_thread(cache.refresh, cfg)
     return {"status": "seed_removed" if removed else "not_seeding", "removed": removed}
 
 
@@ -347,7 +340,10 @@ async def track_library_show(request: Request, body: LibraryItemRequest) -> dict
     cfg = request.app.state.cfg
     entry = _entry_path(cfg, "tv", body.name)
     title, year = _title_and_year(entry)
-    return await asyncio.to_thread(_track, cfg, title, year)
+    result = await asyncio.to_thread(_track, cfg, title, year)
+    cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
+    await asyncio.to_thread(cache.refresh, cfg)
+    return result
 
 
 @router.post("/library/untrack")
@@ -357,7 +353,55 @@ async def untrack_library_show(request: Request, body: LibraryItemRequest) -> di
     cfg = request.app.state.cfg
     entry = _entry_path(cfg, "tv", body.name)
     title, _ = _title_and_year(entry)
-    return await asyncio.to_thread(_untrack, cfg, title)
+    result = await asyncio.to_thread(_untrack, cfg, title)
+    cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
+    await asyncio.to_thread(cache.refresh, cfg)
+    return result
+
+
+@router.post("/library/match")
+async def match_library_item(request: Request, body: LibraryMatchRequest) -> dict[str, Any]:
+    """Manually bind an existing library entry to an IMDb or TVMaze metadata ID."""
+    cfg = request.app.state.cfg
+    entry = _entry_path(cfg, body.kind, body.name)
+    ext_id = str(body.external_id or "").strip()
+    if not ext_id:
+        raise HTTPException(status_code=422, detail="external_id is required.")
+
+    parsed_title, parsed_year = _title_and_year(entry)
+    title = (body.title or "").strip() or parsed_title or entry.name
+    year = body.year if body.year is not None else parsed_year
+    poster = (body.poster or "").strip() or None
+
+    def _save_match() -> None:
+        db = _db(cfg)
+        try:
+            db.upsert_library_match(
+                body.kind,
+                entry.name,
+                ext_id,
+                title=title,
+                year=year,
+                poster=poster,
+            )
+        finally:
+            db.close()
+        if poster:
+            key = f"movie:{ext_id}" if body.kind == "movie" else f"tv:{ext_id}"
+            PosterResolver(cfg).set_cached(key, poster)
+
+    await asyncio.to_thread(_save_match)
+    cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
+    await asyncio.to_thread(cache.refresh, cfg)
+    return {
+        "status": "matched",
+        "kind": body.kind,
+        "name": entry.name,
+        "external_id": ext_id,
+        "title": title,
+        "year": year,
+        "poster": poster or _poster_url(body.kind, entry.name),
+    }
 
 
 @router.get("/series")
@@ -405,6 +449,8 @@ async def monitor_series(request: Request, body: MonitorSeriesRequest) -> dict[s
         logger.info(
             f"Added series to monitor list: '{body.title}' (id={series_id}, tmdb={body.tmdb_id})"
         )
+        cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
+        await asyncio.to_thread(cache.refresh, cfg)
         return {"status": "monitored", "id": series_id, "title": body.title}
     finally:
         db.close()
@@ -417,6 +463,8 @@ async def unmonitor_series(request: Request, series_id: int) -> dict[str, str]:
     try:
         db.untrack_series(series_id)
         logger.info(f"Stopped monitoring series ID {series_id}")
+        cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
+        await asyncio.to_thread(cache.refresh, cfg)
         return {"status": "unmonitored", "id": str(series_id)}
     finally:
         db.close()

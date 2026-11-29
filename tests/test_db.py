@@ -118,3 +118,29 @@ def test_sqlite_concurrent_read_write(tmp_path):
 
     assert errors == []
 
+
+def test_library_matches_crud_and_migration(tmp_path):
+    db = DB(tmp_path / "arr.db")
+    db.upsert_library_match(
+        "movie",
+        "Unknown Clip (2020)",
+        "tt1375666",
+        title="Inception",
+        year=2010,
+        poster="https://img.example/inception.jpg",
+    )
+    row = db.get_library_match("movie", "Unknown Clip (2020)")
+    assert row is not None
+    assert row["external_id"] == "tt1375666"
+    assert row["title"] == "Inception"
+    assert len(db.list_library_matches()) == 1
+
+    db.upsert_library_match(
+        "movie", "Unknown Clip (2020)", "tt0816692", title="Interstellar", year=2014
+    )
+    assert db.get_library_match("movie", "Unknown Clip (2020)")["external_id"] == "tt0816692"
+
+    db.delete_library_match("movie", "Unknown Clip (2020)")
+    assert db.get_library_match("movie", "Unknown Clip (2020)") is None
+    db.close()
+

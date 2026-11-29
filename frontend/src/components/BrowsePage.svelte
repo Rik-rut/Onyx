@@ -1,7 +1,7 @@
-<!-- Dedicated /movies and /tv genre-filtered endless browse pages. -->
+<!-- Dedicated /movies, /tv, and /anime genre-filtered & sortable endless browse pages. -->
 <script lang="ts">
-  import { MOVIE_GENRES, TV_GENRES } from '../lib/api';
-  import { currentPath, navigate, route, setLocation } from '../lib/router.svelte';
+  import { ANIME_GENRES, BROWSE_SORTS, MOVIE_GENRES, TV_GENRES } from '../lib/api';
+  import { currentPath, route, setLocation } from '../lib/router.svelte';
   import PosterCard from './PosterCard.svelte';
   import {
     ensureVisible,
@@ -16,39 +16,55 @@
     sentinelHost,
     visible,
   } from '../lib/stores/browse.svelte';
+  import type { BrowseKind } from '../lib/stores/browse.svelte';
 
   const match = $derived(route());
-  const view = $derived(match?.view === 'tv' ? 'tv' : 'movies');
-  const kind = $derived(view === 'tv' ? 'tv' : 'movie');
+  const view = $derived(
+    match?.view === 'tv' ? 'tv' : match?.view === 'anime' ? 'anime' : 'movies',
+  );
+  const kind = $derived<BrowseKind>(
+    view === 'tv' ? 'tv' : view === 'anime' ? 'anime' : 'movie',
+  );
   const genre = $derived(match?.params?.genre ?? '');
-  const heading = $derived(view === 'tv' ? 'TV Shows' : 'Movies');
+  const sort = $derived(match?.params?.sort ?? 'popular');
+  const heading = $derived(
+    view === 'tv' ? 'TV Shows' : view === 'anime' ? 'Anime' : 'Movies',
+  );
 
   // Show curated genre chips for the active media type, plus any additional
   // genres observed in loaded items (keeping the chip list stable when filtering).
   const chips = $derived.by(() => {
-    const base = kind === 'tv' ? TV_GENRES : MOVIE_GENRES;
+    const base = kind === 'tv' ? TV_GENRES : kind === 'anime' ? ANIME_GENRES : MOVIE_GENRES;
     const dynamic = feedGenres();
     const merged = new Set<string>([...dynamic, ...base]);
     if (genre) merged.add(genre);
     return [...merged];
   });
 
+  const sortOptions = $derived(
+    kind === 'anime'
+      ? [...BROWSE_SORTS, { value: 'airing', label: 'Airing Now' }]
+      : [...BROWSE_SORTS],
+  );
+
   const items = $derived(visible());
   const loading = $derived(isLoading());
   const err = $derived(errorMessage());
 
   $effect(() => {
-    void refresh(kind, genre);
+    void refresh(kind, genre, sort);
   });
 
   $effect(() => {
     void items.length;
-    ensureVisible(gridHost(), gridRows(), () => loadMore(kind, genre), sentinelHost());
+    ensureVisible(gridHost(), gridRows(), () => loadMore(kind, genre, sort), sentinelHost());
   });
 
-  function selectGenre(nextGenre: string): void {
-    const target = nextGenre === genre ? '' : nextGenre;
-    const search = target ? `?genre=${encodeURIComponent(target)}` : '';
+  function pushParams(nextGenre: string, nextSort: string): void {
+    const parts: string[] = [];
+    if (nextGenre) parts.push(`genre=${encodeURIComponent(nextGenre)}`);
+    if (nextSort && nextSort !== 'popular') parts.push(`sort=${encodeURIComponent(nextSort)}`);
+    const search = parts.length ? `?${parts.join('&')}` : '';
     setLocation(currentPath(), search);
     try {
       window.history.pushState({}, '', `${currentPath()}${search}`);
@@ -57,18 +73,23 @@
     }
   }
 
+  function selectGenre(nextGenre: string): void {
+    const target = nextGenre === genre ? '' : nextGenre;
+    pushParams(target, sort);
+  }
+
+  function selectSort(event: Event): void {
+    const select = event.currentTarget as HTMLSelectElement;
+    pushParams(genre, select.value || 'popular');
+  }
+
   function clearFilter(): void {
-    setLocation(currentPath(), '');
-    try {
-      window.history.pushState({}, '', currentPath());
-    } catch {
-      // jsdom / test fallback
-    }
+    pushParams('', sort);
   }
 </script>
 
 <div class="flex flex-col gap-6" data-testid="browse-page" data-view={view}>
-  <!-- Header + active filter indicator -->
+  <!-- Header + active filter indicator + sort control -->
   <div class="flex flex-wrap items-end justify-between gap-3">
     <div>
       <h1 class="text-2xl sm:text-3xl font-black text-white tracking-tight">
@@ -79,26 +100,42 @@
       </p>
     </div>
 
-    {#if genre}
-      <button
-        class="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 bg-onyx-surface hover:bg-onyx-raised border border-onyx-border text-xs font-semibold text-slate-300 hover:text-white transition-colors cursor-pointer"
-        type="button"
-        data-testid="browse-clear-filter"
-        onclick={clearFilter}
-      >
-        <span>Clear filter</span>
-        <span aria-hidden="true">&times;</span>
-      </button>
-    {:else}
-      <button
-        class="sr-only"
-        type="button"
-        data-testid="browse-clear-filter"
-        onclick={clearFilter}
-      >
-        Clear filter
-      </button>
-    {/if}
+    <div class="flex items-center gap-2.5">
+      <label class="flex items-center gap-2 text-xs text-slate-400">
+        <span>Sort</span>
+        <select
+          class="rounded-xl px-3 py-2 bg-onyx-surface border border-onyx-border text-xs font-medium text-white focus:outline-none focus:border-indigo-500 cursor-pointer"
+          data-testid="browse-sort"
+          value={sort}
+          onchange={selectSort}
+        >
+          {#each sortOptions as option (option.value)}
+            <option value={option.value}>{option.label}</option>
+          {/each}
+        </select>
+      </label>
+
+      {#if genre}
+        <button
+          class="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 bg-onyx-surface hover:bg-onyx-raised border border-onyx-border text-xs font-semibold text-slate-300 hover:text-white transition-colors cursor-pointer"
+          type="button"
+          data-testid="browse-clear-filter"
+          onclick={clearFilter}
+        >
+          <span>Clear filter</span>
+          <span aria-hidden="true">&times;</span>
+        </button>
+      {:else}
+        <button
+          class="sr-only"
+          type="button"
+          data-testid="browse-clear-filter"
+          onclick={clearFilter}
+        >
+          Clear filter
+        </button>
+      {/if}
+    </div>
   </div>
 
   <!-- Genre chips -->
@@ -126,7 +163,7 @@
       class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 sm:gap-5"
       data-testid="browse-grid"
     >
-      {#each items as item (String(item.imdb_id ?? item.tmdb_id ?? item.id ?? item.title ?? ''))}
+      {#each items as item (String(item.anilist_id ?? item.imdb_id ?? item.tmdb_id ?? item.id ?? item.title ?? ''))}
         <PosterCard {item} {kind} fluid={true} />
       {/each}
     </div>
@@ -157,7 +194,7 @@
       <button
         type="button"
         class="rounded-xl px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
-        onclick={() => void refresh(kind, genre)}
+        onclick={() => void refresh(kind, genre, sort)}
       >
         Try again
       </button>

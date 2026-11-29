@@ -18,6 +18,7 @@ class ImdbError(Exception):
 
 
 _TITLE_RE = re.compile(r"/title/(tt\d+)/")
+_CHART_MEM: dict[tuple[str, str, str], tuple[float, float, list[dict]]] = {}
 
 
 def warn(msg: str) -> None:
@@ -365,13 +366,35 @@ class ImdbClient:
         """Most popular movies right now (IMDb Moviemeter, curated fallback)."""
         return self._chart("/chart/moviemeter/", "movie", limit, _CURATED_TRENDING_MOVIES)
 
+    def trending_movies_page(self, page: int = 1, limit: int = 20) -> tuple[list[dict], int]:
+        """One page of IMDb Moviemeter (up to 100 items) with total count."""
+        offset = (max(1, page) - 1) * limit
+        return self._chart_page(
+            "/chart/moviemeter/", "movie", offset, limit, _CURATED_TRENDING_MOVIES
+        )
+
     def trending_tv(self, limit: int = 20) -> list[dict]:
         """Most popular TV shows right now (IMDb TVMeter, curated fallback)."""
         return self._chart("/chart/tvmeter/", "tv", limit, _CURATED_TRENDING_TV)
 
+    def trending_tv_page(self, page: int = 1, limit: int = 20) -> tuple[list[dict], int]:
+        """One page of IMDb TVMeter (up to 100 items) with total count."""
+        offset = (max(1, page) - 1) * limit
+        return self._chart_page("/chart/tvmeter/", "tv", offset, limit, _CURATED_TRENDING_TV)
+
     def top_rated_movies(self, limit: int = 20) -> list[dict]:
         """IMDb Top 250 movies (curated fallback)."""
         return self._chart("/chart/top/", "movie", limit, _CURATED_TOP_RATED)
+
+    def top_rated_movies_page(self, page: int = 1, limit: int = 20) -> tuple[list[dict], int]:
+        """One page of IMDb Top 250 movies with total count."""
+        offset = (max(1, page) - 1) * limit
+        return self._chart_page("/chart/top/", "movie", offset, limit, _CURATED_TOP_RATED)
+
+    def chart_total(self, path: str) -> int | None:
+        """Cached item count for a chart path if already parsed in memory."""
+        mem = _CHART_MEM.get((self.base, str(self.cache_dir.resolve()), path))
+        return len(mem[2]) if mem is not None else None
 
     def movies_by_genre(
         self, genre: str | list[str], limit: int = 20, sort: str = "moviemeter"
@@ -420,16 +443,50 @@ class ImdbClient:
             pool = [dict(i) for i in _CURATED_TRENDING_MOVIES]
         return self._enrich_with_suggestions(pool, limit)
 
+    def _chart_raw(self, path: str, media_type: str, fallback: list[dict]) -> list[dict]:
+        key = f"chart:{path}"
+        mem_key = (self.base, str(self.cache_dir.resolve()), path)
+        ttl = float(self.cfg.get("cache_ttl_hours", 24)) * 3600
+        cp = self._cache_path(key)
+        now = time.time()
+        try:
+            mtime = cp.stat().st_mtime
+        except OSError:
+            mtime = -1.0
+        if self._session is None:
+            mem = _CHART_MEM.get(mem_key)
+            if mem is not None and mem[0] == mtime and (now - mem[1]) <= min(ttl, 600.0):
+                return [dict(row) for row in mem[2]]
+
+        try:
+            html = self._cached_get(key, f"{self.base}{path}")
+        except ImdbError:
+            return [dict(row) for row in fallback]
+        items = self._parse_title_list(html, media_type)
+        if not items:
+            return [dict(row) for row in fallback]
+        if self._session is None:
+            try:
+                new_mtime = cp.stat().st_mtime
+            except OSError:
+                new_mtime = now
+            _CHART_MEM[mem_key] = (new_mtime, now, [dict(row) for row in items])
+        return items
+
+    def _chart_page(
+        self, path: str, media_type: str, offset: int, limit: int, fallback: list[dict]
+    ) -> tuple[list[dict], int]:
+        raw = self._chart_raw(path, media_type, fallback)
+        total = len(raw)
+        if offset >= total:
+            return [], total
+        sliced = raw[offset : offset + limit]
+        return self._enrich_with_suggestions(sliced, len(sliced)), total
+
     def _chart(
         self, path: str, media_type: str, limit: int, fallback: list[dict]
     ) -> list[dict]:
-        try:
-            html = self._cached_get(f"chart:{path}", f"{self.base}{path}")
-        except ImdbError:
-            return self._enrich_with_suggestions(fallback, limit)
-        items = self._parse_title_list(html, media_type)
-        if not items:
-            return self._enrich_with_suggestions(fallback, limit)
+        items = self._chart_raw(path, media_type, fallback)
         return self._enrich_with_suggestions(items, limit)
 
     @staticmethod

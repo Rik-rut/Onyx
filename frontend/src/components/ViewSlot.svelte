@@ -4,10 +4,12 @@
 <script lang="ts">
   import { route } from '../lib/router.svelte';
   import DiscoverPage from './DiscoverPage.svelte';
+  import TrendingPage from './TrendingPage.svelte';
   import BrowsePage from './BrowsePage.svelte';
   import SearchPage from './SearchPage.svelte';
   import MovieDetailPage from './MovieDetailPage.svelte';
   import TvDetailPage from './TvDetailPage.svelte';
+  import AnimeDetailPage from './AnimeDetailPage.svelte';
   import LibraryPage from './LibraryPage.svelte';
   import MonitoredPage from './MonitoredPage.svelte';
   import QueuePage from './QueuePage.svelte';
@@ -19,12 +21,16 @@
 
 {#if view === 'login'}
   <LoginPage />
+{:else if view === 'trending'}
+  <TrendingPage />
 {:else if view === 'search'}
   <SearchPage />
 {:else if view === 'movie'}
   <MovieDetailPage />
 {:else if view === 'tvshow'}
   <TvDetailPage />
+{:else if view === 'animedetail'}
+  <AnimeDetailPage />
 {:else if view === 'library'}
   <LibraryPage />
 {:else if view === 'queue'}
@@ -33,7 +39,7 @@
   <MonitoredPage />
 {:else if view === 'settings'}
   <SettingsPage />
-{:else if view === 'movies' || view === 'tv'}
+{:else if view === 'movies' || view === 'tv' || view === 'anime'}
   <BrowsePage />
 {:else}
   <DiscoverPage />

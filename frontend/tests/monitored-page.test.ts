@@ -4,6 +4,7 @@ import { flushSync } from 'svelte';
 import ConfirmDialog from '../src/components/ConfirmDialog.svelte';
 import MonitoredPage from '../src/components/MonitoredPage.svelte';
 import { invalidate, refresh } from '../src/lib/stores/library.svelte';
+import { invalidate as invalidateMonitored } from '../src/lib/stores/monitored.svelte';
 import { currentPath, setLocation } from '../src/lib/router.svelte';
 import { confirmation } from '../src/lib/stores/ui.svelte';
 import type { LibraryShow, SeriesRow } from '../src/lib/api';
@@ -102,6 +103,7 @@ async function seed(): Promise<void> {
   ];
   serve();
   invalidate();
+  invalidateMonitored();
   await refresh();
   calls.length = 0;
 }
@@ -184,5 +186,13 @@ test('clicking a card navigates to its TV detail route', async () => {
 
   flushSync(() => card(rendered.container, 13).click());
   expect(currentPath()).toBe('/tv/1404');
+
+  // Re-mounting MonitoredPage renders cached series without refetching /api/series.
+  const callsBeforeRevisit = calls.filter((c) => c === 'GET /api/series').length;
+  setLocation('/monitored');
+  const revisited = render(MonitoredPage);
+  await settle();
+  expect(revisited.container.querySelectorAll('[data-testid="monitored-card"]')).toHaveLength(2);
+  expect(calls.filter((c) => c === 'GET /api/series').length).toBe(callsBeforeRevisit);
   globalThis.fetch = realFetch;
 });

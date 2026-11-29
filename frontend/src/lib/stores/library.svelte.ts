@@ -6,6 +6,8 @@ import type { LibraryMovie, LibraryShow } from '../../lib/api';
 interface Cache {
   movies: LibraryMovie[];
   shows: LibraryShow[];
+  syncing: boolean;
+  storage: { free_bytes: number; total_bytes: number } | null;
   fetchedAt: number;
 }
 
@@ -40,11 +42,21 @@ export function seededTitles(): number {
   return [...movies(), ...shows()].filter((item) => item.seeding).length;
 }
 
-export async function refresh(): Promise<void> {
-  const scanned = await api.library();
+export function isSyncing(): boolean {
+  return cache.cached?.syncing ?? false;
+}
+
+export function storageInfo(): { free_bytes: number; total_bytes: number } | null {
+  return cache.cached?.storage ?? null;
+}
+
+export async function refresh(rescan = false): Promise<void> {
+  const scanned = await api.library(rescan);
   cache.cached = {
     movies: scanned.movies,
     shows: scanned.shows,
+    syncing: Boolean(scanned.syncing),
+    storage: scanned.storage ?? null,
     fetchedAt: Date.now(),
   };
 }
