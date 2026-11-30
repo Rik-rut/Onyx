@@ -35,7 +35,7 @@ test('detail routes extract typed params', () => {
   expect(anime.params.anilistId).toBe('21');
 });
 
-test('query parsing keeps q, genre, sort and kind', () => {
+test('query parsing keeps q, genre, sort, kind and tab', () => {
   const matched = resolve('/search', '?q=the%20lake&genre=Comedy&sort=rating&csrf=abc');
   expect(matched.view).toBe('search');
   expect(matched.params).toEqual({ q: 'the lake', genre: 'Comedy', sort: 'rating' });
@@ -46,6 +46,14 @@ test('query parsing keeps q, genre, sort and kind', () => {
   expect(collection.params).toEqual({ kind: 'music' });
 });
 
+test('music chart tabs and genre ids survive a deep link', () => {
+  const music = resolve('/music', '?tab=playlists&genre=132&csrf=abc');
+  expect(music.view).toBe('music');
+  expect(music.params).toEqual({ tab: 'playlists', genre: '132' });
+  // /music with no tab is the Songs default; the page resolves that itself.
+  expect(resolve('/music', '').params).toEqual({});
+});
+
 test('pathFor round-trips through resolve', () => {
   for (const [view, params] of [
     ['discover', {}],
@@ -53,6 +61,9 @@ test('pathFor round-trips through resolve', () => {
     ['trending', { category: 'anime' }],
     ['queue', {}],
     ['music', {}],
+    ['music', { tab: 'songs', genre: '0' }],
+    ['music', { tab: 'playlists', genre: '132' }],
+    ['music', { tab: 'albums' }],
     ['playlists', {}],
     ['search', { q: 'the lake' }],
     ['library', { kind: 'music' }],

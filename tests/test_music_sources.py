@@ -18,8 +18,17 @@ import respx
 
 from arr.config.settings import DEFAULTS, Config
 from arr.core.models import MusicKind, MusicPlaylist, MusicSource, MusicTrack
-from arr.music.errors import MusicSourceError
-from arr.music.sources import SPOTIFY_RAILS, DeezerClient, MusicSources, SpotifyClient, parse_link
+from arr.music.errors import DependencyUnavailable, MusicSourceError
+from arr.music.sources import (
+    DEFAULT_CHART_LIMIT,
+    SPOTIFY_RAILS,
+    ChartData,
+    DeezerClient,
+    MusicGenre,
+    MusicSources,
+    SpotifyClient,
+    parse_link,
+)
 
 EMBED = "https://open.spotify.com/embed"
 API = "https://api.deezer.com"
@@ -53,11 +62,11 @@ def embed_html(rows: list[dict], name: str = "Today's Top Hits", next_cursor: st
     return f'<html><script id="__NEXT_DATA__" type="application/json">{blob}</script></html>'
 
 
-def track_html(art: str) -> str:
-    """The shape of a track's embed page: the entity names a visualIdentity.
+def track_html(art: str, album: str = "", album_id: str = "") -> str:
+    """A track's embed page: album fields plus a visualIdentity image list.
 
-    The image list is what carries the album cover — the largest of them, the
-    640px one, is the art the library row should show.
+    The image list carries the album cover — the largest (640px) one is the
+    art the library row should show.
     """
     entity = {
         "type": "track",
@@ -75,6 +84,10 @@ def track_html(art: str) -> str:
             ]
         },
     }
+    if album:
+        entity["album"] = {"name": album, "id": album_id}
+    elif album_id:
+        entity["albumId"] = album_id
     payload = {"props": {"pageProps": {"state": {"data": {"entity": entity}}}}}
     blob = json.dumps(payload)
     return f'<html><script id="__NEXT_DATA__" type="application/json">{blob}</script></html>'
@@ -84,7 +97,7 @@ def row(index: int, playable: bool = True, art: str = "") -> dict:
     """One Spotify track row: uri carries the id, subtitle is the artist line.
 
     ``art`` is per-track artwork, which the live embed page does not send at
-    all; the rule that matters is that such a row inherits the list's cover.
+    all; a row without one stays blank rather than inheriting the list's cover.
     """
     out = {
         "uri": f"spotify:track:TRK{index:03d}",
@@ -114,6 +127,30 @@ def chart_row(index: int) -> dict:
     }
 
 
+def chart_card(index: int, kind: str) -> dict:
+    """A Deezer chart album/playlist card: own cover and its own link."""
+    ident = 200 + index
+    return {
+        "id": ident,
+        "title": f"{kind.title()} {index}",
+        "link": f"https://www.deezer.com/{kind}/{ident}",
+        "cover_big": f"https://cd.al/{kind}-{index}.jpg",
+    }
+
+
+def deezer_chart(
+    tracks: list[dict] | None = None,
+    albums: list[dict] | None = None,
+    playlists: list[dict] | None = None,
+) -> dict:
+    """The single Deezer chart response that backs all three tabs."""
+    return {
+        "tracks": {"data": tracks if tracks is not None else [], "total": 0},
+        "albums": {"data": albums if albums is not None else [], "total": 0},
+        "playlists": {"data": playlists if playlists is not None else [], "total": 0},
+    }
+
+
 def deezer_track(index: int) -> MusicTrack:
     """A ready-made Deezer track, for the duck-typed fake clients below."""
     return MusicTrack(
@@ -135,7 +172,9 @@ def test_spotify_playlist_maps_the_embed_shape():
             return_value=httpx.Response(200, text=embed_html([row(1), row(2)]))
         )
         playlist = asyncio.run(
-            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "XYZ")
+            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(
+                MusicKind.PLAYLIST, "XYZ", covers=False
+            )
         )
     assert playlist is not None and playlist.complete is True
     assert playlist.name == "Today's Top Hits"
@@ -163,7 +202,9 @@ def test_spotify_walks_cursors_and_translates_an_api_url_to_the_embed_page():
         )
         respx.get(f"{EMBED}/playlist/XYZ").mock(return_value=httpx.Response(200, text=first))
         playlist = asyncio.run(
-            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "XYZ")
+            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(
+                MusicKind.PLAYLIST, "XYZ", covers=False
+            )
         )
         # respx's call list belongs to the mock, so it is read while it is live.
         requested = [str(call.request.url) for call in respx.calls]
@@ -182,7 +223,9 @@ def test_spotify_a_full_tranche_with_no_cursor_is_reported_incomplete():
             return_value=httpx.Response(200, text=embed_html([row(i) for i in range(1, 51)]))
         )
         playlist = asyncio.run(
-            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "XYZ")
+            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(
+                MusicKind.PLAYLIST, "XYZ", covers=False
+            )
         )
     assert len(playlist.tracks) == 50
     assert playlist.complete is False
@@ -194,7 +237,9 @@ def test_spotify_a_short_tranche_is_the_end_of_the_list():
             return_value=httpx.Response(200, text=embed_html([row(i) for i in range(1, 8)]))
         )
         playlist = asyncio.run(
-            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "XYZ")
+            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(
+                MusicKind.PLAYLIST, "XYZ", covers=False
+            )
         )
     assert len(playlist.tracks) == 7 and playlist.complete is True
 
@@ -240,7 +285,9 @@ def test_spotify_an_album_read_names_tracks_with_the_album():
     with respx.mock:
         respx.get(f"{EMBED}/album/ALB1").mock(return_value=httpx.Response(200, text=html))
         playlist = asyncio.run(
-            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.ALBUM, "ALB1")
+            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(
+                MusicKind.ALBUM, "ALB1", covers=False
+            )
         )
     assert playlist.name == "The Album"
     assert playlist.tracks[0].album == "The Album"
@@ -306,15 +353,35 @@ def test_deezer_search_metadata_and_an_empty_result_set():
 
 
 def test_deezer_playlist_read_is_complete_once_the_cursor_ends():
+    """Identity comes from the collection endpoint; rows from its /tracks page."""
+    identity = {
+        "id": 7983699971,
+        "title": "My Playlist",
+        "cover_xl": "https://cd.al/playlist.jpg",
+        "link": "https://www.deezer.com/playlist/7983699971",
+    }
     page = {"data": [chart_row(i) for i in range(1, 4)], "next": ""}
     with respx.mock:
-        respx.get(f"{API}/playlist/7983699971").mock(return_value=httpx.Response(200, json=page))
+        respx.get(f"{API}/playlist/7983699971").mock(
+            return_value=httpx.Response(200, json=identity)
+        )
+        respx.get(f"{API}/playlist/7983699971/tracks").mock(
+            return_value=httpx.Response(200, json=page)
+        )
         playlist = asyncio.run(
             DeezerClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "7983699971")
         )
+        urls = [str(call.request.url) for call in respx.calls]
     assert playlist.complete is True and len(playlist.tracks) == 3
+    assert playlist.name == "My Playlist"
+    assert playlist.cover == "https://cd.al/playlist.jpg", "the playlist's own cover"
     assert playlist.url == "https://www.deezer.com/playlist/7983699971"
     assert [t.order for t in playlist.tracks] == [1, 2, 3]
+    assert [t.cover for t in playlist.tracks] == [f"https://cd.al/{i}.jpg" for i in (1, 2, 3)]
+    assert urls == [
+        f"{API}/playlist/7983699971",
+        f"{API}/playlist/7983699971/tracks?index=1&limit=100",
+    ], "identity first, then the paged track list"
 
 
 def test_deezer_a_search_card_is_a_pointer_not_a_read():
@@ -342,6 +409,176 @@ def test_deezer_an_error_payload_becomes_the_reason_the_source_failed():
         with pytest.raises(MusicSourceError) as raised:
             asyncio.run(DeezerClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "1"))
     assert "Invalid API application id" in raised.value.message
+
+
+# ---------------------------------------------------------------------------
+# 1.1 Deezer genres and the global / genre chart
+
+
+def test_deezer_genres_pin_all_first_and_keep_the_apis_order():
+    with respx.mock:
+        respx.get(f"{API}/genre").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": 132, "name": "Rock"},
+                        {"id": 0, "name": "All"},  # a duplicate All is not listed twice
+                        {"id": "116", "name": "R&B"},
+                        {"name": "no id"},
+                        "not a row",
+                        {"id": 85, "name": "Pop"},
+                    ]
+                },
+            )
+        )
+        genres = asyncio.run(DeezerClient(cfg(), http=httpx.AsyncClient()).genres())
+    assert genres == [
+        MusicGenre("0", "All"),
+        MusicGenre("132", "Rock"),
+        MusicGenre("116", "R&B"),
+        MusicGenre("85", "Pop"),
+    ]
+    assert genres[0].id == "0", "the global chart is the first choice"
+
+
+def test_deezer_chart_parses_all_three_buckets_in_order_with_their_own_links():
+    with respx.mock:
+        respx.get(f"{API}/chart/0", params={"index": "1", "limit": "3"}).mock(
+            return_value=httpx.Response(
+                200,
+                json=deezer_chart(
+                    tracks=[chart_row(3), chart_row(1), chart_row(2)],
+                    albums=[chart_card(1, "album"), chart_card(2, "album")],
+                    playlists=[chart_card(3, "playlist")],
+                ),
+            )
+        )
+        chart = asyncio.run(DeezerClient(cfg(), http=httpx.AsyncClient()).chart("0", 3))
+    assert [t.source_id for t in chart.tracks] == [
+        "3000000003", "3000000001", "3000000002"
+    ], "chart order is preserved, not sorted"
+    assert [t.cover for t in chart.tracks] == [
+        "https://cd.al/3.jpg", "https://cd.al/1.jpg", "https://cd.al/2.jpg"
+    ]
+    assert [c.name for c in chart.albums] == ["Album 1", "Album 2"]
+    assert [c.url for c in chart.albums] == [
+        "https://www.deezer.com/album/201", "https://www.deezer.com/album/202"
+    ]
+    assert chart.playlists[0].name == "Playlist 3"
+    assert chart.playlists[0].url == "https://www.deezer.com/playlist/203"
+    assert chart.playlists[0].cover == "https://cd.al/playlist-3.jpg"
+    assert all(card.complete is False for card in (*chart.albums, *chart.playlists))
+    assert chart.genres == [], "genres are gathered by the aggregate, not the chart reader"
+
+
+def test_deezer_genre_chart_reads_the_genre_id_and_defaults_to_a_bounded_limit():
+    with respx.mock:
+        respx.get(
+            f"{API}/chart/132", params={"index": "1", "limit": str(DEFAULT_CHART_LIMIT)}
+        ).mock(return_value=httpx.Response(200, json=deezer_chart(tracks=[chart_row(8)])))
+        chart = asyncio.run(DeezerClient(cfg(), http=httpx.AsyncClient()).chart("132"))
+    assert [t.source_id for t in chart.tracks] == ["3000000008"]
+
+
+def test_deezer_chart_honours_the_limit_for_each_bucket_independently():
+    with respx.mock:
+        respx.get(f"{API}/chart/0", params={"index": "1", "limit": "2"}).mock(
+            return_value=httpx.Response(
+                200,
+                json=deezer_chart(
+                    tracks=[chart_row(i) for i in range(1, 5)],
+                    albums=[chart_card(i, "album") for i in range(1, 5)],
+                    playlists=[chart_card(i, "playlist") for i in range(1, 5)],
+                ),
+            )
+        )
+        chart = asyncio.run(DeezerClient(cfg(), http=httpx.AsyncClient()).chart(0, 2))
+    assert len(chart.tracks) == len(chart.albums) == len(chart.playlists) == 2
+    assert [t.source_id for t in chart.tracks] == ["3000000001", "3000000002"]
+
+
+def test_deezer_chart_skips_malformed_rows_without_losing_the_good_ones():
+    with respx.mock:
+        respx.get(f"{API}/chart/0", params={"index": "1", "limit": "5"}).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "tracks": {"data": [None, {}, "junk", chart_row(2), chart_row(1)], "total": 5},
+                    "albums": {"data": [{"title": "no id"}, chart_card(1, "album")], "total": 2},
+                    "playlists": {"data": [{"id": 9}], "total": 1},  # no title: not a card
+                },
+            )
+        )
+        chart = asyncio.run(DeezerClient(cfg(), http=httpx.AsyncClient()).chart(0, 5))
+    assert [t.source_id for t in chart.tracks] == ["3000000002", "3000000001"]
+    assert [c.name for c in chart.albums] == ["Album 1"]
+    assert chart.playlists == []
+
+
+def test_deezer_genres_and_chart_explain_empty_and_non_json_payloads():
+    client = DeezerClient(cfg(), http=httpx.AsyncClient())
+    with respx.mock:
+        respx.get(f"{API}/genre").mock(return_value=httpx.Response(200, text="not json"))
+        with pytest.raises(MusicSourceError) as raised:
+            asyncio.run(client.genres())
+    assert raised.value.source == "deezer" and "JSON" in raised.value.message
+
+    for payload in ({}, {"data": []}, {"data": "not a list"}, {"data": [{"name": "no id"}]}):
+        with respx.mock:
+            respx.get(f"{API}/genre").mock(return_value=httpx.Response(200, json=payload))
+            with pytest.raises(MusicSourceError):
+                asyncio.run(client.genres())
+
+    with respx.mock:
+        respx.get(f"{API}/chart/0").mock(
+            return_value=httpx.Response(200, json={"error": {"message": "quota exceeded"}})
+        )
+        with pytest.raises(MusicSourceError) as raised:
+            asyncio.run(client.chart("0"))
+    assert "quota exceeded" in raised.value.message
+    with respx.mock:
+        respx.get(f"{API}/chart/0").mock(return_value=httpx.Response(200, json={}))
+        with pytest.raises(MusicSourceError):
+            asyncio.run(client.chart("0"))
+
+
+class ChartClient:
+    """A Deezer stand-in for aggregate isolation: each half can fail separately."""
+
+    def __init__(self, *, chart_fails: bool = False, genres_fail: bool = False) -> None:
+        self.chart_fails = chart_fails
+        self.genres_fail = genres_fail
+
+    async def chart(self, genre="0", limit=0):  # noqa: ANN001 - duck-typed client
+        if self.chart_fails:
+            raise MusicSourceError("deezer", "chart is down")
+        return ChartData(tracks=[deezer_track(1)])
+
+    async def genres(self):  # noqa: ANN001 - duck-typed client
+        if self.genres_fail:
+            raise MusicSourceError("deezer", "genres are down")
+        return [MusicGenre("0", "All"), MusicGenre("132", "Rock")]
+
+
+def test_charts_keeps_genres_when_the_chart_fails_and_reports_the_error():
+    music = MusicSources(
+        cfg(), spotify=Silent(), deezer=ChartClient(chart_fails=True), youtube=Silent()
+    )
+    data, errors = asyncio.run(music.charts("songs"))
+    assert data.tracks == []
+    assert data.genres[0] == MusicGenre("0", "All")
+    assert errors == {"deezer": "chart is down"}
+
+
+def test_charts_keeps_the_chart_when_the_genre_list_fails():
+    music = MusicSources(
+        cfg(), spotify=Silent(), deezer=ChartClient(genres_fail=True), youtube=Silent()
+    )
+    data, errors = asyncio.run(music.charts("albums", "132", 5))
+    assert [t.source_id for t in data.tracks] == ["3000000001"]
+    assert data.genres == [], "a failed genre list contributes no choices"
+    assert errors == {"deezer": "genres are down"}
 
 
 # ---------------------------------------------------------------------------
@@ -543,44 +780,23 @@ def test_music_can_be_switched_off_without_probing_anything():
 
 
 # ---------------------------------------------------------------------------
-# 10.1 artwork on every row
+# 1.3 artwork belongs to the track, never to its playlist
 
 
-def test_every_spotify_row_inherits_the_playlist_cover():
-    """The embed page sends list art and nothing per track, so rows take the list's cover.
+def test_spotify_rows_keep_only_their_own_art_not_the_playlist_cover():
+    """A list's art stays on the playlist object; an artless row stays blank.
 
-    A 98-track playlist that rendered as 98 initials was the bug: the artwork a
-    person is scanning is the artwork of the list the track belongs to.  A row
-    that does carry its own art keeps it, which is why the fill is a fallback
-    rather than an overwrite.
+    Copying the playlist cover onto every row was the bug: a playlist spanning
+    several albums showed the same picture for each song.  Blank is honest —
+    the UI shows initials until that row's own page answers.
     """
+    own = "https://i.scdn.co/own.jpg"
     with respx.mock:
         respx.get(f"{EMBED}/playlist/XYZ").mock(
-            return_value=httpx.Response(
-                200, text=embed_html([row(1), row(2, art="https://i.scdn.co/own.jpg")])
-            )
-        )
-        playlist = asyncio.run(
-            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "XYZ")
-        )
-    assert playlist is not None
-    assert playlist.tracks[0].cover == "https://i.scdn.co/big.jpg", "no art of its own: the list's"
-    assert playlist.tracks[1].cover == "https://i.scdn.co/own.jpg", "per-track art wins"
-    assert all(track.cover for track in playlist.tracks)
-
-
-def test_spotify_rows_get_their_albums_covers_from_their_own_pages():
-    """A playlist spanning many albums: each row's own page is read for the
-    album's cover, so the grid shows the album a track belongs to, not the
-    list it was pasted from.  A page that refuses costs that row alone — it
-    falls back to the list's cover instead of failing the read.
-    """
-    with respx.mock:
-        respx.get(f"{EMBED}/playlist/XYZ").mock(
-            return_value=httpx.Response(200, text=embed_html([row(1), row(2)]))
+            return_value=httpx.Response(200, text=embed_html([row(1), row(2, art=own)]))
         )
         respx.get(f"{EMBED}/track/TRK001").mock(
-            return_value=httpx.Response(200, text=track_html("https://i.scdn.co/album-1.jpg"))
+            return_value=httpx.Response(403, text="denied")
         )
         respx.get(f"{EMBED}/track/TRK002").mock(
             return_value=httpx.Response(403, text="denied")
@@ -589,13 +805,44 @@ def test_spotify_rows_get_their_albums_covers_from_their_own_pages():
             SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "XYZ")
         )
     assert playlist is not None
+    assert playlist.cover == "https://i.scdn.co/big.jpg", "the playlist keeps its own art"
+    assert playlist.tracks[0].cover == "", "no art of its own: initials, not the list's cover"
+    assert playlist.tracks[1].cover == own, "a row's own art is never overwritten"
+
+
+def test_spotify_rows_get_their_albums_metadata_from_their_own_pages():
+    """Each row's own page supplies its album, album id and cover, not the list's.
+
+    A page that refuses costs that row alone: its text metadata stays and its
+    cover stays blank, which is what the initials fallback is for.
+    """
+    with respx.mock:
+        respx.get(f"{EMBED}/playlist/XYZ").mock(
+            return_value=httpx.Response(200, text=embed_html([row(1), row(2)]))
+        )
+        respx.get(f"{EMBED}/track/TRK001").mock(
+            return_value=httpx.Response(
+                200,
+                text=track_html("https://i.scdn.co/album-1.jpg", "Album One", "ALB001"),
+            )
+        )
+        respx.get(f"{EMBED}/track/TRK002").mock(return_value=httpx.Response(403, text="denied"))
+        playlist = asyncio.run(
+            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "XYZ")
+        )
+    assert playlist is not None
     # The 640px image wins over the 300px one: the row shows the album, sharp.
-    assert playlist.tracks[0].cover == "https://i.scdn.co/album-1.jpg"
-    assert playlist.tracks[1].cover == "https://i.scdn.co/big.jpg", "a refusal: the list's cover"
+    first = playlist.tracks[0]
+    assert first.cover == "https://i.scdn.co/album-1.jpg"
+    # The row already named its album, so only the missing id is filled in.
+    assert (first.album, first.album_id) == ("Album 1", "ALB001")
+    second = playlist.tracks[1]
+    assert second.cover == "", "a refusal does not substitute the playlist cover"
+    assert (second.album, second.album_id) == ("Album 2", "")
 
 
-def test_a_read_without_covers_does_not_read_the_rows_own_pages():
-    """A rail that only needs a name and a list does not pay for 50 album covers."""
+def test_a_read_without_enrichment_does_not_read_the_rows_own_pages():
+    """A rail that only needs a name and a list does not pay for per-row lookups."""
     with respx.mock:
         respx.get(f"{EMBED}/playlist/XYZ").mock(
             return_value=httpx.Response(200, text=embed_html([row(1), row(2)]))
@@ -608,13 +855,154 @@ def test_a_read_without_covers_does_not_read_the_rows_own_pages():
                 MusicKind.PLAYLIST, "XYZ", covers=False
             )
         )
+        requested = [str(call.request.url) for call in respx.calls]
     assert playlist is not None
-    # No track page was read, so nothing inherited the album's art — the list
-    # cover filled both rows, exactly the pre-enrichment behaviour.
-    assert [track.cover for track in playlist.tracks] == [
-        "https://i.scdn.co/big.jpg",
-        "https://i.scdn.co/big.jpg",
-    ]
+    assert requested == [f"{EMBED}/playlist/XYZ"], "no per-track page was read"
+    assert [track.cover for track in playlist.tracks] == ["", ""], "initials-friendly blanks"
+    assert playlist.cover == "https://i.scdn.co/big.jpg", "the playlist still has its own art"
+
+
+class GateSession:
+    """A session that records how many track pages are open at the same time."""
+
+    def __init__(self, count: int) -> None:
+        self.pages = {
+            f"{EMBED}/playlist/XYZ": embed_html([row(i) for i in range(1, count + 1)])
+        }
+        for index in range(1, count + 1):
+            self.pages[f"{EMBED}/track/TRK{index:03d}"] = track_html(
+                f"https://i.scdn.co/album-{index}.jpg", f"Album {index}", f"ALB{index:03d}"
+            )
+        self.active = 0
+        self.peak = 0
+
+    async def get(self, url: str, *, timeout: float = 12.0):  # noqa: ANN001
+        if url.startswith(f"{EMBED}/track/"):
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            await asyncio.sleep(0)
+            self.active -= 1
+        return httpx.Response(200, text=self.pages[url])
+
+
+def test_spotify_enrichment_is_bounded_to_eight_parallel_page_reads():
+    """Bounded concurrency: enough pages to be quick, few enough not to be refused."""
+    session = GateSession(20)
+    playlist = asyncio.run(
+        SpotifyClient(cfg(), http=session).read(MusicKind.PLAYLIST, "XYZ")
+    )
+    assert playlist is not None
+    assert 1 < session.peak <= 8, f"peak concurrency was {session.peak}"
+    assert all(track.cover for track in playlist.tracks)
+
+
+def test_enrich_fills_one_tracks_metadata_from_its_own_page():
+    track = MusicTrack(source=MusicSource.SPOTIFY, source_id="TRK001", title="Track 1")
+    music = MusicSources(cfg(), spotify=SpotifyClient(cfg(), http=httpx.AsyncClient()),
+                         deezer=Silent(), youtube=Silent())
+    with respx.mock:
+        respx.get(f"{EMBED}/track/TRK001").mock(
+            return_value=httpx.Response(
+                200, text=track_html("https://i.scdn.co/album-1.jpg", "Album One", "ALB001")
+            )
+        )
+        asyncio.run(music.enrich("spotify", track))
+    assert (track.album, track.album_id, track.cover) == (
+        "Album One", "ALB001", "https://i.scdn.co/album-1.jpg"
+    )
+
+
+class Exploding:
+    """A client whose enrichment fails in one of the expected best-effort ways."""
+
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    async def enrich(self, track: MusicTrack) -> None:
+        raise self.exc
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [MusicSourceError("spotify", "refused"), DependencyUnavailable("no binary")],
+)
+def test_enrich_swallows_source_and_binary_failures(failure):
+    track = MusicTrack(source=MusicSource.SPOTIFY, source_id="TRK001", title="Track 1")
+    music = MusicSources(cfg(), spotify=Exploding(failure), deezer=Silent(), youtube=Silent())
+    asyncio.run(music.enrich("spotify", track))  # must not raise
+    assert (track.album, track.album_id, track.cover) == ("", "", "")
+
+
+def test_enrich_ignores_an_unknown_source():
+    track = MusicTrack(source=MusicSource.SPOTIFY, source_id="TRK001")
+    music = MusicSources(cfg(), spotify=Exploding(RuntimeError("boom")),
+                         deezer=Silent(), youtube=Silent())
+    asyncio.run(music.enrich("nowhere", track))
+
+
+class Counting:
+    """A client that records which rows it was asked to enrich."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def enrich(self, track: MusicTrack) -> None:
+        self.calls.append(track.source_id)
+        track.cover = "https://i.scdn.co/enriched.jpg"
+
+
+def blank_track(index: int, filled: bool = False) -> MusicTrack:
+    track = MusicTrack(source=MusicSource.SPOTIFY, source_id=f"TRK{index:03d}")
+    if filled:
+        track.album = "Already Known"
+        track.album_id = "ALBKNOWN"
+        track.cover = "https://i.scdn.co/known.jpg"
+    return track
+
+
+def test_enrich_collection_does_not_re_enrich_a_track_that_already_has_metadata():
+    """An unchanged row costs nothing on the next sweep."""
+    counter = Counting()
+    playlist = MusicPlaylist(
+        source=MusicSource.SPOTIFY,
+        tracks=[blank_track(1, filled=True), blank_track(2)],
+    )
+    returned = asyncio.run(
+        MusicSources(cfg(), spotify=counter, deezer=Silent(), youtube=Silent()).enrich_collection(
+            playlist
+        )
+    )
+    assert returned is playlist
+    assert counter.calls == ["TRK002"], "the filled row was not looked up again"
+    assert playlist.tracks[0].cover == "https://i.scdn.co/known.jpg"
+    assert playlist.tracks[1].cover == "https://i.scdn.co/enriched.jpg"
+
+
+def test_enrich_collection_only_touches_the_visible_window():
+    counter = Counting()
+    playlist = MusicPlaylist(
+        source=MusicSource.SPOTIFY,
+        tracks=[blank_track(i) for i in range(1, 5)],
+    )
+    asyncio.run(
+        MusicSources(cfg(), spotify=counter, deezer=Silent(), youtube=Silent())
+        .enrich_collection(playlist, limit=2)
+    )
+    assert counter.calls == ["TRK001", "TRK002"]
+    assert playlist.tracks[3].cover == "", "beyond the window: untouched"
+
+
+def test_enrich_collection_defaults_to_twenty_visible_tracks():
+    counter = Counting()
+    playlist = MusicPlaylist(
+        source=MusicSource.SPOTIFY,
+        tracks=[blank_track(i) for i in range(1, 26)],
+    )
+    asyncio.run(
+        MusicSources(cfg(), spotify=counter, deezer=Silent(), youtube=Silent())
+        .enrich_collection(playlist)
+    )
+    assert len(counter.calls) == 20
 
 
 def test_a_deezer_read_gives_every_row_its_own_album_art():
@@ -697,9 +1085,11 @@ class Railed:
 
 
 def test_trending_interleaves_the_editorial_rails_deduplicated():
-    """One playlist's whole tranche used to be the entire chart: thirty rows,
-    thirty copies of one cover.  One row per rail per pass keeps the cover a
-    row inherits varied, and a track listed in two rails keeps its first row.
+    """One playlist's whole tranche used to be the entire chart: one image on
+    every row.  One row per rail per pass keeps the chart varied using each
+    track's own cover, and a track listed in two rails keeps its first row.
+    The fake rails below carry their own covers; no playlist cover is copied
+    onto a row by the aggregate.
     """
     rails: dict[str, list[MusicTrack]] = {}
     for number, (rail_id, _label) in enumerate(SPOTIFY_RAILS[:3]):

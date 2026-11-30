@@ -62,6 +62,29 @@ class ParsedLink:
     url: str = ""
 
 
+@dataclass
+class MusicGenre:
+    """A chart genre: ``id`` is the value the chart endpoint expects."""
+
+    id: str
+    name: str
+
+
+@dataclass
+class ChartData:
+    """The ordered buckets of one chart response, plus the genre choices.
+
+    A single Deezer ``/chart/{genre}`` answer supplies all three content types;
+    the caller picks the bucket its active tab renders.  Chart cards are
+    pointers, not reads, so their ``complete`` stays false until opened.
+    """
+
+    tracks: list[MusicTrack] = field(default_factory=list)
+    albums: list[MusicPlaylist] = field(default_factory=list)
+    playlists: list[MusicPlaylist] = field(default_factory=list)
+    genres: list[MusicGenre] = field(default_factory=list)
+
+
 def parse_link(url: str) -> ParsedLink | None:
     """Classify a pasted link, or ``None`` when Onyx has no reader for it.
 
@@ -187,20 +210,20 @@ def _cover(value: Any) -> str:
     return ""
 
 
-def _fill_covers(tracks: list[MusicTrack], cover: str) -> list[MusicTrack]:
-    """Give every track artwork, falling back to the list the track belongs to.
-
-    A Spotify playlist read carries the playlist's own art but no per-track art
-    at all, so an unfilled read renders a rail of initials.  The parent cover is
-    the honest fallback: it is the artwork of the album or playlist the track
-    came from, which is what a person scanning the rail is looking for.
-    """
-    if not cover:
-        return tracks
-    for track in tracks:
-        if not track.cover:
-            track.cover = cover
-    return tracks
+def _album_fields(entity: dict[str, Any]) -> tuple[str, str]:
+    """Album name and id from a track page, which hangs them in several shapes."""
+    raw = entity.get("album")
+    if isinstance(raw, dict):
+        name = _text(raw.get("name") or raw.get("title"))
+        ident = _id(raw.get("id"))
+    elif isinstance(raw, str):
+        name, ident = _text(raw), ""
+    else:
+        name, ident = "", ""
+    return (
+        name or _text(entity.get("albumName") or entity.get("album_name")),
+        ident or _id(entity.get("albumId") or entity.get("album_id")),
+    )
 
 
 def _numbered(tracks: list[MusicTrack]) -> list[MusicTrack]:
@@ -410,42 +433,54 @@ class SpotifyClient:
             raise MusicSourceError("spotify", f"Spotify answered HTTP {status}")
         return getattr(response, "text", "") or ""
 
-    async def _track_cover(self, track_id: str) -> str:
-        """The album cover from one track's embed page, ``""`` when it has none.
+    async def _track_meta(self, track_id: str) -> tuple[str, str, str]:
+        """(album name, album id, cover) from one track's own embed page.
 
-        A playlist page names its tracks without their art, and the library
-        wants the album a track belongs to, not the list it was pasted from,
-        so each row's own page is the door.  Any failure — a shell page, a
-        refused request, a network blip — leaves the row without art and the
-        caller's fallback does the rest.
+        A playlist page names its tracks without their album or art, and the
+        library wants the release a track belongs to — not the list it was
+        pasted from — so the row's own page is the only door.  Any failure (a
+        shell page, a refusal, a network blip) yields three empty strings: an
+        unresolved track stays blank for the initials fallback rather than
+        borrowing another collection's artwork.
         """
         try:
             payload = _next_data(await self._page(f"{EMBED_BASE}/track/{track_id}"))
-        except MusicSourceError:
-            return ""
+        except Exception:  # best effort: one refused row must not fail the read
+            return "", "", ""
         entity = _walk_for_visual(payload)
         if not entity:
-            return ""
+            return "", "", ""
+        album, album_id = _album_fields(entity)
         visual = entity.get("visualIdentity")
-        if not isinstance(visual, dict):
-            return ""
-        return _cover(visual.get("image"))
+        cover = _cover(visual.get("image")) if isinstance(visual, dict) else ""
+        return album, album_id, cover
 
-    async def _fill_track_covers(self, tracks: list[MusicTrack]) -> None:
-        """Give every artless row its album's cover, eight pages at a time.
+    async def _fill_track_meta(self, tracks: list[MusicTrack]) -> None:
+        """Fill missing album, album id and cover, eight pages at a time.
 
         Eight at a time: the embed page is a browser's door, and a flood of
-        parallel requests is what makes a site start refusing them.
+        parallel requests is what makes a site start refusing them.  Rows that
+        already carry all three fields are never re-enriched.
         """
         gate = asyncio.Semaphore(8)
 
         async def one(track: MusicTrack) -> None:
-            if track.cover:
+            if track.album and track.album_id and track.cover:
                 return
             async with gate:
-                track.cover = await self._track_cover(track.source_id)
+                album, album_id, cover = await self._track_meta(track.source_id)
+                if not track.album:
+                    track.album = album
+                if not track.album_id:
+                    track.album_id = album_id
+                if not track.cover:
+                    track.cover = cover
 
         await asyncio.gather(*(one(t) for t in tracks))
+
+    async def enrich(self, track: MusicTrack) -> None:
+        """Fill this track's missing source metadata from its own page."""
+        await self._fill_track_meta([track])
 
     async def read(
         self, kind: MusicKind, ref: str, covers: bool = True
@@ -457,10 +492,11 @@ class SpotifyClient:
         ``complete=False`` — Onyx downloads what it saw, and a later sweep
         declines to prune because "absent" meant nothing.
 
-        ``covers`` switches the per-track enrichment on and off: a read the
-        person is about to download (a sweep, a pasted link) pays for each
-        row's album cover, while a rail that only needs a name and a list
-        does not.
+        ``covers`` switches per-track enrichment on and off: a read for a
+        person about to download pays for each row's own album metadata,
+        while a rail that only needs a name and a list does not.  A watch
+        sweep should read with ``covers=False`` and then enrich only the
+        tracks it will actually download (``MusicSources.enrich_collection``).
         """
         url = f"{EMBED_BASE}/{kind.value}/{ref}"
         name = subtitle = cover = ""
@@ -502,13 +538,12 @@ class SpotifyClient:
             url = cursor
         if not tracks:
             return None
-        # The list page names its tracks without their art, so each row's own
-        # embed page is read for it: the album the track belongs to.  A page
-        # that will not answer costs that row alone — it then inherits the
-        # list's own cover rather than rendering as a rail of initials.
+        # The list page names its tracks without their album or art, so each
+        # row's own embed page is read for that metadata.  A page that will not
+        # answer costs that row alone: it stays blank for the initials fallback
+        # rather than borrowing the playlist's artwork.
         if covers:
-            await self._fill_track_covers(tracks)
-        _fill_covers(tracks, cover)
+            await self._fill_track_meta(tracks)
         return MusicPlaylist(
             source=MusicSource.SPOTIFY,
             playlist_id=ref,
@@ -526,6 +561,10 @@ class SpotifyClient:
 
 
 DEEZER_API = "https://api.deezer.com"
+# Genre 0 is Deezer's global chart.  A chart tab shows a grid, not a whole
+# catalogue, so a caller that asks for no limit still gets a bounded result.
+DEEZER_ALL_GENRE = "0"
+DEFAULT_CHART_LIMIT = 10
 
 
 @dataclass
@@ -605,6 +644,65 @@ class DeezerClient:
             url=_text(row.get("link")),
         )
 
+    async def genres(self) -> list[MusicGenre]:
+        """The keyless genre choices, with "All" pinned first for the global chart."""
+        data = await self._json(f"{DEEZER_API}/genre")
+        rows = data.get("data")
+        if not isinstance(rows, list) or not rows:
+            raise MusicSourceError("deezer", "Deezer sent an empty genre list")
+        out = [MusicGenre(DEEZER_ALL_GENRE, "All")]
+        seen = {DEEZER_ALL_GENRE}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ident = _id(row.get("id"))
+            name = _text(row.get("name"))
+            if not ident or not name or ident in seen:
+                continue
+            out.append(MusicGenre(ident, name))
+            seen.add(ident)
+        if len(out) == 1:
+            raise MusicSourceError("deezer", "Deezer's genre list had no usable entries")
+        return out
+
+    @staticmethod
+    def _chart_rows(bucket: Any) -> list[dict]:
+        """The data list of one chart bucket, with unusable rows dropped."""
+        rows = bucket.get("data") if isinstance(bucket, dict) else None
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict) and _id(row.get("id"))]
+
+    async def chart(self, genre: str | int = 0, limit: int = 0) -> ChartData:
+        """One global or genre chart, in the order Deezer ranked it.
+
+        A single response carries songs, albums and playlists; all three are
+        kept so the active tab can pick its bucket without another request.
+        Cards are pointers: they carry Deezer's own link and cover, but no
+        track list until :meth:`read` opens them.
+        """
+        cap = limit or DEFAULT_CHART_LIMIT
+        data = await self._json(f"{DEEZER_API}/chart/{genre}?index=1&limit={cap}")
+        buckets = tuple(data.get(key) for key in ("tracks", "albums", "playlists"))
+        if not any(isinstance(bucket, dict) for bucket in buckets):
+            raise MusicSourceError("deezer", "Deezer sent an empty chart")
+        tracks = [
+            self._track(row)
+            for row in self._chart_rows(buckets[0])
+            if _text(row.get("title_short") or row.get("title"))
+        ][:cap]
+        albums = [
+            self._card(row, MusicKind.ALBUM)
+            for row in self._chart_rows(buckets[1])
+            if _text(row.get("title"))
+        ][:cap]
+        playlists = [
+            self._card(row, MusicKind.PLAYLIST)
+            for row in self._chart_rows(buckets[2])
+            if _text(row.get("title"))
+        ][:cap]
+        return ChartData(tracks=tracks, albums=albums, playlists=playlists)
+
     async def trending(self, limit: int = 0) -> list[MusicTrack]:
         """The Deezer chart, paged until the requested limit."""
         cap = limit or 50
@@ -654,6 +752,11 @@ class DeezerClient:
     ) -> MusicPlaylist | None:
         """Read a Deezer playlist, album or artist (an artist fans out to its albums).
 
+        A playlist/album is read in two steps: the collection endpoint supplies
+        its identity (name, own cover, link), then the paged ``/tracks``
+        endpoint supplies the rows.  A card's cover is never copied onto those
+        rows — each track keeps its own album art, or stays blank.
+
         ``covers`` is accepted for the shared reader shape: Deezer's rows carry
         their own art, so there is nothing to enrich.
         """
@@ -675,26 +778,31 @@ class DeezerClient:
                 complete=True,
             )
         path = kind.value  # "playlist" | "album"
-        rows, complete = await self._paged(f"{DEEZER_API}/{path}/{ref}?index=1&limit=100")
+        identity = await self._json(f"{DEEZER_API}/{path}/{ref}")
+        rows, complete = await self._paged(
+            f"{DEEZER_API}/{path}/{ref}/tracks?index=1&limit=100"
+        )
         if not rows:
             return None
-        head = rows[0]
-        album = head.get("album") or {}
-        name = _text(head.get("title")) if kind is MusicKind.PLAYLIST else _text(album.get("title"))
         return MusicPlaylist(
             source=MusicSource.DEEZER,
             playlist_id=ref,
-            name=name or f"Deezer {path} {ref}",
+            name=_text(identity.get("title")) or f"Deezer {path} {ref}",
             cover=_cover(
-                (head.get("playlist") or {}).get("cover_xl")
-                or album.get("cover_xl")
-                or head.get("cover_big")
+                identity.get("cover_xl")
+                or identity.get("cover_big")
+                or identity.get("cover")
+                or identity.get("picture_big")
             ),
-            url=f"https://www.deezer.com/{path}/{ref}",
+            url=_text(identity.get("link")) or f"https://www.deezer.com/{path}/{ref}",
             kind=kind,
             tracks=_numbered([self._track(row) for row in rows]),
             complete=complete,
         )
+
+    async def enrich(self, track: MusicTrack) -> None:
+        """Deezer rows already carry album fields and art: nothing to look up."""
+        return None
 
     async def _artist(self, ref: str) -> MusicPlaylist | None:
         """An artist link means their discography: albums, newest first."""
@@ -713,9 +821,9 @@ class DeezerClient:
             tracks.extend(self._track(row) for row in rows)
         if not tracks:
             return None
-        # An artist's discography is read album by album; a track whose own
-        # album art is missing still gets the first cover this read found.
-        _fill_covers(tracks, cover)
+        # An artist's discography is read album by album: the artist gets the
+        # first album's cover, while each row keeps its own album's art (or
+        # stays blank).  No cover is copied from one onto the other.
         return MusicPlaylist(
             source=MusicSource.DEEZER,
             playlist_id=ref,
@@ -806,9 +914,9 @@ class YouTubeClient:
         tracks = [self._track(e) for e in entries]
         if not tracks:
             return None
-        # A flat playlist read gives thumbnails per entry, but not always to every
-        # entry: the first one this read found is the fallback for the rest.
-        _fill_covers(tracks, tracks[0].cover)
+        # A flat playlist read gives thumbnails per entry, but not always to
+        # every entry: a row without one stays blank for the initials fallback.
+        # The playlist's cover is its own; it is never copied onto a row.
         return MusicPlaylist(
             source=MusicSource.YOUTUBE_MUSIC,
             playlist_id=ref,
@@ -843,6 +951,10 @@ class YouTubeClient:
             cover=cover,
             url=_text(entry.get("url")) or f"https://www.youtube.com/watch?v={identifier}",
         )
+
+    async def enrich(self, track: MusicTrack) -> None:
+        """YouTube entries carry their own thumbnails: no metadata lookup exists."""
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -935,6 +1047,64 @@ class MusicSources:
         for name in jobs:
             out.extend(results.get(name) or [])
         return out, self._errors(failures)
+
+    async def charts(
+        self, kind: str, genre: str = "0", limit: int = 0
+    ) -> tuple[ChartData, dict[str, str]]:
+        """One chart response with the genre choices for its filter.
+
+        ``kind`` names the bucket the caller renders (``songs``/``playlists``/
+        ``albums``); the keyless Deezer response carries all three at once, so
+        switching tabs does not need another request per content type.  Both
+        reads are isolated: a genre-list failure still leaves the chart data
+        usable, and a chart failure costs only its own error line.
+        """
+        jobs = {
+            "chart": self._client("deezer").chart(genre, limit),
+            "genres": self._client("deezer").genres(),
+        }
+        results, failures = await self._gather(jobs)
+        data = results.get("chart") or ChartData()
+        if isinstance(results.get("genres"), list):
+            data.genres = results["genres"]
+        errors: dict[str, str] = {}
+        if failures:
+            first = next(iter(failures.values()))
+            errors["deezer"] = _text(getattr(first, "message", "")) or str(first) or "offline"
+        return data, errors
+
+    async def enrich(self, source: str, track: MusicTrack) -> None:
+        """Fill one track's missing metadata from its own source, best effort.
+
+        A refused or unavailable source leaves the track's text and art as
+        they were — enrichment is never worth failing a download over.
+        """
+        if source not in SOURCE_LABELS:
+            return
+        try:
+            await self._client(source).enrich(track)
+        except (MusicSourceError, DependencyUnavailable):
+            return
+        except Exception:  # a transport detail is not a reason to fail a download
+            return
+
+    async def enrich_collection(
+        self, playlist: MusicPlaylist, limit: int = 0
+    ) -> MusicPlaylist:
+        """Enrich only the first ``limit`` visible tracks (20 by default).
+
+        Watch sweeps should call ``read(..., covers=False)``, diff the tracks
+        they already have, and hand only the rows they will download here —
+        the point is to stop paying for every row of an unchanged collection on
+        every sweep.  The same playlist object is returned, with its tracks
+        updated in place.
+        """
+        cap = limit or 20
+        for track in playlist.tracks[:cap]:
+            if track.album and track.album_id and track.cover:
+                continue
+            await self.enrich(playlist.source.value, track)
+        return playlist
 
     async def _rails(self, limit: int) -> list[MusicTrack]:
         """Spotify's editorial rails stand in for a trending chart it will not offer keylessly.

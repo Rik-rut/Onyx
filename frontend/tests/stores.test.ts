@@ -3,6 +3,15 @@ import { acceptMessage, backendDown, closeSocket, openSocket, queueCount, refres
 import { fetchStatus } from '../src/lib/stores/auth.svelte';
 import { findMovie, invalidate, isCached, libraryCount, localMatches, refresh, seededTitles } from '../src/lib/stores/library.svelte';
 import {
+  activeChart,
+  chartError,
+  chartRows,
+  genres,
+  loadChart,
+  refresh as refreshMusic,
+  retryChart,
+} from '../src/lib/stores/music.svelte';
+import {
   askConfirmation,
   clearToasts,
   closeDrawer,
@@ -208,4 +217,83 @@ test('shell preferences and dialogs', async () => {
   expect(drawer()?.releases.length).toBe(1);
   closeDrawer();
   expect(drawer()).toBe(null);
+});
+
+const chartGenres = [{ id: '0', name: 'All' }, { id: '132', name: 'Pop' }];
+
+function chartBody(kind: string, genre = '0'): Record<string, unknown> {
+  if (kind === 'songs') {
+    const track = { source: 'deezer', source_id: 'T1', artist: 'Aurora', album: 'Singles', title: 'Woken', duration_ms: 210_000 };
+    return { kind, genre, items: [track], tracks: [track], albums: [], playlists: [], genres: chartGenres, errors: {} };
+  }
+  const card = { source: 'deezer', playlist_id: `${kind}-1`, name: `A ${kind}`, kind: kind === 'albums' ? 'album' : 'playlist', url: 'https://deezer.page/1', tracks: [], complete: true };
+  return { kind, genre, items: [card], tracks: [], albums: kind === 'albums' ? [card] : [], playlists: kind === 'playlists' ? [card] : [], genres: chartGenres, errors: {} };
+}
+
+function chartResponse(body: unknown, ok = true, status = 200): Record<string, unknown> {
+  return { ok, status, statusText: ok ? 'OK' : 'Bad Gateway', text: async () => JSON.stringify(body) };
+}
+
+test('chart slots keep independent rows, errors and per-tab retries', async () => {
+  const calls: string[] = [];
+  let playlistsDown = true;
+  globalThis.fetch = ((path: string) => {
+    calls.push(path);
+    const params = new URLSearchParams(path.split('?')[1] ?? '');
+    const kind = params.get('kind') ?? 'songs';
+    if (kind === 'playlists' && playlistsDown) {
+      return chartResponse({ detail: 'Deezer chart read failed' }, false, 502);
+    }
+    return chartResponse(chartBody(kind, params.get('genre') ?? '0'));
+  }) as typeof globalThis.fetch;
+
+  await refreshMusic();
+  expect(chartRows('songs', '0').length).toBe(1);
+  expect(chartRows('albums', '0').length).toBe(1);
+  expect(chartRows('playlists', '0')).toEqual([]);
+  expect(chartError('songs', '0')).toBe(null);
+  expect(chartError('playlists', '0')).toContain('HTTP 502');
+  expect(genres()[0]).toEqual({ id: '0', name: 'All' });
+  expect(genres()[1]).toEqual({ id: '132', name: 'Pop' });
+
+  const before = calls.length;
+  playlistsDown = false;
+  await retryChart('playlists', '0');
+  expect(calls.length - before).toBe(1);
+  expect(calls.at(-1)).toBe('/api/music/charts?kind=playlists&genre=0&limit=30');
+  expect(chartError('playlists', '0')).toBe(null);
+  expect(chartRows('playlists', '0').length).toBe(1);
+  expect(chartRows('songs', '0').length).toBe(1);
+  expect(activeChart()).toEqual({ kind: 'playlists', genre: '0' });
+  restore();
+});
+
+test('a filter change clears the old grid and ignores a stale reply', async () => {
+  let releaseSongs!: (body: unknown) => void;
+  const slowSongs = new Promise<unknown>((resolve) => {
+    releaseSongs = resolve;
+  });
+  const calls: string[] = [];
+  globalThis.fetch = ((path: string) => {
+    calls.push(path);
+    if (path.includes('kind=songs')) return slowSongs;
+    return chartResponse(chartBody('albums', '132'));
+  }) as typeof globalThis.fetch;
+
+  const stale = loadChart('songs', '0');
+  // The new filter starts with an empty grid rather than the old genre's rows.
+  expect(chartRows('songs', '0')).toEqual([]);
+  await loadChart('albums', '132');
+  expect(chartRows('albums', '132').length).toBe(1);
+  expect(activeChart()).toEqual({ kind: 'albums', genre: '132' });
+
+  releaseSongs(chartBody('songs', '0'));
+  await stale;
+  expect(chartRows('songs', '0')).toEqual([]);
+  expect(chartRows('albums', '132').length).toBe(1);
+  expect(calls).toEqual([
+    '/api/music/charts?kind=songs&genre=0&limit=30',
+    '/api/music/charts?kind=albums&genre=132&limit=30',
+  ]);
+  restore();
 });

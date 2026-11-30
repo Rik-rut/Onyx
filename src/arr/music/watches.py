@@ -24,15 +24,26 @@ from pathlib import Path
 from typing import Any
 
 from ..config.settings import Config
-from ..core.models import DownloadState, MusicKind, MusicTrack
+from ..core.models import DownloadState, MusicKind, MusicPlaylist, MusicTrack
 from ..db import DB, normalize_title
-from ..importer.layout import audio_files, playlist_stem, prune_empty_dirs, sanitize_name
+from ..importer.layout import (
+    audio_files,
+    playlist_stem,
+    playlist_track_dest,
+    prune_empty_dirs,
+)
 from .errors import MusicSourceError
 from .export import write_playlist
 from .fetcher import Fetcher
 from .sources import MusicSources, parse_link
 
 __all__ = ["SweepReport", "WatchService", "match_key"]
+
+
+def _value(value: Any) -> str:
+    """A source/kind enum or a plain string, as the database stores it."""
+    return str(getattr(value, "value", value))
+
 
 # The watch's own interval default, and the retention window, both come from
 # config; these are only the fallbacks when a caller passes nothing.
@@ -150,18 +161,24 @@ class WatchService:
         """A file the person already had for this track, before Onyx fetched it.
 
         The extension is unknown until a stream arrives, so the playlist folder
-        is the lookup: the track number or the title identifies the file.
-        Finding one means there is nothing to download *and* no permission to
-        retire it later â€” Onyx did not put that file there.
+        is the lookup.  Playlist files are named ``<Artist> - <Title>`` (see
+        :func:`playlist_track_dest`), so that is the name looked for here —
+        not the old ``NN - <Title>`` form.  Finding one means there is nothing
+        to download *and* no permission to retire it later — Onyx did not put
+        that file there.  The generated name is also sanitized, so an illegal
+        character in a title cannot hide an otherwise matching file.
         """
         album_dir = self.music_root / folder
         candidates = audio_files(album_dir)
         if not candidates:
             return None
-        number = f"{max(1, int(track.track_number or 1)):02d} - "
-        title = sanitize_name(track.title)
+        wanted = playlist_track_dest(
+            self.music_root, folder, track.artist, track.title, ""
+        ).name.casefold()
         for path in candidates:
-            if path.name.startswith(number) or (title and title in path.stem):
+            # A collision import adds ``.1`` before the extension; it is still
+            # the same recording and still the person's own file.
+            if path.stem.casefold().startswith(wanted):
                 try:
                     return path.relative_to(self.music_root).as_posix()
                 except ValueError:
@@ -256,63 +273,55 @@ class WatchService:
         return out
 
     # ------------------------------------------------------------------
-    # the sweep
+    # the collection sync: one path for watches and one-shot downloads
 
-    async def sweep(self, watch_id: int) -> SweepReport:
-        """Check one watch: fetch what is new, retire what left.
+    async def _enrich(self, source: Any, track: MusicTrack) -> None:
+        """Fill a new track's missing catalogue metadata before fetching it.
 
-        A disabled watch is frozen in both directions â€” nothing is fetched,
-        nothing is retired â€” and its ``last_checked_at`` stays where it was,
-        so re-enabling it lands on a full re-sync rather than a stale diff.
+        The source read intentionally skips covers; only the tracks that are
+        about to be downloaded pay for a per-track metadata lookup.  The
+        YouTube audio candidate is *not* consulted here — it supplies bytes,
+        while artist, album and cover stay owned by the wanted track.  A
+        refused lookup is best effort and never fails the download.
         """
-        watch = self.db.music_watch(watch_id)
-        if watch is None:
-            return SweepReport(watch_id=watch_id, error="no such watch")
-        if not watch["enabled"]:
-            return SweepReport(
-                watch_id=watch_id,
-                name=watch["name"],
-                complete=True,
-                error="disabled: the watch is frozen until it is switched back on",
-            )
-        backfill = watch["last_checked_at"] is None
-        # The folder this watch files its tracks into: one name for the folder
-        # and the m3u's stem, so the two can never drift apart.
+        enrich = getattr(self.reader, "enrich", None)
+        if enrich is None:  # a minimal injected reader need not implement it
+            return
+        try:
+            await enrich(_value(source), track)
+        except Exception:
+            return
+
+    async def _sync(
+        self,
+        watch: dict,
+        playlist: MusicPlaylist,
+        *,
+        prune: bool,
+        schedule: bool,
+        backfill: bool,
+    ) -> SweepReport:
+        """Diff a collection, fetch what is missing, and export its playlist.
+
+        This is the whole overlap between a watch sweep and a manual download.
+        ``prune`` and ``schedule`` are the only differences: a manual
+        collection owns files and has an exported playlist, but it is not a
+        subscription — it has no interval to advance and no notion of a track
+        having left, so it retires nothing and records no check.
+        """
+        watch_id = int(watch["id"])
+        # One name for the folder and the m3u's stem, so the two cannot drift.
         folder = playlist_stem(watch["name"], str(watch.get("kind", "playlist")))
         report = SweepReport(
             watch_id=watch_id,
-            name=watch["name"],
-            complete=True,
+            name=str(watch["name"]),
+            complete=bool(playlist.complete),
             backfill=backfill,
         )
-        try:
-            playlist = await self.reader.read(
-                watch["source"], MusicKind(watch["kind"]), watch["ref"]
-            )
-        except MusicSourceError as exc:
-            # A read that failed is not a read that finished: last_checked_at
-            # stays put so the next interval retries instead of waiting a full
-            # interval on the strength of an error.
-            return SweepReport(
-                watch_id=watch_id,
-                name=watch["name"],
-                complete=False,
-                error=exc.message,
-                backfill=backfill,
-            )
-        if playlist is None:
-            return SweepReport(
-                watch_id=watch_id,
-                name=watch["name"],
-                complete=False,
-                error="the source returned no track list",
-                backfill=backfill,
-            )
-
-        report.complete = bool(playlist.complete)
         self.db.set_music_watch_meta(watch_id, playlist.name, playlist.cover)
 
-        new: list[MusicTrack] = []
+        # (track, position, identity) triples for the rows we actually fetch.
+        new: list[tuple[MusicTrack, int, str]] = []
         positions: dict[str, int] = {}
         for index, track in enumerate(playlist.tracks, start=1):
             key = match_key(track.artist, track.title)
@@ -324,7 +333,7 @@ class WatchService:
                 state = row["state"]
                 if state in DONE_STATES:
                     # Accounted for whatever happened to the file on disk: a
-                    # moved or renamed file is still this watch's track.
+                    # moved or renamed file is still this collection's track.
                     if row["source_id"] != track.source_id or row["order_index"] != index:
                         self.db.update_music_watch_track(
                             watch_id,
@@ -334,12 +343,12 @@ class WatchService:
                         )
                     continue
                 # Failed or still queued: retry it, and keep the row's identity.
-                new.append(track)
+                new.append((track, index, key))
                 continue
             adopted = self._shared_path(watch_id, key)
             if adopted is not None:
-                # Another watch already has this recording on disk: one file
-                # serves both, so nothing is fetched for this one.
+                # Another collection already has this recording on disk: one
+                # file serves both, so nothing is fetched for this one.
                 self.db.add_music_watch_track(
                     watch_id,
                     match_key=key,
@@ -360,7 +369,7 @@ class WatchService:
             if owned is not None:
                 # The person already had this recording. It counts as
                 # accounted for, and Onyx records it with no permission to
-                # retire it: when the track leaves the playlist the file stays.
+                # retire it: the file stays when it leaves the collection.
                 self.db.add_music_watch_track(
                     watch_id,
                     match_key=key,
@@ -378,18 +387,22 @@ class WatchService:
                 )
                 report.reused.append(track.title)
                 continue
-            new.append(track)
+            new.append((track, index, key))
 
         if new:
+            # Enrich only the tracks we are about to fetch.  An unchanged row
+            # costs no per-track lookup, on a watch sweep or a repeat manual
+            # download alike.
+            for track, _, _ in new:
+                await self._enrich(playlist.source, track)
             results = await self.acquirer.fetch_batch(
-                new,
+                [track for track, _, _ in new],
                 staging=self.staging_root,
                 library_root=Path(str(self.cfg.get("library_root"))),
                 backfill=backfill,
                 folder=folder,
             )
-            for track, result in zip(new, results):
-                key = match_key(track.artist, track.title)
+            for (track, index, key), result in zip(new, results):
                 if result.ok and result.path is not None:
                     filed = self._relative(result.path)
                     self.db.add_music_watch_track(
@@ -403,15 +416,17 @@ class WatchService:
                         duration_ms=track.duration_ms or result.duration_ms,
                         state=DownloadState.COMPLETED,
                         path=filed,
-                        order_index=positions.get(key, 0),
+                        order_index=positions.get(key, index),
                         cover=track.cover,
                     )
                     report.downloaded.append(track.title)
-                    # Rewritten after every completed track, so a sweep that
-                    # dies half-way leaves a server with a valid playlist of
-                    # what actually arrived.
+                    # Rewritten after every completed track, so a collection
+                    # that dies half-way leaves a valid playlist of what
+                    # actually arrived.
                     self.write_playlist(watch_id)
                 else:
+                    # A failed track is still a member: recording it keeps the
+                    # export honest and leaves it eligible for a later retry.
                     self.db.add_music_watch_track(
                         watch_id,
                         match_key=key,
@@ -422,19 +437,113 @@ class WatchService:
                         track_number=track.track_number,
                         duration_ms=track.duration_ms,
                         state=DownloadState.FAILED,
-                        order_index=positions.get(key, 0),
+                        order_index=positions.get(key, index),
                         reason=result.reason,
                     )
                     report.failed.append((track.title, result.reason))
 
-        if playlist.complete:
+        if prune and playlist.complete:
             report.pruned = self._prune(watch_id, positions)
 
-        checked_at = self.clock()
-        self.db.set_music_watch_last_checked(watch_id, checked_at)
-        report.checked_at = float(checked_at)
+        if schedule:
+            checked_at = self.clock()
+            self.db.set_music_watch_last_checked(watch_id, checked_at)
+            report.checked_at = float(checked_at)
         self.write_playlist(watch_id)
         return report
+
+    async def sweep(self, watch_id: int) -> SweepReport:
+        """Check one watch: fetch what is new, retire what left.
+
+        A disabled watch is frozen in both directions — nothing is fetched,
+        nothing is retired — and its ``last_checked_at`` stays where it was,
+        so re-enabling it lands on a full re-sync rather than a stale diff.
+        """
+        watch = self.db.music_watch(watch_id)
+        if watch is None:
+            return SweepReport(watch_id=watch_id, error="no such watch")
+        if not watch["enabled"]:
+            return SweepReport(
+                watch_id=watch_id,
+                name=watch["name"],
+                complete=True,
+                error="disabled: the watch is frozen until it is switched back on",
+            )
+        backfill = watch["last_checked_at"] is None
+        try:
+            # Read without artwork: the diff below decides which rows matter,
+            # and only those rows are enriched before they are fetched.
+            playlist = await self.reader.read(
+                watch["source"],
+                MusicKind(watch["kind"]),
+                watch["ref"],
+                covers=False,
+            )
+        except MusicSourceError as exc:
+            # A read that failed is not a read that finished: last_checked_at
+            # stays put so the next interval retries instead of waiting a full
+            # interval on the strength of an error.
+            return SweepReport(
+                watch_id=watch_id,
+                name=watch["name"],
+                complete=False,
+                error=exc.message,
+                backfill=backfill,
+            )
+        if playlist is None:
+            return SweepReport(
+                watch_id=watch_id,
+                name=watch["name"],
+                complete=False,
+                error="the source returned no track list",
+                backfill=backfill,
+            )
+        return await self._sync(
+            watch, playlist, prune=True, schedule=True, backfill=backfill
+        )
+
+    async def download_manual(self, playlist: MusicPlaylist) -> SweepReport:
+        """Download a pasted collection once, keeping its membership.
+
+        A manual collection is the same row as a watch with ``manual_only=1``:
+        it shares ownership, file sharing, repair and M3U export, but has no
+        interval, never prunes, and never records a check.  A repeat download
+        finds the row by source/kind/ref and reuses the files it accounted
+        for.  When that row is already a real watch, its monitoring settings
+        are left exactly as they were.
+        """
+        source = _value(playlist.source)
+        kind = _value(playlist.kind)
+        ref = str(playlist.playlist_id or "")
+        key = self.db.link_key(source, kind, ref)
+        watch = self.db.find_music_watch(key)
+        if watch is None:
+            interval = int(self.cfg.get("music_watch_interval_minutes") or 60)
+            watch_id, _ = self.db.add_music_watch(
+                link_key=key,
+                source=source,
+                kind=kind,
+                ref=ref,
+                url=str(playlist.url or f"{source}:{kind}:{ref}"),
+                name=str(playlist.name or f"{source} {kind} {ref}"),
+                cover=str(playlist.cover or ""),
+                interval_minutes=interval,
+                manual_only=True,
+            )
+            watch = self.db.music_watch(watch_id) or {}
+        return await self._sync(
+            watch, playlist, prune=False, schedule=False, backfill=True
+        )
+
+    async def promote(self, watch_id: int, interval_minutes: int) -> SweepReport:
+        """Start monitoring a manual collection, then check it immediately.
+
+        Promotion changes only the collection's own row — every
+        ``music_watch_tracks`` membership survives — and a sweep then grabs
+        anything the one-shot download missed.
+        """
+        self.db.promote_music_watch(watch_id, interval_minutes)
+        return await self.sweep(watch_id)
 
     async def sweep_due(self, now: float | None = None) -> list[SweepReport]:
         """Check every watch whose interval has passed, one at a time.
@@ -484,8 +593,11 @@ class WatchService:
         Called after this watch's own row is gone, so every row it sees belongs
         to someone else â€” which is exactly the question a prune has to ask.
         """
+        # A manual-only collection has no switch but still wants its file;
+        # a disabled *real* watch deliberately does not protect one.
         return any(
-            int(row["enabled"]) for row in self.db.watches_listing(key)
+            int(row["enabled"]) or int(row.get("manual_only") or 0)
+            for row in self.db.watches_listing(key)
         )
 
     def _shared_path(self, watch_id: int, key: str) -> str | None:
@@ -506,25 +618,43 @@ class WatchService:
             return str(path)
 
     def _to_trash(self, source: Path) -> Path:
-        """Move a retired file to the trash, keeping its shape inside it."""
-        relative = source.relative_to(self.music_root)
+        """Move a retired file and its lyric sidecar into the same trash shape.
+
+        Only files under the music root are ours to retire: a stored absolute
+        path outside it is left exactly where it is.  The ``.lrc`` companion
+        moves with the audio, so a retired track never leaves an orphaned
+        lyric file behind in the folder the media server scans.
+        """
+        try:
+            relative = source.relative_to(self.music_root)
+        except ValueError:
+            return source  # outside the scanned root: never move it
         target = self.trash_root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(source), str(target))
+        sidecar = source.with_suffix(".lrc")
+        if sidecar.is_file():
+            # Same relative location in the trash; the sidecar keeps the
+            # audio's stem, so a later restore still pairs them.
+            shutil.move(str(sidecar), str(target.with_suffix(".lrc")))
         # The emptied album folder goes with it, and the music root itself
         # never does: prune_empty_dirs is audio-aware and boundary-aware.
         prune_empty_dirs(source.parent, stop_at=self.music_root)
         return target
 
     def write_playlist(self, watch_id: int) -> Path | None:
-        """Rewrite this watch's exported file from its stored track rows.
+        """Rewrite a collection's exported file from its stored track rows.
 
-        A disabled watch does not rewrite: its exported file is left exactly
-        as it was when the switch went off, which is what makes "disabled"
-        mean frozen rather than merely "not downloading".
+        A disabled real watch does not rewrite: its exported file is left
+        exactly as it was when the switch went off, which is what makes
+        "disabled" mean frozen rather than merely "not downloading".  A
+        manual-only collection is disabled *by design* but still exports —
+        its M3U is the whole point of having downloaded it once.
         """
         watch = self.db.music_watch(watch_id)
-        if watch is None or not watch["enabled"]:
+        if watch is None or not (
+            int(watch["enabled"]) or int(watch.get("manual_only") or 0)
+        ):
             return None
         if not self.cfg.get("music_write_m3u"):
             return None

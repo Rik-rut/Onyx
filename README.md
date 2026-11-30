@@ -108,7 +108,11 @@ search  →  pick a release  →  Transmission downloads it  →  Onyx imports i
 - **Music** (separate path) — trending, curated playlists and search metadata
   come from Deezer and Spotify's public embed page; the audio is a duration
   -matched YouTube Music stream fetched with `yt-dlp`, filed under
-  `downloads/music/` and exported as one `.m3u` per playlist. No daemon, no
+  `downloads/music/` and exported as one relative-path `.m3u` per collection —
+  watched or downloaded once. The wanted track's own metadata and artwork are
+  written into the file with `mutagen` (an ffmpeg stream-copy remux is used
+  when the source container cannot be tagged directly), and a matching keyless
+  LRCLIB `.lrc` is written beside it on a best-effort basis. No daemon, no
   queue entry, and a stopped Transmission does not affect it.
 
 ## Library layout
@@ -119,7 +123,8 @@ downloads/
                                      <Title> (<Year>).en.srt
   tv-shows/<Show> (<Year>)/Season NN/<Show> - S01E01 - <Episode Title>.<ext>
                                                        <...>.en.srt
-  music/<Playlist Name>/NN - <Title>.<ext>
+  music/<Playlist Name>/<Artist> - <Title>.<ext>
+  music/<Playlist Name>/<Artist> - <Title>.lrc
   music/<Playlist Name>/<Playlist Name>.m3u
   music/<Artist>/<Album>/NN - <Title>.<ext>
 ```
@@ -153,12 +158,27 @@ accounts. It works on a default install out of the box.
   `music_duration_tolerance_seconds` is rejected so a track is recorded as
   failed instead of filed as the wrong recording. Deezer and Spotify never
   have to supply audio.
-- **Filing** — a playlist (watched or pasted) files its tracks flat in a
-  folder named after the playlist, `music/<Playlist Name>/NN - <Title>.<ext>`,
-  with the playlist's `.m3u` inside that same folder; a single track with no
-  playlist of its own keeps the `music/<Artist>/<Album>/NN - <Title>.<ext>`
-  tree. Windows-safe names and a zero-padded track number, so any media
-  server sorts the list correctly.
+- **Identity and tags** — the tracked artist, album, title and track number
+  come from the selected source row, never from the YouTube candidate. They
+  are written into the imported file with `mutagen` together with that track's
+  own album art (no playlist-art substitute). If the downloaded container
+  cannot be tagged directly, ffmpeg remuxes it to a compatible container with
+  **stream copy — no re-encoding and no quality loss** — or the track fails
+  with an actionable reason rather than importing untagged audio.
+- **Lyrics** — a matching `.lrc` is fetched from LRCLIB (no key, no account)
+  on a best-effort basis and written beside the audio, preferring synced lines
+  over plain ones. A missing match or a rate limit only skips the sidecar; the
+  audio download and the rest of the batch still succeed. When a tracked file
+  is retired, its companion `.lrc` moves to trash with it.
+- **Filing** — a collection (watched, or downloaded once without a watch)
+  files its tracks flat in a folder named after the playlist,
+  `music/<Playlist Name>/<Artist> - <Title>.<ext>`, with the playlist's
+  `<Playlist Name>.m3u` inside that same folder. The artist goes in the
+  filename because a playlist mixes albums; the source position lives in the
+  export order, not in the name. A single track with no playlist of its own
+  keeps the `music/<Artist>/<Album>/NN - <Title>.<ext>` tree, with the
+  zero-padded track number so an album sorts correctly. All names are
+  Windows-safe, and an existing file is never overwritten.
 - **Visibility** — a finished track is listed where it was started and where
   it lives: the Library view shows it behind a `Music` filter, the Queue view
   keeps it in its own labelled group fed by the watch, and a saved
@@ -224,8 +244,17 @@ to get.
 
 ### Playlist watches
 
-Paste a playlist URL, choose a check interval, and Onyx keeps it in sync:
+Paste a playlist URL to download it once, or choose a check interval and Onyx
+keeps it in sync:
 
+- **One-shot (manual) downloads** keep the same membership and export as a
+  watch, but are stored as `manual_only=1`, disabled and unchecked: they are
+  never scheduled, never pruned, and never appear in the watch list or music
+  queue work. They still write `<Playlist Name>.m3u`, retry failed tracks on
+  a repeat download, and reuse files they already accounted for. Choosing
+  **Monitor** later promotes that same collection to a real watch (keeping
+  every track) and starts a sweep immediately; downloading a playlist that
+  is already watched never changes its interval or switch.
 - Adding a watch starts its first check immediately, downloading every track
   the playlist lists at **backfill** pacing (slower, so a long first download
   does not exhaust the audio source's tolerance for request rate). Later
@@ -240,11 +269,15 @@ Paste a playlist URL, choose a check interval, and Onyx keeps it in sync:
   the interval you chose.
 - **Pruning mirrors the playlist**: when a track leaves an *enabled* watch,
   it disappears from that watch's list and its audio is **moved** to
-  `downloads/.trash/music/` (never deleted outright). Pruning only ever runs
-  for watches — a playlist you downloaded once, without a watch, is never
-  pruned — and only for files Onyx downloaded itself, so a song you already
-  owned stays put. A track listed by two enabled watches shares one file, and
-  one watch dropping it keeps the file for the other.
+  `downloads/.trash/music/` (never deleted outright), together with its
+  `.lrc` sidecar so no orphaned lyrics remain in the scanned library.
+  Pruning only ever runs for watches — a playlist you downloaded once,
+  without a watch, is never pruned — and only for files Onyx downloaded
+  itself, so a song you already owned stays put. A file still listed by a
+  **manual collection** or another **enabled** watch is kept for them; a
+  merely disabled watch does not reserve a file. Tracks listed by more than
+  one collection share a single file, and one collection dropping it leaves
+  the others' exports resolving.
 - Pruning needs a **complete** read of the playlist. If the track list could
   not be read to the end, Onyx still downloads what it saw but removes
   nothing, because "absent from the playlist" is only meaningful against a
@@ -257,8 +290,8 @@ Paste a playlist URL, choose a check interval, and Onyx keeps it in sync:
 Onyx writes files and lets your music server's own scanner do the rest — no
 server API, no credentials, and the server does not have to be running.
 
-- One `<Playlist Name>.m3u` per watched playlist, written **inside the
-  folder the playlist's tracks are filed in**
+- One `<Playlist Name>.m3u` per collection — watched or manually downloaded
+  once — written **inside the folder the playlist's tracks are filed in**
   (`downloads/music/<Playlist Name>/<Playlist Name>.m3u`), under the
   **music root** (`downloads/music/`), which is the folder you point the
   music server at. Movie and TV folders sit outside that root, so they are
@@ -279,6 +312,140 @@ server API, no credentials, and the server does not have to be running.
   there, so edits made in the media server's own UI are overwritten by the
   next rewrite. This is surfaced in the watch's own view.
 
+### Music HTTP API
+
+Every music endpoint is session-gated like the rest of `/api`, and none of them
+asks for a key, account or token. Charts are read from Deezer's public API,
+audio comes from the `yt-dlp` binary, and lyrics from LRCLIB — all keyless.
+Genre `0` (**All**) is Deezer's **global** chart only: there is no regional
+chart selector, and Spotify and YouTube Music expose no keyless equivalent
+global genre chart, so a tab is a single-source Deezer view rather than a mix
+of unrelated rankings. `GET /api/music/trending` and
+`GET /api/music/playlists` remain compatibility wrappers with their original
+`{"tracks", "errors"}` and `{"playlists", "errors"}` payloads while clients
+move to the chart endpoint.
+
+**Charts** — one genre read supplies all three tabs; `items` is the active
+bucket, so a client never guesses which array to render:
+
+```
+GET /api/music/charts?kind=songs&genre=0&limit=30
+```
+
+```json
+{
+  "kind": "songs",
+  "genre": "0",
+  "items": [
+    {
+      "source": "deezer",
+      "source_id": "3135556",
+      "artist": "Daft Punk",
+      "title": "Harder Better Faster Stronger",
+      "album": "Discovery",
+      "album_id": "302127",
+      "track_number": 6,
+      "duration_ms": 224000,
+      "cover": "https://cdn-images.deezer.com/images/cover/abc/500x500.jpg",
+      "url": "https://www.deezer.com/track/3135556",
+      "order": 1
+    }
+  ],
+  "tracks": [],
+  "albums": [],
+  "playlists": [],
+  "genres": [{"id": "0", "name": "All"}, {"id": "132", "name": "Pop"}],
+  "errors": {}
+}
+```
+
+`kind` is `songs`, `playlists` or `albums`; `genre` is a Deezer genre id string;
+`limit` is 1–100 (default 30). A successful chart fills all three buckets and
+`items` equals the bucket for `kind`. A failed chart still returns the genre
+list and an `errors` entry such as `{"deezer": "unreachable"}`; only when
+nothing at all comes back does the request fail with HTTP 500.
+
+**Manual downloads** — a pasted collection is downloaded as a non-monitored
+collection with the same membership, sharing and `.m3u` export as a watch:
+
+```
+POST /api/music/playlist/download
+{"url": "https://open.spotify.com/playlist/XYZ"}
+```
+
+```json
+{
+  "status": "done",
+  "playlist": {
+    "name": "Today's Top Hits",
+    "cover": "https://c/1.jpg",
+    "url": "https://open.spotify.com/playlist/XYZ"
+  },
+  "downloaded": 2,
+  "failed": 0,
+  "results": [
+    {"title": "Track 1", "status": "downloaded", "path": "music/Todays Top Hits/Artist One - Track 1.mp3"},
+    {"title": "Track 2", "status": "downloaded", "path": "music/Todays Top Hits/Artist One - Track 2.mp3"}
+  ],
+  "watch_id": 1
+}
+```
+
+`watch_id` is present when a collection row was created or reused. The row is
+`manual_only=1`, disabled and unchecked: it is never scheduled, never pruned
+and never appears in the watch list. A repeat download reuses the same row and
+its files; a partially failed batch still returns every track with its reason.
+Downloading a collection that is already watched does not change its interval
+or switch. Individual rows follow the same ownership rule:
+
+```
+POST /api/music/track
+{"artist": "Artist One", "title": "Track 1", "album": "", "album_id": "", "cover": "", "source": "spotify", "source_id": "TRK1", "duration_ms": 180000}
+```
+
+Missing album, album id and cover are filled from that row's own source before
+the fetch; a `cover` and `album_id` supplied by the client are passed through
+unchanged. The duration-matched YouTube stream supplies only bytes — it never
+replaces the wanted artist, album or artwork.
+
+**Repairing existing music** — repair is explicit and changes nothing until a
+person confirms it; there is no startup invocation:
+
+```
+POST /api/music/repair
+{"confirm": true}
+```
+
+```json
+{
+  "repaired": 1,
+  "skipped": 1,
+  "failed": 1,
+  "results": [
+    {"title": "Track 1", "status": "repaired", "reason": ""},
+    {"title": "Track 2", "status": "skipped", "reason": "adopted file: Onyx did not download it"},
+    {"title": "Track 3", "status": "failed", "reason": "collision: Artist One - Track 3.mp3 already exists; the original was left alone"}
+  ]
+}
+```
+
+A missing or false `confirm` is refused with HTTP 400. Repair re-reads each
+manual or monitored collection, enriches only the tracks that still match, and
+processes only files Onyx downloaded (`downloaded=1`). Pre-existing files you
+supplied are skipped, and a **disabled real watch** is frozen — its files are
+skipped even when another collection shares them; manual-only collections are
+eligible. Each file is tagged in a working sibling and atomically replaced only
+after tagging succeeds, then renamed inside its **current** playlist folder to
+`<Artist> - <Title>.<ext>`; a shared file is repaired once and every row that
+points at it is updated, with affected manual and enabled-watch `.m3u` files
+rewritten. An existing `.lrc` moves with the audio and a missing one is fetched
+best-effort. Reruns are idempotent.
+
+Rollback is deliberately per file, not library-wide: a collision or tagging
+failure leaves that file's old bytes at its old path and reports the reason,
+but repairs that already succeeded are not undone, and reverting application
+code later does not rename files back.
+
 ### Music settings
 
 Every default is on and needs no credentials. `cookies_file` is a path, not a
@@ -298,8 +465,12 @@ secret, so the zero-config guarantee still holds (`SECRET_KEYS` is unchanged).
 | `cookies_file` | `""` | Optional YouTube cookie file to recover a signed-in session |
 | `yt_dlp_binary` | `""` | Optional explicit path to the yt-dlp executable |
 
-Out of scope: lossless audio, lyrics, an in-Onyx player (your music server
-plays it), artist watches, and personal Spotify mixes.
+Out of scope: lossless audio, an in-Onyx player (your music server plays it),
+artist watches, personal Spotify mixes, and **automatic migration of existing
+music**. New downloads use the artist-title layout, tags and lyrics immediately;
+older files are only renamed, retagged or given lyrics by the explicit,
+user-confirmed **repair** action, which touches files Onyx owns (never a
+pre-existing file you supplied) and reports each track's outcome.
 
 ## Configuration
 

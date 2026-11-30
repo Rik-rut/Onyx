@@ -26,8 +26,9 @@ export interface Match {
 // Query parameters the SPA understands; anything else is dropped. `kind`
 // selects which collection a Library view is showing, so a saved
 // /library?kind=music bookmark reaches the view already filtered to
-// downloaded tracks.
-const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre', 'sort', 'kind'];
+// downloaded tracks. `tab` selects a Music chart (songs/playlists/albums) and
+// `genre` carries the Deezer genre id on any view that filters a chart.
+const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre', 'sort', 'kind', 'tab'];
 
 const STATIC_VIEWS: ReadonlyArray<[string, RouteView]> = [
   ['', 'discover'],

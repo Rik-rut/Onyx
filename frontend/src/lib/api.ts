@@ -161,6 +161,10 @@ export interface DiscoverPayload {
   trending_tv: MediaItem[];
   trending_anime?: MediaItem[];
   top_rated_movies: MediaItem[];
+  /** The global songs chart, gathered separately from the movie/TV feeds. */
+  trending_music: MusicTrackRow[];
+  /** A chart failure is isolated here; it never suppresses the other rails. */
+  music_error: string;
   totals?: Record<string, number>;
   genres: string[];
   genres_by_type: Record<string, string[]>;
@@ -434,6 +438,40 @@ export interface MusicTrendingPayload {
 export interface MusicCuratedPayload {
   playlists: MusicPlaylistRow[];
   errors: Record<string, string>;
+}
+
+export type MusicChartKind = 'songs' | 'playlists' | 'albums';
+
+/** One genre choice from the chart endpoint; `0` is the unfiltered chart. */
+export interface MusicGenre {
+  id: string;
+  name: string;
+}
+
+/** A single chart read. `items` is the active bucket for `kind`, so a tab can
+ * render it without guessing whether the rows are tracks or collections. */
+export interface MusicChartPayload {
+  kind: MusicChartKind;
+  genre: string;
+  items: Array<MusicTrackRow | MusicPlaylistRow>;
+  tracks: MusicTrackRow[];
+  albums: MusicPlaylistRow[];
+  playlists: MusicPlaylistRow[];
+  genres: MusicGenre[];
+  errors: Record<string, string>;
+}
+
+export interface MusicRepairResult {
+  title: string;
+  status: 'repaired' | 'skipped' | 'failed';
+  reason: string;
+}
+
+export interface MusicRepairPayload {
+  repaired: number;
+  skipped: number;
+  failed: number;
+  results: MusicRepairResult[];
 }
 
 export interface MusicSearchPayload {
@@ -844,6 +882,24 @@ export const api = {
 
   async musicCurated(limit = 20): Promise<MusicCuratedPayload> {
     return (await request('GET', `${BASE}/music/playlists${buildQuery({ limit })}`)) as MusicCuratedPayload;
+  },
+
+  // One genre chart read feeds all three tabs. `genre='0'` is the global chart.
+  async musicCharts(
+    kind: MusicChartKind = 'songs',
+    genre = '0',
+    limit = 30,
+  ): Promise<MusicChartPayload> {
+    return (await request(
+      'GET',
+      `${BASE}/music/charts${buildQuery({ kind, genre, limit })}`,
+    )) as MusicChartPayload;
+  },
+
+  // Explicit, user-confirmed repair of existing music paths/tags; the body is
+  // the server's confirmation gate, not a secret.
+  async musicRepair(confirm = true): Promise<MusicRepairPayload> {
+    return (await request('POST', `${BASE}/music/repair`, { confirm })) as MusicRepairPayload;
   },
 
   async musicStatus(): Promise<MusicStatusPayload> {

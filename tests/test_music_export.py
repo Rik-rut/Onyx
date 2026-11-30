@@ -313,3 +313,155 @@ def test_find_playlist_file_reports_nothing_when_there_is_no_file(tmp_path: Path
     target.parent.mkdir(parents=True)
     target.write_text("#EXTM3U\n", encoding="utf-8")
     assert find_playlist_file(root, "Charts") == target
+
+
+# ---------------------------------------------------------------------------
+# manual collections export from the same stored rows as watches
+# ---------------------------------------------------------------------------
+
+
+def manual_watch(database, library: Path, name: str = "Manual Mix") -> int:
+    watch_id, created = database.add_music_watch(
+        link_key=database.link_key("spotify", "playlist", name),
+        source="spotify",
+        kind="playlist",
+        ref=name,
+        url=f"https://open.spotify.com/playlist/{name}",
+        name=name,
+        interval_minutes=60,
+        manual_only=True,
+    )
+    assert created
+    return watch_id
+
+
+def playlist_row(
+    library: Path,
+    index: int,
+    order: int,
+    *,
+    folder: str = "Manual Mix",
+    artist: str = "Kali Zaythet",
+    title: str = "Say You Love Me",
+    present: bool = True,
+    shared: bool = False,
+) -> dict:
+    """A stored row whose file sits beside the m3u (or in a shared folder)."""
+    relative = f"{folder}/{artist} - {title} {index}.mp3"
+    if present:
+        target = library / "music" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"audio")
+    return {
+        "match_key": f"{artist.lower()}|{title.lower()}|{index}",
+        "artist": artist,
+        "title": f"{title} {index}",
+        "duration_ms": 181_000,
+        "path": relative,
+        "order_index": order,
+        "state": "completed",
+        "downloaded": 1,
+        "shared": shared,
+    }
+
+
+def add_rows(database, watch_id: int, rows: list[dict]) -> None:
+    for row in rows:
+        database.add_music_watch_track(
+            watch_id,
+            match_key=row["match_key"],
+            artist=row["artist"],
+            title=row["title"],
+            duration_ms=row["duration_ms"],
+            path=row["path"],
+            order_index=row["order_index"],
+            state=row["state"],
+        )
+
+
+def test_a_manual_collection_exports_an_m3u_although_it_is_disabled(tmp_path: Path):
+    service, database, library = service_with(tmp_path)
+    watch_id = manual_watch(database, library)
+    assert database.music_watch(watch_id)["enabled"] == 0
+    add_rows(database, watch_id, [playlist_row(library, 1, order=1)])
+
+    written = service.write_playlist(watch_id)
+    assert written is not None
+    assert written == library / "music" / "Manual Mix" / "Manual Mix.m3u"
+    entries = read_playlist(written)
+    assert [e.path for e in entries] == ["Kali Zaythet - Say You Love Me 1.mp3"]
+    assert (written.parent / entries[0].path).is_file(), (
+        "the entry resolves from the m3u's own folder"
+    )
+
+
+def test_manual_entries_follow_the_source_order_not_completion_order(tmp_path: Path):
+    service, database, library = service_with(tmp_path)
+    watch_id = manual_watch(database, library)
+    add_rows(
+        database,
+        watch_id,
+        [
+            playlist_row(library, 3, order=3),
+            playlist_row(library, 1, order=1),
+            playlist_row(library, 2, order=2),
+        ],
+    )
+    written = service.write_playlist(watch_id)
+    entries = read_playlist(written)
+    assert [e.path for e in entries] == [
+        "Kali Zaythet - Say You Love Me 1.mp3",
+        "Kali Zaythet - Say You Love Me 2.mp3",
+        "Kali Zaythet - Say You Love Me 3.mp3",
+    ]
+
+
+def test_a_partial_manual_batch_still_exports_a_valid_file(tmp_path: Path):
+    service, database, library = service_with(tmp_path)
+    watch_id = manual_watch(database, library)
+    add_rows(
+        database,
+        watch_id,
+        [
+            playlist_row(library, 1, order=1),
+            playlist_row(library, 2, order=2, present=False),
+            playlist_row(library, 3, order=3),
+        ],
+    )
+    written = service.write_playlist(watch_id)
+    assert written is not None
+    entries = read_playlist(written)
+    assert [e.path for e in entries] == [
+        "Kali Zaythet - Say You Love Me 1.mp3",
+        "Kali Zaythet - Say You Love Me 3.mp3",
+    ]
+    assert "2.mp3" not in written.read_text(encoding="utf-8")
+
+
+def test_a_shared_file_is_exported_with_a_relative_hop_that_resolves(tmp_path: Path):
+    service, database, library = service_with(tmp_path)
+    watch_id = manual_watch(database, library)
+    # The file belongs to a different collection's folder: the export must
+    # point at it with a hop that resolves from this m3u's own folder.
+    add_rows(
+        database,
+        watch_id,
+        [playlist_row(library, 1, order=1, folder="Other Mix", shared=True)],
+    )
+    written = service.write_playlist(watch_id)
+    assert written is not None
+    entries = read_playlist(written)
+    assert [e.path for e in entries] == ["../Other Mix/Kali Zaythet - Say You Love Me 1.mp3"]
+    assert (written.parent / entries[0].path).is_file()
+
+
+def test_a_disabled_real_watch_is_frozen_while_a_manual_one_exports(tmp_path: Path):
+    service, database, library = service_with(tmp_path)
+    real = filed_row(tmp_path, database, library)
+    del real  # the file exists; only the export state matters here
+    database.set_music_watch_enabled(1, False)
+    assert service.write_playlist(1) is None
+
+    manual = manual_watch(database, library, "Manual Mix")
+    add_rows(database, manual, [playlist_row(library, 1, order=1)])
+    assert service.write_playlist(manual) is not None

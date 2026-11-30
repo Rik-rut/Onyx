@@ -106,6 +106,22 @@ async def no_sleep(_seconds: float) -> None:
     """Pacing is real code here; only the waiting is skipped."""
 
 
+class NoopTagger:
+    """The audio fixture is not a real container; only paths are under test."""
+
+    def tag(self, path: Path, track, artwork: bytes, mime: str) -> Path:
+        return path
+
+
+class NoLyrics:
+    async def fetch(self, track) -> str:
+        return ""
+
+
+def no_art(url: str, cfg: Config) -> tuple[bytes, str]:
+    return b"", ""
+
+
 def service_with(tmp_path: Path, sources: ScriptedSources, clock: Clock) -> WatchService:
     """A watch service whose fetcher is real, down to the import and the layout."""
     cfg = make_cfg(tmp_path)
@@ -118,6 +134,9 @@ def service_with(tmp_path: Path, sources: ScriptedSources, clock: Clock) -> Watc
             candidates=audio_for,
             download=pull,
             sleeper=no_sleep,
+            tagger=NoopTagger(),  # type: ignore[arg-type]
+            lyrics=NoLyrics(),  # type: ignore[arg-type]
+            artwork_fetcher=no_art,
         ),
         clock=clock,
     )
@@ -133,8 +152,8 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
     assert created is True
     music_root = service.music_root
     # A watch files its tracks flat in the folder the playlist is named for.
-    first = music_root / "Weekly Mix" / "01 - Track 1.m4a"
-    second = music_root / "Weekly Mix" / "02 - Track 2.m4a"
+    first = music_root / "Weekly Mix" / "Artist One - Track 1.m4a"
+    second = music_root / "Weekly Mix" / "Artist One - Track 2.m4a"
     assert first.is_file() and second.is_file()
     assert not service.staging_root.exists() or not list(service.staging_root.glob("*.m4a"))
     # Stored state, not a folder scan, is what says a track is on disk.
@@ -158,7 +177,7 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
         "Artist One - Track 2",
     ]
     assert [entry.duration_seconds for entry in entries] == [180, 180]
-    assert entries[0].path == "01 - Track 1.m4a"
+    assert entries[0].path == "Artist One - Track 1.m4a"
 
     # The playlist grew: only the new track is fetched, and the file follows.
     sources.tracks = [mt(1), mt(2), mt(3)]
@@ -179,7 +198,7 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
     dropped = asyncio.run(service.sweep(int(watch["id"])))
     assert dropped.pruned == ["Track 2"]
     assert not second.exists()
-    assert (service.trash_root / "Weekly Mix" / "02 - Track 2.m4a").is_file()
+    assert (service.trash_root / "Weekly Mix" / "Artist One - Track 2.m4a").is_file()
     entries = read_playlist(exported)
     assert [entry.title for entry in entries] == [
         "Artist One - Track 1",
@@ -187,5 +206,5 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
     ]
     assert "Track 2" not in exported.read_text(encoding="utf-8")
     # The remaining files were never touched by the prune.
-    third = music_root / "Weekly Mix" / "03 - Track 3.m4a"
+    third = music_root / "Weekly Mix" / "Artist One - Track 3.m4a"
     assert first.is_file() and third.is_file()

@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS music_watches (
     name TEXT NOT NULL,
     cover TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
+    manual_only INTEGER NOT NULL DEFAULT 0,
     interval_minutes INTEGER NOT NULL,
     last_checked_at REAL,
     created_at REAL NOT NULL
@@ -138,6 +139,7 @@ CREATE TABLE IF NOT EXISTS music_watches (
     name TEXT NOT NULL,
     cover TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
+    manual_only INTEGER NOT NULL DEFAULT 0,
     interval_minutes INTEGER NOT NULL,
     last_checked_at REAL,
     created_at REAL NOT NULL
@@ -208,6 +210,18 @@ class DB:
             # up here, not in SCHEMA, which only runs on a first-ever database.
             self._conn.execute(MUSIC_WATCHES_SCHEMA)
             self._conn.execute(MUSIC_WATCH_TRACKS_SCHEMA)
+            # A one-shot manual collection is the same row as a watch, with a
+            # flag that keeps it out of scheduling and pruning.  Adding it is
+            # additive: every pre-existing row stays a real watch (default 0),
+            # and no file on disk is touched by the migration.
+            watch_cols = {
+                r["name"] for r in self._conn.execute("PRAGMA table_info(music_watches)")
+            }
+            if "manual_only" not in watch_cols:
+                self._conn.execute(
+                    "ALTER TABLE music_watches ADD COLUMN "
+                    "manual_only INTEGER NOT NULL DEFAULT 0"
+                )
             # The per-track artwork column postdates the first music watches:
             # existing rows read as an empty cover and fall back to the
             # watch's playlist cover, which is exactly the pre-column behavior.
@@ -511,17 +525,33 @@ class DB:
         name: str,
         cover: str = "",
         interval_minutes: int = 60,
+        manual_only: bool = False,
     ) -> tuple[int, bool]:
-        """Create a watch, reporting whether this call created it.
+        """Create a collection, reporting whether this call created it.
 
         The caller needs both answers — a duplicate is surfaced, not created —
-        and `INSERT OR IGNORE` alone cannot say which happened.
+        and `INSERT OR IGNORE` alone cannot say which happened.  A manual-only
+        collection is never scheduled or pruned: it is stored with the same
+        membership as a watch but starts disabled and unchecked, so the only
+        way it starts monitoring is an explicit promotion.
         """
         created = self._conn.execute(
             "INSERT OR IGNORE INTO music_watches "
-            "(link_key, source, kind, ref, url, name, cover, enabled, "
-            "interval_minutes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (link_key, source, kind, ref, url, name, cover, 1, interval_minutes, time.time()),
+            "(link_key, source, kind, ref, url, name, cover, enabled, manual_only, "
+            "interval_minutes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                link_key,
+                source,
+                kind,
+                ref,
+                url,
+                name,
+                cover,
+                0 if manual_only else 1,
+                1 if manual_only else 0,
+                interval_minutes,
+                time.time(),
+            ),
         )
         self._conn.commit()
         row = self._conn.execute(
@@ -535,14 +565,39 @@ class DB:
         ).fetchone()
         return dict(row) if row else None
 
-    def list_music_watches(self) -> list[dict]:
-        # Newest first: a watch is added because its tracks are wanted now, so
-        # the one just created is the one a person looks for first.  Sorting it
-        # to the bottom of the list made a paste land somewhere to scroll for.
-        rows = self._conn.execute(
-            "SELECT * FROM music_watches ORDER BY created_at DESC, id DESC"
-        ).fetchall()
+    def list_music_watches(self, include_manual: bool = False) -> list[dict]:
+        """Monitored collections, newest first.
+
+        Manual one-shot collections are not watches: they have no interval,
+        are never scheduled, and do not appear in the watch list or the
+        queue/status views that use this query.  ``include_manual`` is the
+        explicit opt-in for the paths that do need them (repair, ownership
+        checks).
+
+        Newest first: a watch is added because its tracks are wanted now, so
+        the one just created is the one a person looks for first.  Sorting it
+        to the bottom of the list made a paste land somewhere to scroll for.
+        """
+        sql = "SELECT * FROM music_watches"
+        if not include_manual:
+            sql += " WHERE manual_only=0"
+        sql += " ORDER BY created_at DESC, id DESC"
+        rows = self._conn.execute(sql).fetchall()
         return [dict(r) for r in rows]
+
+    def promote_music_watch(self, watch_id: int, interval_minutes: int) -> None:
+        """Turn a manual collection into a monitored one without losing tracks.
+
+        Only the collection's own row changes: membership lives in
+        ``music_watch_tracks`` and is deliberately untouched.  Clearing the
+        check timestamp makes the first sweep a full backfill.
+        """
+        self._conn.execute(
+            "UPDATE music_watches SET manual_only=0, enabled=1, interval_minutes=?, "
+            "last_checked_at=NULL WHERE id=?",
+            (int(interval_minutes), watch_id),
+        )
+        self._conn.commit()
 
     def set_music_watch_enabled(self, watch_id: int, enabled: bool) -> None:
         """Switch a watch without touching its interval.
@@ -698,27 +753,41 @@ class DB:
         self._conn.commit()
 
     def watches_listing(self, match_key: str) -> list[dict]:
-        """Every watch that lists one track, with whether it is enabled.
+        """Every collection that lists one track, with its monitoring state.
 
-        Two questions get answered here: a prune may only retire the file when
-        no *enabled* watch still wants the track, and a watch that finds the
-        track already filed elsewhere reuses that path instead of fetching it
-        again.
+        Three questions get answered here: a prune may only retire the file
+        when no *enabled* watch and no *manual-only* collection still wants
+        the track, a collection that finds the track already filed elsewhere
+        reuses that path instead of fetching it again, and a manual export
+        keeps its shared file even though its own switch is off.  Both kinds
+        of collection must therefore be visible here; callers distinguish
+        them with ``enabled`` and ``manual_only``.
         """
         rows = self._conn.execute(
-            "SELECT t.watch_id, w.enabled, t.path, t.state FROM music_watch_tracks t "
-            "JOIN music_watches w ON w.id = t.watch_id "
+            "SELECT t.watch_id, w.enabled, w.manual_only, t.path, t.state "
+            "FROM music_watch_tracks t JOIN music_watches w ON w.id = t.watch_id "
             "WHERE t.match_key=? ORDER BY t.watch_id",
             (match_key,),
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def music_tracks_in_state(self, state: str) -> list[dict]:
-        """Tracks in one state across every watch, for retry and status views."""
-        rows = self._conn.execute(
-            "SELECT t.*, w.name AS playlist, w.enabled AS playlist_enabled "
+    def music_tracks_in_state(
+        self, state: str, include_manual: bool = False
+    ) -> list[dict]:
+        """Tracks in one state across every watch, for retry and status views.
+
+        Manual collections own tracks too, but they are not monitored: the
+        queue/status views must not report their rows as watch work.  Pass
+        ``include_manual`` when the caller deliberately wants them (repair).
+        """
+        sql = (
+            "SELECT t.*, w.name AS playlist, w.enabled AS playlist_enabled, "
+            "w.manual_only AS playlist_manual_only "
             "FROM music_watch_tracks t JOIN music_watches w ON w.id = t.watch_id "
-            "WHERE t.state=? ORDER BY t.watch_id, t.order_index",
-            (str(state),),
-        ).fetchall()
+            "WHERE t.state=?"
+        )
+        if not include_manual:
+            sql += " AND w.manual_only=0"
+        sql += " ORDER BY t.watch_id, t.order_index"
+        rows = self._conn.execute(sql, (str(state),)).fetchall()
         return [dict(r) for r in rows]

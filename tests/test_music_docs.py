@@ -146,9 +146,10 @@ def test_media_server_contract_is_reproducible_from_the_document():
 
     # The layout block spells out both music layouts and the m3u location.
     layout = README.split("## Library layout")[1].split("## Music")[0]
-    assert "music/<Playlist Name>/NN - <Title>" in layout
+    assert "music/<Playlist Name>/<Artist> - <Title>" in layout
     assert "music/<Playlist Name>/<Playlist Name>.m3u" in layout
     assert "music/<Artist>/<Album>/NN - <Title>" in layout
+    assert "music/<Playlist Name>/<Artist> - <Title>.lrc" in layout
 
 
 def test_visibility_and_preview_are_documented_where_music_is_described(tmp_path: Path):
@@ -209,3 +210,68 @@ def test_visibility_and_preview_are_documented_where_music_is_described(tmp_path
     assert not any(key.startswith("music_preview") for key in DEFAULTS)
     assert "music_preview" not in documented_defaults(README)
     assert "music_preview" not in (REPO / "AGENTS.md").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# shared manual/monitored collections, tags, lyrics, repair (task 4.6)
+
+
+def test_artist_title_layout_and_one_shot_exports_are_documented():
+    assert "<Artist> - <Title>.<ext>" in music_section(README)
+    watches = README.split("### Playlist watches")[1].split("### ")[0]
+    for token in (
+        "One-shot",
+        "manual_only=1",
+        "never scheduled",
+        "never pruned",
+        "repeat download",
+        "Monitor",
+        "promotes",
+        "already watched",
+    ):
+        assert token in watches, f"the playlist-watch section omits {token!r}"
+    assert "manual collection" in watches
+    assert "share a single file" in watches
+
+
+def test_tagging_lyrics_and_remux_are_documented():
+    section = music_section(README)
+    for token in (
+        "mutagen",
+        "LRCLIB",
+        ".lrc",
+        "stream copy",
+        "no re-encoding",
+        "album art",
+        "best-effort",
+        "no key, no account",
+    ):
+        assert token in section, f"the music chapter omits {token!r}"
+    for token in ("mutagen", "LRCLIB", ".lrc", "stream-copy", "manual_only"):
+        assert token in AGENTS, f"AGENTS.md omits {token!r}"
+
+
+def test_explicit_repair_and_no_automatic_migration_are_documented():
+    section = music_section(README)
+    for token in (
+        "automatic migration",
+        "user-confirmed",
+        "repair",
+        "pre-existing file",
+        "reports each track",
+    ):
+        assert token in section, f"the music chapter omits {token!r}"
+    assert "never migrated automatically" in AGENTS
+    assert "explicit, user-confirmed repair action" in AGENTS
+
+
+def test_metadata_lyrics_and_tagging_add_no_required_config():
+    # LRCLIB keyless lookup and mutagen are a Python dependency and a free
+    # endpoint; the ffmpeg remux reuses the binary the MP3 path already needs.
+    assert not any(
+        key.startswith(("music_lyric", "music_tag", "music_lrclib")) for key in DEFAULTS
+    )
+    documented = documented_defaults(README)
+    assert "LRCLIB" in README and "no key" in README
+    assert "mutagen" in README and "Python dependency" in AGENTS
+    assert not any(key.startswith(("lyrics", "tagging", "lrclib")) for key in documented)

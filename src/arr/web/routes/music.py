@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
@@ -26,14 +26,14 @@ from pydantic import BaseModel
 from arr.config.settings import Config
 from arr.core.models import DownloadState, MusicPlaylist, MusicSource, MusicTrack
 from arr.db import DB
-from arr.importer.layout import playlist_stem
 from arr.log import get_logger
 from arr.music import ytdlp
 from arr.music.errors import MusicError
 from arr.music.export import playlist_file_name
 from arr.music.fetcher import Fetcher
+from arr.music.repair import RepairService
 from arr.music.sources import SOURCE_NAMES, MusicSources, parse_link
-from arr.music.watches import DONE_STATES, WatchService
+from arr.music.watches import DONE_STATES, WatchService, match_key
 from arr.pipeline import _db
 
 logger = get_logger("music")
@@ -61,6 +61,15 @@ def watch_service(cfg: Config) -> WatchService:
     as long as the sweep does.
     """
     return WatchService(cfg, _db(cfg))
+
+
+def repair_service(cfg: Config) -> RepairService:
+    """The explicit repair service, over its own database handle.
+
+    A seam for the route tests; nothing calls this at startup — repair only
+    ever runs behind the ``confirm`` check on ``POST /api/music/repair``.
+    """
+    return RepairService(cfg, _db(cfg), source_service(cfg))
 
 
 def _row(item: Any) -> dict[str, Any]:
@@ -146,6 +155,7 @@ class MusicTrackRequest(BaseModel):
     track_number: int | None = None
     source: str = "deezer"
     source_id: str = ""
+    album_id: str = ""
     cover: str = ""
 
 
@@ -189,6 +199,10 @@ def _typed(row: Any) -> dict[str, Any]:
 # discovery
 
 
+# The two rails below are kept as compatibility wrappers for the SPA: both are
+# global (genre 0) views with the payload shapes the existing client expects.
+# New callers should use /music/charts, which serves all three tabs from one
+# keyless chart read instead of a hard-coded curated list.
 @router.get("/music/trending")
 async def music_trending(request: Request, limit: LIMIT = 30) -> dict[str, Any]:
     """The trending rail: current tracks, each selectable for download."""
@@ -207,6 +221,50 @@ async def music_curated(request: Request, limit: LIMIT = 20) -> dict[str, Any]:
     playlists, errors = await sources.curated(limit)
     logger.info(f"Music curated: {len(playlists)} playlist(s), {len(errors)} source(s) failed")
     return {"playlists": _rails(playlists, errors, "Curated playlists"), "errors": errors}
+
+
+@router.get("/music/charts")
+async def music_charts(
+    request: Request,
+    kind: Literal["songs", "playlists", "albums"] = "songs",
+    genre: str = "0",
+    limit: LIMIT = 30,
+) -> dict[str, Any]:
+    """One keyless chart, with the active tab first and the other buckets beside it.
+
+    Deezer's ``/chart/{genre}`` answer carries songs, albums and playlists at
+    once, so switching tabs costs no extra request.  Genre choices come from the
+    same source but are isolated: a chart outage still leaves the filter list
+    and an ``errors`` line the view can retry, while a failure that leaves
+    *nothing* at all is the one case worth a failed request.
+    """
+    sources = source_service(request.app.state.cfg)
+    data, errors = await sources.charts(kind, genre or "0", limit)
+    buckets: dict[str, list[Any]] = {
+        "songs": list(data.tracks),
+        "playlists": list(data.playlists),
+        "albums": list(data.albums),
+    }
+    if not any(buckets.values()) and not data.genres and errors:
+        # The chart source is the only source for this view: no bucket and no
+        # genres with an error from it means every source that could answer did
+        # fail — the same retry state `_rails` gives an all-dead rail.
+        raise HTTPException(status_code=500, detail=f"Charts unavailable: {_joined(errors)}")
+    payload = {
+        "kind": kind,
+        "genre": genre or "0",
+        "items": [_row(item) for item in buckets[kind]],
+        "tracks": [_row(item) for item in buckets["songs"]],
+        "albums": [_row(item) for item in buckets["albums"]],
+        "playlists": [_row(item) for item in buckets["playlists"]],
+        "genres": [{"id": str(item.id), "name": item.name} for item in data.genres],
+        "errors": errors,
+    }
+    logger.info(
+        f"Music charts: kind={kind} genre={genre} -> {len(payload['items'])} item(s), "
+        f"{len(errors)} source(s) failed"
+    )
+    return payload
 
 
 @router.get("/music/status")
@@ -281,7 +339,12 @@ async def music_playlist(
 
 @router.post("/music/track")
 async def music_download_track(request: Request, body: MusicTrackRequest) -> dict[str, Any]:
-    """Download one selected track through the music acquisition path."""
+    """Download one selected row, carrying that row's identity all the way through.
+
+    The selected row owns artist, album, cover and album id.  A source lookup may
+    fill in what the row left blank; the duration-matched YouTube candidate is
+    only audio bytes and never gets to overwrite the wanted metadata.
+    """
     cfg = request.app.state.cfg
     service = watch_service(cfg)
     try:
@@ -290,11 +353,15 @@ async def music_download_track(request: Request, body: MusicTrackRequest) -> dic
             source_id=body.source_id,
             artist=body.artist,
             album=body.album,
+            album_id=body.album_id,
             title=body.title,
             track_number=body.track_number,
             duration_ms=body.duration_ms,
             cover=body.cover,
         )
+        # Best effort and only for missing fields: the row's own cover and ids
+        # survive, and a refused lookup never costs the download.
+        await source_service(cfg).enrich(body.source, wanted)
         result = await service.acquirer.fetch_one(
             wanted,
             staging=service.staging_root,
@@ -339,13 +406,14 @@ class PlaylistDownloadRequest(BaseModel):
 
 @router.post("/music/playlist/download")
 async def download_playlist(request: Request, body: PlaylistDownloadRequest) -> dict[str, Any]:
-    """Download a pasted playlist's whole track list, one shot, no watch.
+    """Download a pasted collection as a non-monitored collection.
 
-    A watch is a subscription — an interval, pruning, an exported file.  "Get
-    me this list" is the same acquisition path at first-sweep pacing with no
-    state behind it: the tracks file into the library and the library view
-    shows them.  Per-track outcomes ride back so a partial download is
-    visible track by track instead of as one vague failure.
+    It is not a subscription — no interval, no pruning, no scheduling — but it
+    *is* stored with the same membership a watch uses, so sharing, M3U export
+    and a later explicit repair all see the same ownership.  A repeated request
+    finds that collection again instead of downloading the list twice.
+    Per-track outcomes ride back so a partial download is visible track by
+    track instead of as one vague failure.
     """
     cfg = request.app.state.cfg
     try:
@@ -370,42 +438,87 @@ async def download_playlist(request: Request, body: PlaylistDownloadRequest) -> 
         )
     service = watch_service(cfg)
     try:
-        # The same collection layout a watch uses: the playlist's own folder,
-        # tracks flat inside it, no artist/album subfolders.
-        results = await service.acquirer.fetch_batch(
-            playlist.tracks,
-            staging=service.staging_root,
-            library_root=service.library_root,
-            backfill=True,
-            folder=playlist_stem(playlist.name, link.kind.value),
-        )
+        report = await service.download_manual(playlist)
+        watch_id = int(report.watch_id) if report.watch_id else None
+        # Paths come from stored membership, not from the fetch result: a
+        # repeated download reuses an earlier file and still reports it.
+        stored = {
+            str(row["match_key"]): row
+            for row in (service.db.music_watch_tracks(watch_id) if watch_id else [])
+        }
     finally:
         service.db.close()
     library_root = Path(str(cfg.get("library_root", "")))
+    reasons = {title: reason for title, reason in report.failed}
     rows: list[dict[str, Any]] = []
     downloaded = 0
     failed = 0
-    for track, result in zip(playlist.tracks, results):
-        if result.ok and result.path is not None:
-            downloaded += 1
-            try:
-                shown = str(result.path.relative_to(library_root))
-            except ValueError:  # outside the library: report the path the file has
-                shown = str(result.path)
-            rows.append({"title": track.title, "status": "downloaded", "path": shown})
-        else:
+    for item in playlist.tracks:
+        title = item.title
+        reason = reasons.get(title, "")
+        if reason:
             failed += 1
-            rows.append({"title": track.title, "status": "failed", "reason": result.reason})
+            rows.append({"title": title, "status": "failed", "reason": reason})
+            continue
+        row = stored.get(match_key(item.artist, title))
+        raw = str(row["path"] or "") if row else ""
+        if raw:
+            path = Path(raw.replace("\\", "/"))
+            if not path.is_absolute():
+                path = library_root / path
+            try:
+                shown = str(path.relative_to(library_root))
+            except ValueError:  # outside the library: report the path the file has
+                shown = str(path)
+        else:
+            shown = ""
+        downloaded += 1
+        rows.append({"title": title, "status": "downloaded", "path": shown})
     logger.info(
         f"Playlist download: '{playlist.name}' — {downloaded} downloaded, {failed} failed"
     )
-    return {
+    payload: dict[str, Any] = {
         "status": "done",
         "playlist": {"name": playlist.name, "cover": playlist.cover, "url": playlist.url},
         "downloaded": downloaded,
         "failed": failed,
         "results": rows,
     }
+    if watch_id:
+        payload["watch_id"] = watch_id
+    return payload
+
+
+class RepairRequest(BaseModel):
+    """Explicit permission for a one-time, ownership-limited existing-file repair."""
+
+    confirm: bool = False
+
+
+@router.post("/music/repair")
+async def repair_music(request: Request, body: RepairRequest | None = None) -> dict[str, Any]:
+    """Rename, retag and re-export Onyx-owned music — only when asked to.
+
+    No startup hook reaches this route: upgrade alone leaves every existing
+    file, sidecar and playlist untouched.  A missing or false ``confirm`` is a
+    400 refusal, because the operation changes files a person may have arranged
+    by hand.  The report is per track, so a partial run says what happened.
+    """
+    if not body or not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Repair changes existing music files; send {\"confirm\": true} to proceed",
+        )
+    service = repair_service(request.app.state.cfg)
+    try:
+        report = await service.repair()
+    finally:
+        service.db.close()
+    logger.info(
+        f"Music repair: {report.repaired} repaired, {report.skipped} skipped, "
+        f"{report.failed} failed"
+    )
+    return report.as_dict
 
 
 # ---------------------------------------------------------------------------

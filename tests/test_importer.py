@@ -531,13 +531,15 @@ def test_track_dest_pads_track_numbers_past_nine(tmp_path):
 
 
 def test_playlist_track_dest_files_flat_in_the_playlist_folder(tmp_path):
-    """A watched playlist: `<Playlist Name>/NN - <Title>.<ext>`, no artist/album inside."""
+    """A collection track: `<Playlist>/<Artist> - <Title>.<ext>`, flat in that folder."""
     from arr.importer.layout import playlist_stem, playlist_track_dest
 
     library = tmp_path / "library"
-    dest = playlist_track_dest(library, "Official NBA 2K27 Soundtrack", 3, "Title", ".m4a")
+    dest = playlist_track_dest(
+        library, "Official NBA 2K27 Soundtrack", "The Artist", "Title", ".m4a"
+    )
     assert dest.as_posix().endswith(
-        "library/music/Official NBA 2K27 Soundtrack/03 - Title.m4a"
+        "library/music/Official NBA 2K27 Soundtrack/The Artist - Title.m4a"
     )
     # The folder and the m3u's stem are one name, so they cannot drift apart.
     assert dest.parent.name == playlist_stem("Official NBA 2K27 Soundtrack")

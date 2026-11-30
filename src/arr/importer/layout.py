@@ -223,25 +223,26 @@ def playlist_stem(name: str, kind: str = "playlist") -> str:
 def playlist_track_dest(
     library_root: Path,
     playlist_name: str,
-    track_number: int | None,
+    artist: str,
     title: str,
     ext: str,
 ) -> Path:
-    """Watch destination layout: `<Playlist Name>/NN - <Title>.<ext>`.
+    """Playlist destination layout: `<Playlist>/<Artist> - <Title><ext>`.
 
-    A watched playlist is one collection a person wants as a whole, so its
-    tracks sit flat in the folder the playlist is named for — no per-artist
-    or per-album folders inside — next to the playlist's exported file.
-    One-shot downloads keep the artist/album tree, which is where a track
-    that belongs to nobody in particular belongs.
+    A playlist is one collection a person wants as a whole, so its tracks sit
+    flat in the folder named for the collection — no per-artist or per-album
+    folders inside — next to the exported m3u.  The artist goes in the filename
+    because a playlist mixes albums: a bare `<NN> - <Title>` is ambiguous and
+    collides the moment two songs share a title.  The position in the source
+    playlist lives in the export order instead, not in the filename.
+
+    One-shot downloads keep :func:`track_dest`'s artist/album tree, which is
+    where a track that belongs to nobody in particular belongs.
     """
     safe_playlist = playlist_stem(playlist_name)
-    safe_title = sanitize_name(title) or "Unknown Track"
-    try:
-        number = max(1, int(track_number or 1))
-    except (TypeError, ValueError):
-        number = 1
-    return library_root / "music" / safe_playlist / f"{number:02d} - {safe_title}{ext}"
+    safe_artist = sanitize_name(artist)
+    safe_title = sanitize_name(title)
+    return library_root / "music" / safe_playlist / f"{safe_artist} - {safe_title}{ext}"
 
 
 def _transfer(src: Path, dst: Path, mode: str) -> None:

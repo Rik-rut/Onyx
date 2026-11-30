@@ -15,15 +15,19 @@ what makes the audio source start refusing requests.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ..config.settings import Config
 from ..core.models import MusicTrack
 from ..importer.layout import import_file, playlist_track_dest, require_ffmpeg, track_dest
 from . import ytdlp
 from .errors import DependencyUnavailable, TrackUnavailable
+from .lyrics import LyricsClient, write_sidecar
+from .tagging import Tagger, fetch_artwork
 
 __all__ = ["Fetched", "Preview", "Fetcher", "pick_candidate", "candidate_query"]
 
@@ -129,8 +133,56 @@ class Fetcher:
     download: Callable[..., Awaitable[tuple[bool, str, Path | None]]] | None = None
     clip: Callable[..., Awaitable[tuple[bool, str, Path | None]]] | None = None
     sleeper: Callable[[float], Awaitable[None]] | None = None
+    tagger: Tagger | None = None
+    lyrics: LyricsClient | None = None
+    artwork_fetcher: Callable[..., Any] | None = None
     in_flight: int = 0
     peak_in_flight: int = 0
+    # A lock belongs to the loop that first uses it; a fetcher reused under a
+    # fresh asyncio.run() gets a fresh lock rather than a stale one.
+    _lyrics_lock: asyncio.Lock | None = field(default=None, init=False, repr=False, compare=False)
+    _lyrics_loop: object | None = field(default=None, init=False, repr=False, compare=False)
+
+    # ------------------------------------------------------------------
+    # metadata companions (all optional, all best-effort)
+
+    def _lyrics_gate(self) -> asyncio.Lock:
+        """The per-fetcher lock that keeps LRCLIB requests one at a time."""
+        loop = asyncio.get_running_loop()
+        if self._lyrics_lock is None or self._lyrics_loop is not loop:
+            self._lyrics_lock = asyncio.Lock()
+            self._lyrics_loop = loop
+        return self._lyrics_lock
+
+    async def _artwork_for(self, wanted: MusicTrack) -> tuple[bytes, str]:
+        """Fetch only the wanted track's own cover; no playlist fallback."""
+        if not (wanted.cover or "").strip():
+            return b"", ""
+        get_art = self.artwork_fetcher or fetch_artwork
+        try:
+            if inspect.iscoroutinefunction(get_art):
+                result = await get_art(wanted.cover, self.cfg)
+            else:
+                result = await asyncio.to_thread(get_art, wanted.cover, self.cfg)
+            if inspect.isawaitable(result):
+                result = await result
+            data, mime = result
+            return bytes(data or b""), str(mime or "")
+        except Exception:
+            return b"", ""
+
+    async def _tag_payload(self, payload: Path, wanted: MusicTrack) -> Path:
+        """Tag with the *wanted* metadata and return the final (maybe remuxed) path."""
+        tagger = self.tagger or Tagger(self.cfg)
+        artwork, mime = await self._artwork_for(wanted)
+        return await asyncio.to_thread(tagger.tag, payload, wanted, artwork, mime)
+
+    async def _sidecar(self, path: Path, wanted: MusicTrack) -> None:
+        """Fetch lyrics under the batch lock and write them beside the audio."""
+        client = self.lyrics if self.lyrics is not None else LyricsClient(self.cfg)
+        async with self._lyrics_gate():
+            text = await client.fetch(wanted)
+        write_sidecar(path, text)
 
     # ------------------------------------------------------------------
     # the audio source
@@ -222,9 +274,22 @@ class Fetcher:
             return Fetched(
                 reason=error or "the audio could not be fetched", source_id=chosen.source_id
             )
+        # Tag before choosing a name: a WebM that has to be remuxed to Ogg must
+        # be filed with its *final* extension, and an untaggable file must not
+        # be imported at all.  The audio candidate's own metadata is never a
+        # source of tags — only the wanted track's identity is written.
+        try:
+            payload = await self._tag_payload(payload, wanted)
+        except (DependencyUnavailable, TrackUnavailable) as exc:
+            return Fetched(reason=str(exc), source_id=chosen.source_id)
+        except Exception as exc:
+            return Fetched(
+                reason=f"tagging failed: {type(exc).__name__}: {exc}",
+                source_id=chosen.source_id,
+            )
         if folder:
             destination = playlist_track_dest(
-                library_root, folder, wanted.track_number, wanted.title, payload.suffix
+                library_root, folder, wanted.artist, wanted.title, payload.suffix
             )
         else:
             destination = track_dest(
@@ -236,6 +301,12 @@ class Fetcher:
                 payload.suffix,
             )
         final = import_file(payload, destination, mode=str(self.cfg.get("import_mode") or "move"))
+        # Lyrics are a companion: anything that goes wrong here leaves the
+        # successfully imported audio (and the rest of the batch) untouched.
+        try:
+            await self._sidecar(final, wanted)
+        except Exception:
+            pass
         return Fetched(
             ok=True,
             path=final,
