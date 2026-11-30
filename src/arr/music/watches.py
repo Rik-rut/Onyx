@@ -330,6 +330,10 @@ class WatchService:
                 watch_id, source_id=track.source_id, match_key=key
             )
             if row is not None:
+                if int(row["deleted"] or 0):
+                    # A deleted song stays deleted even though the source list
+                    # still names it: the tombstone outlives every re-read.
+                    continue
                 state = row["state"]
                 if state in DONE_STATES:
                     # Accounted for whatever happened to the file on disk: a

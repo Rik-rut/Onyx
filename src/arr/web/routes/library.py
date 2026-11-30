@@ -17,6 +17,7 @@ from arr.log import get_logger
 from arr.metadata.matching import pick_match
 from arr.metadata.posters import PosterResolver
 from arr.metadata.tvmaze import TvmazeClient
+from arr.music.deletion import DeletionService
 from arr.music.tagging import read_embedded_artwork
 from arr.music.watches import DONE_STATES
 from arr.pipeline import (
@@ -61,6 +62,15 @@ class MonitorSeriesRequest(BaseModel):
     imdb_id: str | None = None
     status: str = "Returning Series"
     quality: str | None = None
+
+
+class MusicDeleteRequest(BaseModel):
+    """A confirmed music deletion, from a song row or a collection header."""
+
+    path: str | None = None
+    watch_id: int | None = None
+    match_key: str | None = None
+    confirm: bool = False
 
 
 def _norm(path: Path) -> str:
@@ -508,6 +518,53 @@ async def music_library_tree(request: Request, folder: str = "") -> dict[str, An
         "folders": folders,
         "songs": songs,
     }
+
+
+@router.post("/library/music/song/delete")
+async def delete_music_song(request: Request, body: MusicDeleteRequest) -> dict[str, Any]:
+    """Remove one song from the Library, keeping shared and adopted files."""
+    if not body.confirm:
+        raise HTTPException(
+            status_code=422,
+            detail='Deleting music moves it to trash: resend with {"confirm": true}.',
+        )
+    if not body.path:
+        raise HTTPException(status_code=422, detail="path is required.")
+    cfg = request.app.state.cfg
+    db = _db(cfg)
+    try:
+        service = DeletionService(cfg, db)
+        result = service.delete_song(
+            body.path,
+            watch_id=body.watch_id,
+            match_key=body.match_key,
+            confirm=True,
+        )
+    finally:
+        db.close()
+    logger.info(f"Music song deletion ({body.path}): {result['reason']}")
+    return result
+
+
+@router.post("/library/music/collection/delete")
+async def delete_music_collection(request: Request, body: MusicDeleteRequest) -> dict[str, Any]:
+    """Delete a collection: stop monitoring, remove its files and its M3U."""
+    if not body.confirm:
+        raise HTTPException(
+            status_code=422,
+            detail='Deleting a collection moves its files to trash: resend with {"confirm": true}.',
+        )
+    if body.watch_id is None:
+        raise HTTPException(status_code=422, detail="watch_id is required.")
+    cfg = request.app.state.cfg
+    db = _db(cfg)
+    try:
+        service = DeletionService(cfg, db)
+        result = service.delete_collection(body.watch_id, confirm=True)
+    finally:
+        db.close()
+    logger.info(f"Music collection deletion ({body.watch_id}): {result['reason']}")
+    return result
 
 
 @router.get("/library")
