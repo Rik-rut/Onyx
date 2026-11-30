@@ -10,8 +10,10 @@
   import MovieDetailPage from './MovieDetailPage.svelte';
   import TvDetailPage from './TvDetailPage.svelte';
   import AnimeDetailPage from './AnimeDetailPage.svelte';
+  import MusicPage from './MusicPage.svelte';
   import LibraryPage from './LibraryPage.svelte';
   import MonitoredPage from './MonitoredPage.svelte';
+  import PlaylistsPage from './PlaylistsPage.svelte';
   import QueuePage from './QueuePage.svelte';
   import SettingsPage from './SettingsPage.svelte';
   import LoginPage from './LoginPage.svelte';
@@ -37,6 +39,10 @@
   <QueuePage />
 {:else if view === 'monitored'}
   <MonitoredPage />
+{:else if view === 'playlists'}
+  <PlaylistsPage />
+{:else if view === 'music'}
+  <MusicPage />
 {:else if view === 'settings'}
   <SettingsPage />
 {:else if view === 'movies' || view === 'tv' || view === 'anime'}

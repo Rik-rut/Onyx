@@ -73,6 +73,17 @@ DEFAULTS: dict = {
     "indexer_priority": ["yts", "eztv", "nyaa", "animetosho", "tpb", "torrentio"],
     "max_download_speed_kbps": 0,
     "max_upload_speed_kbps": 0,
+    "music_enabled": True,
+    "music_format": "best",
+    "music_write_m3u": True,
+    "music_trash_days": 14,
+    "music_watch_interval_minutes": 60,
+    "music_delay_seconds": 2.0,
+    "music_backfill_delay_seconds": 6.0,
+    "music_backfill_concurrency": 2,
+    "music_duration_tolerance_seconds": 3,
+    "cookies_file": "",
+    "yt_dlp_binary": "",
 }
 
 CONFIG_TEMPLATE = """\
@@ -155,6 +166,35 @@ indexer_priority = ["yts", "eztv", "nyaa", "animetosho", "tpb", "torrentio"]
 # Bandwidth speed limits (KB/s, 0 = unlimited)
 max_download_speed_kbps = 0
 max_upload_speed_kbps = 0
+
+# Music (keyless: Spotify embed + Deezer API for metadata, YouTube Music for audio
+# via yt-dlp; no Transmission daemon and no API keys involved)
+music_enabled = true
+# "best" keeps the source's native audio (no ffmpeg needed); "320" transcodes
+# to MP3 and requires ffmpeg. No lossless option: the sources cannot supply it.
+music_format = "best"
+# One <Playlist Name>.m3u per playlist at the music root, for a music server
+# (Navidrome and friends) to auto-import. Entries use paths relative to the file.
+music_write_m3u = true
+# Pruned tracks are moved to downloads/.trash/music/ and purged after this many
+# days (retention runs independently of any watch being enabled).
+music_trash_days = 14
+# How often a playlist watch re-checks its source playlist (minutes).
+music_watch_interval_minutes = 60
+# Steady-state pacing between track fetches (seconds).
+music_delay_seconds = 2.0
+# First-sweep backfill is paced below steady state so a long initial download
+# does not exhaust the audio source's tolerance for request rate.
+music_backfill_delay_seconds = 6.0
+music_backfill_concurrency = 2
+# Reject an audio candidate whose length differs from the catalogue duration by
+# more than this (seconds); the track is recorded as failed, not misfiled.
+music_duration_tolerance_seconds = 3
+# Optional exported YouTube cookie file (a path, not a secret) to recover a
+# signed-in session when YouTube bot-blocks the audio source.
+cookies_file = ""
+# Optional explicit path to the yt-dlp executable
+yt_dlp_binary = ""
 """
 
 

@@ -89,7 +89,81 @@ CREATE TABLE IF NOT EXISTS subtitles (
     subtitle_id INTEGER,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS music_watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    link_key TEXT UNIQUE NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    url TEXT NOT NULL,
+    name TEXT NOT NULL,
+    cover TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    interval_minutes INTEGER NOT NULL,
+    last_checked_at REAL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS music_watch_tracks (
+    watch_id INTEGER NOT NULL,
+    match_key TEXT NOT NULL,
+    source_id TEXT,
+    artist TEXT,
+    album TEXT,
+    title TEXT,
+    track_number INTEGER,
+    duration_ms INTEGER,
+    state TEXT NOT NULL,
+    path TEXT,
+    downloaded INTEGER NOT NULL DEFAULT 1,
+    order_index INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (watch_id, match_key)
+);
 """
+
+# A watched link is keyed by what it points at, not the exact string that was
+# pasted: a tracking query or an `/embed/` form of the same playlist is the
+# same watch, and Onyx refuses it the same way.
+MUSIC_WATCHES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS music_watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    link_key TEXT UNIQUE NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    url TEXT NOT NULL,
+    name TEXT NOT NULL,
+    cover TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    interval_minutes INTEGER NOT NULL,
+    last_checked_at REAL,
+    created_at REAL NOT NULL
+);
+"""
+
+MUSIC_WATCH_TRACKS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS music_watch_tracks (
+    watch_id INTEGER NOT NULL,
+    match_key TEXT NOT NULL,
+    source_id TEXT,
+    artist TEXT,
+    album TEXT,
+    title TEXT,
+    track_number INTEGER,
+    duration_ms INTEGER,
+    state TEXT NOT NULL,
+    path TEXT,
+    downloaded INTEGER NOT NULL DEFAULT 1,
+    order_index INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (watch_id, match_key)
+);
+"""
+
 
 
 class DB:
@@ -128,6 +202,10 @@ class DB:
                     self._conn.execute(f"ALTER TABLE downloads ADD COLUMN {col} {typ}")
             self._conn.execute(UNTRACKED_SCHEMA)
             self._conn.execute(LIBRARY_MATCHES_SCHEMA)
+            # An existing database predates the music section: the tables come
+            # up here, not in SCHEMA, which only runs on a first-ever database.
+            self._conn.execute(MUSIC_WATCHES_SCHEMA)
+            self._conn.execute(MUSIC_WATCH_TRACKS_SCHEMA)
             self._conn.commit()
         except sqlite3.OperationalError:
             pass
@@ -390,3 +468,243 @@ class DB:
             (kind, entry_name),
         )
         self._conn.commit()
+
+    # music watches
+    #
+    # A watch's rows are the whole answer to "is this already downloaded": the
+    # sweep never scans the music folder, because a file the user moved by hand
+    # is still accounted for.  `path` is only ever set by Onyx, which is what
+    # makes it the permission to retire a file later.
+    @staticmethod
+    def link_key(source: str, kind: str, ref: str) -> str:
+        """The key a pasted link resolves to, so variants cannot double-watch.
+
+        Keyed on what the link points at, not the exact string: a tracking query
+        or an `/embed/` form of the same playlist is the same watch.
+        """
+        return f"{source}:{kind}:{ref}"
+
+    def find_music_watch(self, link_key: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM music_watches WHERE link_key=?", (link_key,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def add_music_watch(
+        self,
+        *,
+        link_key: str,
+        source: str,
+        kind: str,
+        ref: str,
+        url: str,
+        name: str,
+        cover: str = "",
+        interval_minutes: int = 60,
+    ) -> tuple[int, bool]:
+        """Create a watch, reporting whether this call created it.
+
+        The caller needs both answers — a duplicate is surfaced, not created —
+        and `INSERT OR IGNORE` alone cannot say which happened.
+        """
+        created = self._conn.execute(
+            "INSERT OR IGNORE INTO music_watches "
+            "(link_key, source, kind, ref, url, name, cover, enabled, "
+            "interval_minutes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (link_key, source, kind, ref, url, name, cover, 1, interval_minutes, time.time()),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT id FROM music_watches WHERE link_key=?", (link_key,)
+        ).fetchone()
+        return int(row["id"]), created.rowcount > 0
+
+    def music_watch(self, watch_id: int) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM music_watches WHERE id=?", (watch_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_music_watches(self) -> list[dict]:
+        # Newest first: a watch is added because its tracks are wanted now, so
+        # the one just created is the one a person looks for first.  Sorting it
+        # to the bottom of the list made a paste land somewhere to scroll for.
+        rows = self._conn.execute(
+            "SELECT * FROM music_watches ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_music_watch_enabled(self, watch_id: int, enabled: bool) -> None:
+        """Switch a watch without touching its interval.
+
+        Re-enabling keeps the interval the user chose; the next check does the
+        re-sync, so nothing else changes here.
+        """
+        self._conn.execute(
+            "UPDATE music_watches SET enabled=? WHERE id=?", (1 if enabled else 0, watch_id)
+        )
+        self._conn.commit()
+
+    def set_music_watch_last_checked(self, watch_id: int, ts: float) -> None:
+        self._conn.execute(
+            "UPDATE music_watches SET last_checked_at=? WHERE id=?", (ts, watch_id)
+        )
+        self._conn.commit()
+
+    def set_music_watch_meta(self, watch_id: int, name: str, cover: str) -> None:
+        """A re-read can learn a better title or cover than the paste implied."""
+        self._conn.execute(
+            "UPDATE music_watches SET name=COALESCE(NULLIF(?, ''), name), "
+            "cover=COALESCE(NULLIF(?, ''), cover) WHERE id=?",
+            (name, cover, watch_id),
+        )
+        self._conn.commit()
+
+    def remove_music_watch(self, watch_id: int) -> None:
+        self._conn.execute(
+            "DELETE FROM music_watch_tracks WHERE watch_id=?", (watch_id,)
+        )
+        self._conn.execute("DELETE FROM music_watches WHERE id=?", (watch_id,))
+        self._conn.commit()
+
+    def music_watch_tracks(self, watch_id: int) -> list[dict]:
+        """The watch's own account of its playlist, in the playlist's order."""
+        rows = self._conn.execute(
+            "SELECT * FROM music_watch_tracks WHERE watch_id=? "
+            "ORDER BY order_index, created_at",
+            (watch_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_music_watch_track(
+        self,
+        watch_id: int,
+        *,
+        match_key: str,
+        source_id: str = "",
+        artist: str = "",
+        album: str = "",
+        title: str = "",
+        track_number: int | None = None,
+        duration_ms: int = 0,
+        state: str = DownloadState.QUEUED,
+        path: str | None = None,
+        order_index: int = 0,
+        reason: str = "",
+        downloaded: bool = True,
+    ) -> None:
+        """Record one track of one watch.
+
+        ``downloaded`` is the permission to retire the file later: a track the
+        person already owned is accounted for by the watch without Onyx ever
+        being allowed to move it.
+        """
+        self._conn.execute(
+            "INSERT OR REPLACE INTO music_watch_tracks "
+            "(watch_id, match_key, source_id, artist, album, title, track_number, "
+            "duration_ms, state, path, downloaded, order_index, reason, "
+            "created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                watch_id,
+                match_key,
+                source_id,
+                artist,
+                album,
+                title,
+                track_number,
+                duration_ms,
+                str(state),
+                path,
+                1 if downloaded else 0,
+                order_index,
+                reason,
+                time.time(),
+                time.time(),
+            ),
+        )
+        self._conn.commit()
+
+    def update_music_watch_track(
+        self, watch_id: int, match_key: str, **fields
+    ) -> None:
+        """Record what a sweep learned about one track.
+
+        `source_id` is updatable on purpose: a re-issue gives the same recording
+        a new catalogue id, and matching on the (artist, title, duration) triple
+        is what keeps it from being downloaded twice.
+        """
+        if not fields:
+            return
+        columns = ", ".join(f"{key}=?" for key in fields)
+        self._conn.execute(
+            f"UPDATE music_watch_tracks SET {columns}, updated_at=? "
+            "WHERE watch_id=? AND match_key=?",
+            (*fields.values(), time.time(), watch_id, match_key),
+        )
+        self._conn.commit()
+
+    def music_watch_track(
+        self, watch_id: int, match_key: str
+    ) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM music_watch_tracks WHERE watch_id=? AND match_key=?",
+            (watch_id, match_key),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def find_music_watch_track(
+        self, watch_id: int, *, source_id: str = "", match_key: str = ""
+    ) -> dict | None:
+        """Find a watch's row for a track: by catalogue id, else by identity.
+
+        Source id wins when it matches because that is the cheapest truth.  The
+        triple is the fallback that catches a re-release wearing a new id.
+        """
+        if source_id:
+            row = self._conn.execute(
+                "SELECT * FROM music_watch_tracks WHERE watch_id=? AND source_id=?",
+                (watch_id, source_id),
+            ).fetchone()
+            if row:
+                return dict(row)
+        if match_key:
+            row = self._conn.execute(
+                "SELECT * FROM music_watch_tracks WHERE watch_id=? AND match_key=?",
+                (watch_id, match_key),
+            ).fetchone()
+            return dict(row) if row else None
+        return None
+
+    def delete_music_watch_track(self, watch_id: int, match_key: str) -> None:
+        self._conn.execute(
+            "DELETE FROM music_watch_tracks WHERE watch_id=? AND match_key=?",
+            (watch_id, match_key),
+        )
+        self._conn.commit()
+
+    def watches_listing(self, match_key: str) -> list[dict]:
+        """Every watch that lists one track, with whether it is enabled.
+
+        Two questions get answered here: a prune may only retire the file when
+        no *enabled* watch still wants the track, and a watch that finds the
+        track already filed elsewhere reuses that path instead of fetching it
+        again.
+        """
+        rows = self._conn.execute(
+            "SELECT t.watch_id, w.enabled, t.path, t.state FROM music_watch_tracks t "
+            "JOIN music_watches w ON w.id = t.watch_id "
+            "WHERE t.match_key=? ORDER BY t.watch_id",
+            (match_key,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def music_tracks_in_state(self, state: str) -> list[dict]:
+        """Tracks in one state across every watch, for retry and status views."""
+        rows = self._conn.execute(
+            "SELECT t.*, w.name AS playlist, w.enabled AS playlist_enabled "
+            "FROM music_watch_tracks t JOIN music_watches w ON w.id = t.watch_id "
+            "WHERE t.state=? ORDER BY t.watch_id, t.order_index",
+            (str(state),),
+        ).fetchall()
+        return [dict(r) for r in rows]

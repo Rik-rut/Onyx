@@ -10,10 +10,19 @@ from collections.abc import Callable
 from pathlib import Path
 
 from arr.core.models import Series
+from arr.music.errors import DependencyUnavailable
 
 JUNK_NAMES = {".ds_store", "thumbs.db"}
 JUNK_EXTS = {".nfo", ".txt", ".url", ".md", ".jpg", ".png"}
 MEDIA_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".webm"}
+# Audio extensions are kept separate from MEDIA_EXTS on purpose: find_episode_file()
+# and matches_episode() pick files out of media_files() by name pattern, so a
+# ".mp3" named like "S01E01 - Track" in a TV folder could be chosen as an episode
+# payload. Audio is only ever scanned inside the music root.  ".webm" and ".mka"
+# are the containers yt-dlp delivers natively from YouTube when no format is
+# requested (bestaudio is opus-in-webm; matroska audio shows up too), so the
+# scanner must know them or a filed track is invisible to the library.
+AUDIO_EXTS = {".mp3", ".m4a", ".opus", ".ogg", ".flac", ".wav", ".m4b", ".webm", ".mka"}
 SUB_EXTS = {".srt", ".ass", ".sub", ".vtt"}
 
 # Characters illegal in Windows filenames (also stripped for cross-platform
@@ -62,6 +71,21 @@ def media_files(root: Path) -> list[Path]:
     out = []
     for p in sorted(root.rglob("*")):
         if p.is_file() and p.suffix.lower() in MEDIA_EXTS and not is_junk(p.relative_to(root)):
+            out.append(p)
+    return out
+
+
+def audio_files(root: Path) -> list[Path]:
+    """Audio payloads under `root` — the music root's own scan.
+
+    A folder holding only audio files scans as *populated*, so an album folder
+    is never eligible for empty-directory pruning (the audio-aware change).
+    """
+    if not root.exists():
+        return []
+    out = []
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.suffix.lower() in AUDIO_EXTS and not is_junk(p.relative_to(root)):
             out.append(p)
     return out
 
@@ -154,6 +178,30 @@ def episode_dest(
     else:
         fname = f"{safe_show} - S{season:02d}E{episode:02d}{ext}"
     return library_root / "tv-shows" / show_folder / season_folder / fname
+
+
+def track_dest(
+    library_root: Path,
+    artist: str,
+    album: str,
+    track_number: int | None,
+    title: str,
+    ext: str,
+) -> Path:
+    """Music destination layout: `<Artist>/<Album>/NN - <Title>.<ext>`.
+
+    Every name goes through sanitize_name(), so track titles full of Windows-illegal
+    characters are safe (`:` becomes ` - `, `CON` becomes `_CON`) and the track
+    number is zero-padded so the album sorts correctly in a media server.
+    """
+    safe_artist = sanitize_name(artist) or "Unknown Artist"
+    safe_album = sanitize_name(album) or "Unknown Album"
+    safe_title = sanitize_name(title) or "Unknown Track"
+    try:
+        number = max(1, int(track_number or 1))
+    except (TypeError, ValueError):
+        number = 1
+    return library_root / "music" / safe_artist / safe_album / f"{number:02d} - {safe_title}{ext}"
 
 
 def _transfer(src: Path, dst: Path, mode: str) -> None:
@@ -357,16 +405,18 @@ def delete_path(path: Path) -> bool:
 def prune_boundary(path: Path, library_root: Path) -> Path:
     """The directory `prune_empty_dirs` must never remove for `path`.
 
-    Library media roots (`downloads/movies`, `downloads/tv-shows`) and the
-    `.staging` media roots survive pruning so the layout stays intact.
+    Library media roots (`movies`, `tv-shows`, `music`) and the `.staging` /
+    `.trash` / `.preview` media roots survive pruning so the layout stays intact.
     """
     p = Path(path)
     parts = p.parts
-    if ".staging" in parts:
-        i = parts.index(".staging")
+    for marker in (".staging", ".trash", ".preview"):
+        if marker not in parts:
+            continue
+        i = parts.index(marker)
         keep = list(parts[: i + 2]) if len(parts) > i + 1 else list(parts[: i + 1])
         return Path(*keep) if keep else Path(p.anchor or "/")
-    for sub in ("movies", "tv-shows"):
+    for sub in ("movies", "tv-shows", "music"):
         root = Path(library_root) / sub
         if root == p or root in p.parents:
             return root
@@ -385,6 +435,10 @@ def prune_empty_dirs(start: Path, stop_at: Path) -> int:
         return 0
     # Only walk directories that live strictly below the boundary directory.
     while cur != stop and stop in cur.parents:
+        if audio_files(cur):
+            # Audio-aware scan: a folder of audio files is populated, so an
+            # album folder is never pruned as "empty".
+            break
         try:
             cur.rmdir()
         except OSError:
@@ -650,6 +704,73 @@ def _find_ffprobe() -> str | None:
             if cand.exists():
                 return str(cand.resolve())
     return shutil.which("ffprobe")
+
+
+def _find_ffmpeg() -> str | None:
+    root = Path(__file__).resolve().parents[3]
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        for base in (root / "bin", Path.cwd() / "bin"):
+            cand = base / name
+            if cand.exists():
+                return str(cand.resolve())
+    return shutil.which("ffmpeg")
+
+
+def _find_yt_dlp(cfg: object | None = None) -> str | None:
+    """Locate the yt-dlp binary, mirroring :func:`_find_ffprobe`.
+
+    A configured `yt_dlp_binary` override wins (and is only honoured when it
+    exists), then a `bin/` folder next to the repo or the working directory,
+    then PATH.
+    """
+    override = ""
+    if cfg is not None and hasattr(cfg, "get"):
+        try:
+            override = str(cfg.get("yt_dlp_binary", "") or "").strip()
+        except Exception:
+            override = ""
+    if override:
+        candidate = Path(override)
+        return str(candidate.resolve()) if candidate.exists() else None
+    root = Path(__file__).resolve().parents[3]
+    for name in ("yt-dlp.exe", "yt-dlp"):
+        for base in (root / "bin", Path.cwd() / "bin"):
+            cand = base / name
+            if cand.exists():
+                return str(cand.resolve())
+    return shutil.which("yt-dlp")
+
+
+def require_yt_dlp(cfg: object | None = None) -> str:
+    """The yt-dlp executable, or an actionable error naming the binary."""
+    path = _find_yt_dlp(cfg)
+    if not path:
+        raise DependencyUnavailable(
+            "yt-dlp not found, so music cannot be downloaded",
+            binary="yt-dlp",
+            hint=(
+                "Install yt-dlp (https://github.com/yt-dlp/yt-dlp#installation) so it is on "
+                "PATH, or set yt_dlp_binary in config.toml to the executable."
+            ),
+        )
+    return path
+
+
+def require_ffmpeg(cfg: object | None = None) -> str:
+    """The ffmpeg executable, or an actionable error naming the binary.
+
+    Only the compressed (`music_format = "320"`) path needs it; the default
+    `best` format keeps the source's native audio and requires no ffmpeg, which
+    keeps the zero-config path dependent on exactly one new binary.
+    """
+    path = _find_ffmpeg()
+    if not path:
+        raise DependencyUnavailable(
+            "ffmpeg not found, so this audio format cannot be produced",
+            binary="ffmpeg",
+            hint="Install ffmpeg (https://ffmpeg.org/download.html) so `ffmpeg` is on PATH.",
+        )
+    return path
 
 
 def inspect_media_streams(path: Path) -> dict[str, list[dict]]:

@@ -1203,3 +1203,40 @@ def test_default_priority_places_animetosho_after_nyaa():
     assert DEFAULTS["enabled_indexers"] == [
         "yts", "eztv", "nyaa", "animetosho", "tpb", "torrentio"
     ]
+
+
+def test_build_adapters_yields_no_adapter_for_a_music_query():
+    """1.1: every torrent adapter rejects MediaType.MUSIC, so a music query
+    fans out to no indexers at all (music is fetched with yt-dlp, never torrented
+    — a song title must not pull up anime or soundtrack torrents)."""
+    from arr.indexers import build_adapters
+
+    adapters = build_adapters(cfg())
+    assert adapters, "adapters are expected for movie/tv queries"
+    assert [a.name for a in adapters if a.supports(MediaType.MUSIC)] == []
+    # The existing media types keep their adapters (music did not displace them).
+    for media in (MediaType.MOVIE, MediaType.TV):
+        assert any(a.supports(media) for a in adapters)
+
+
+def test_every_adapter_supports_method_rejects_music():
+    """1.1: the rejection is per-adapter, not an accident of the enabled list."""
+    from arr.indexers import (
+        AnimetoshoAdapter,
+        EztvAdapter,
+        NyaaAdapter,
+        TorrentioAdapter,
+        TpbAdapter,
+        YtsAdapter,
+    )
+
+    adapters = [
+        YtsAdapter("https://yts.lt", http()),
+        EztvAdapter("https://eztv.re", http()),
+        NyaaAdapter("https://nyaa.si", http()),
+        AnimetoshoAdapter("https://animetosho.net", http()),
+        TpbAdapter("https://thepiratebay.org", http()),
+        TorrentioAdapter("http://localhost:8085", http()),
+    ]
+    assert [a.name for a in adapters if a.supports(MediaType.MUSIC)] == []
+

@@ -1,12 +1,14 @@
-<!-- /search?q= unified search view: queries Movies and TV Shows in parallel
+<!-- /search?q= unified search view: queries Movies, TV Shows and Music in parallel
      with grouped filter tabs, responsive poster grids, and per-source error
      resilience. -->
 <script lang="ts">
   import PosterCard from './PosterCard.svelte';
+  import { api } from '../lib/api';
   import { route } from '../lib/router.svelte';
-  import { perform, errors, movies, retryMovies, retryTv, tv } from '../lib/stores/search.svelte';
+  import { perform, errors, movies, music, opened as openedPlaylist, retryMovies, retryMusic, retryTv, tv } from '../lib/stores/search.svelte';
   import { findMovie, findShow } from '../lib/stores/library.svelte';
-  import type { MediaItem } from '../lib/api';
+  import { pushToast } from '../lib/stores/ui.svelte';
+  import type { MediaItem, MusicSearchRow } from '../lib/api';
 
   const match = $derived(route());
   const query = $derived(match?.view === 'search' ? match.params.q ?? '' : '');
@@ -24,14 +26,63 @@
     }
   });
 
-  const filter = $state({ tab: 'All' as 'All' | 'Movies' | 'TV Shows' });
+  const filter = $state({ tab: 'All' as 'All' | 'Movies' | 'TV Shows' | 'Music' });
 
   const results = $derived(errors());
   const movieRows = $derived(movies());
   const tvRows = $derived(tv());
+  const musicRows = $derived(music());
+  // A pasted link opens a list; the derived is read twice, so bind it once and
+  // let the view narrow it instead of re-calling the store accessor.
+  const openedList = $derived(openedPlaylist());
   const showMovies = $derived(filter.tab === 'All' || filter.tab === 'Movies');
   const showTv = $derived(filter.tab === 'All' || filter.tab === 'TV Shows');
-  const rowCount = $derived((showMovies ? movieRows.length : 0) + (showTv ? tvRows.length : 0));
+  const showMusic = $derived(filter.tab === 'All' || filter.tab === 'Music');
+  const rowCount = $derived(
+    (showMovies ? movieRows.length : 0) + (showTv ? tvRows.length : 0) + (showMusic ? musicRows.length : 0),
+  );
+
+  // Downloading a music row is the music path (yt-dlp), not the queue: the
+  // row carries its own source id, so the backend needs no release name.
+  async function downloadMusic(row: MusicSearchRow): Promise<void> {
+    if (row.kind !== 'track') return;
+    try {
+      await api.musicTrack({
+        artist: row.artist ?? '',
+        title: row.title,
+        duration_ms: row.duration_ms ?? 0,
+        source: row.source,
+      });
+    } catch (failure) {
+      void failure;
+    }
+  }
+
+  // A pasted link opened a playlist, so the tab offers the batch that the
+  // per-row buttons alone do not: everything the list names, one request.
+  let downloadingAll = $state(false);
+  async function downloadOpenedPlaylist(): Promise<void> {
+    const list = openedList;
+    if (!list || downloadingAll) return;
+    downloadingAll = true;
+    try {
+      const result = await api.musicPlaylistDownload(list.url);
+      pushToast({
+        message:
+          result.failed > 0
+            ? `${result.playlist.name ?? list.name}: ${result.downloaded} of ${result.downloaded + result.failed} tracks downloaded`
+            : `All ${result.downloaded} tracks of ${result.playlist.name ?? list.name} are in the music library`,
+        kind: result.failed > 0 ? 'error' : 'info',
+      });
+    } catch (failure) {
+      pushToast({
+        message: failure instanceof Error ? failure.message : String(failure),
+        kind: 'error',
+      });
+    } finally {
+      downloadingAll = false;
+    }
+  }
 
   function moviePillId(row: MediaItem): string | null {
     const id = row.imdb_id ?? row.id;
@@ -55,7 +106,7 @@
       {query ? `Search “${query}”` : 'Search'}
     </h1>
     <p class="mt-1 text-xs sm:text-sm text-slate-400">
-      Searching IMDb movies and TVMaze series in parallel
+      Searching IMDb movies, TVMaze series and keyless music sources in parallel
     </p>
   </div>
 
@@ -70,7 +121,7 @@
       data-active={filter.tab === 'All'}
       onclick={() => (filter.tab = 'All')}
     >
-      All <span class="ml-1 opacity-75 font-mono">({movieRows.length + tvRows.length})</span>
+      All <span class="ml-1 opacity-75 font-mono">({movieRows.length + tvRows.length + musicRows.length})</span>
     </button>
     <button
       class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer {filter.tab === 'Movies'
@@ -108,6 +159,24 @@
         data-count={tvRows.length}
       >{String(tvRows.length)}</span>
     </button>
+    <button
+      class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer {filter.tab === 'Music'
+        ? 'bg-indigo-600 text-white shadow-sm'
+        : 'text-slate-400 hover:text-white'}"
+      type="button"
+      data-testid="tab-music"
+      data-active={filter.tab === 'Music'}
+      onclick={() => (filter.tab = 'Music')}
+    >
+      <span>Music</span>
+      <span
+        class="rounded-full px-1.5 py-0.5 text-[10px] font-mono {filter.tab === 'Music'
+          ? 'bg-white/20 text-white'
+          : 'bg-onyx-raised text-slate-300'}"
+        data-testid="badge-music"
+        data-count={musicRows.length}
+      >{String(musicRows.length)}</span>
+    </button>
   </div>
 
   <!-- Per-source partial error cards -->
@@ -144,6 +213,24 @@
         onclick={retryTv}
       >
         Retry TV
+      </button>
+    </div>
+  {/if}
+  {#if showMusic && results.music !== null}
+    <div
+      class="rounded-xl px-4 py-3 bg-amber-950/40 border border-amber-700/50 text-amber-200 text-xs sm:text-sm flex items-center justify-between gap-3"
+      data-testid="error-music"
+      role="status"
+      aria-live="polite"
+    >
+      <span data-testid="error-music-message">{results.music}</span>
+      <button
+        class="rounded-lg px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-xs font-semibold cursor-pointer shrink-0"
+        type="button"
+        data-testid="retry-music"
+        onclick={retryMusic}
+      >
+        Retry music
       </button>
     </div>
   {/if}
@@ -200,6 +287,70 @@
                 In Library
               </span>
             {/if}
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
+
+  <!-- Music section: typed rows, so a song never shares a grid with a film -->
+  {#if showMusic && musicRows.length > 0}
+    <section class="flex flex-col gap-3.5" data-testid="rows-music" aria-label="Music results">
+      <h2 class="text-base sm:text-lg font-bold text-white">Music</h2>
+      {#if openedList}
+        <!-- The query was a paste, not a title: naming the list is what tells
+             a person the link worked instead of a text match gone strange.
+             The batch download is what the name is for. -->
+        <div class="flex flex-wrap items-center gap-3" data-testid="music-opened">
+          <p class="text-xs text-slate-400">
+            Opened <span class="font-semibold text-indigo-300">{openedList.name}</span>
+          </p>
+          <button
+            class="rounded-lg px-3 py-1 bg-indigo-600/20 hover:bg-indigo-600/40 border border-indigo-500/35 text-indigo-200 text-xs font-semibold transition-colors cursor-pointer"
+            type="button"
+            data-testid="music-download-all"
+            aria-label={`Download all ${openedList.name} tracks`}
+            onclick={() => void downloadOpenedPlaylist()}
+          >
+            {downloadingAll ? 'Downloading…' : 'Download all'}
+          </button>
+        </div>
+      {/if}
+      <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 sm:gap-5">
+        {#each musicRows as row (`${row.kind}-${row.title}`)}
+          <div class="relative flex flex-col gap-1.5" data-testid="search-row" data-kind="music">
+            <div class="flex flex-col gap-1">
+              {#if row.cover}
+                <img
+                  class="aspect-square w-full rounded-xl object-cover poster-zoom"
+                  data-testid="music-cover"
+                  src={row.cover}
+                  alt={`${row.title} cover`}
+                />
+              {:else}
+                <div
+                  class="aspect-square w-full rounded-xl bg-gradient-to-br from-slate-800 via-onyx-surface to-indigo-950/70"
+                  data-testid="music-cover-fallback"
+                  role="img"
+                  aria-label={`No artwork for ${row.title}`}
+                ></div>
+              {/if}
+              <h3 class="text-xs sm:text-sm font-semibold text-white truncate" data-testid="music-title">
+                {row.title}
+              </h3>
+              <p class="text-[11px] text-slate-400 truncate" data-testid="music-artist">
+                {row.artist ?? ''}{row.album ? ` · ${row.album}` : ''}
+              </p>
+            </div>
+            <button
+              class="w-fit rounded-lg px-2.5 py-1 bg-indigo-600/20 hover:bg-indigo-600/40 border border-indigo-500/35 text-indigo-200 text-[11px] font-semibold transition-colors cursor-pointer"
+              type="button"
+              data-testid="music-download"
+              aria-label={`Download ${row.title}`}
+              onclick={() => void downloadMusic(row)}
+            >
+              {row.kind === 'track' ? 'Download' : row.kind === 'album' ? 'Get album' : 'Watch'}
+            </button>
           </div>
         {/each}
       </div>

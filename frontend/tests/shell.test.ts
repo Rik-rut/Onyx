@@ -1,7 +1,8 @@
 import { expect, test } from 'vitest';
 import { render } from '@testing-library/svelte';
 import AppShell from '../src/components/AppShell.svelte';
-import { navigate, routeSettled, setLocation } from '../src/lib/router.svelte';
+import { currentPath, navigate, route, routeSettled, setLocation } from '../src/lib/router.svelte';
+import { invalidate, refresh } from '../src/lib/stores/library.svelte';
 import { authSettled } from '../src/lib/stores/auth.svelte';
 import { acceptMessage, backendDown, refreshFromRest, retryDelayMs } from '../src/lib/stores/queue.svelte';
 import { setSidebarCollapsed, sidebarCollapsed } from '../src/lib/stores/ui.svelte';
@@ -67,6 +68,30 @@ test('aria-current follows the active route', async () => {
   expect(rendered.container.querySelector('[data-testid="view-label"]').textContent).toBe('Movies');
 });
 
+test('Music is a Browse destination with its own route', async () => {
+  const rendered = render(AppShell);
+  await shellReady();
+  const browse = rendered.container.querySelector('[data-section="browse"]');
+  const music = browse.querySelector('[data-testid="nav-music"]');
+  expect(music.getAttribute('href')).toBe('/music');
+  expect(music.textContent).toContain('Music');
+  // My Media shows Library / Monitored / Queue in this test: its Music
+  // entry is badged with downloaded tracks and there are none here, and a
+  // playlist is watched rather than tracked like an episode, so that never
+  // joins the group either.
+  const media = rendered.container.querySelector('[data-section="media"]');
+  const watched = Array.from(media.querySelectorAll('[data-nav]')).map((node) =>
+    node.getAttribute('data-nav'),
+  );
+  expect(watched).toEqual(['/library', '/monitored', '/queue']);
+
+  const toMusic = routeSettled();
+  music.click();
+  await toMusic;
+  expect(music.getAttribute('aria-current')).toBe('page');
+  expect(rendered.container.querySelector('[data-testid="view-label"]')?.textContent).toBe('Music');
+});
+
 test('collapse toggle persists the preference', async () => {
   const written: Record<string, string> = {};
   globalThis.localStorage = {
@@ -120,5 +145,82 @@ test('a dead backend raises the stale-data banner and grows the backoff', async 
   const banner = rendered.container.querySelector('[data-testid="backend-banner"]');
   expect(banner).toBeTruthy();
   expect(banner.textContent).toContain('stale');
+  globalThis.fetch = defaultFetch;
+});
+
+test('the My Media Music entry wears a downloaded-tracks badge and opens the collection', async () => {
+  let tracks: Array<Record<string, unknown>> = [
+    {
+      name: 'Aurora - Singles',
+      title: 'Woken',
+      artist: 'Aurora',
+      album: 'Singles',
+      track_number: 1,
+      year: null,
+      path: 'Aurora/Singles/01 - Woken.m4a',
+      file_count: 1,
+      size_mb: 1.2,
+      primary_ext: 'm4a',
+      media_type: 'music',
+      seeding: false,
+      poster: '',
+      cover: '',
+      watch_id: 1,
+      watch_name: 'Deep Cuts',
+      source: 'spotify',
+      source_id: 'T1',
+      duration_ms: 210_000,
+    },
+  ];
+  globalThis.fetch = (path: string, options?: unknown) => {
+    if (path.startsWith('/api/library')) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () =>
+          JSON.stringify({ movies: [], shows: [], music: tracks, sync: {}, syncing: false }),
+      };
+    }
+    return defaultFetch(path, options);
+  };
+  await refresh();
+  const rendered = render(AppShell);
+  await shellReady();
+
+  // Tracks the music path filed are My Media content: the rail carries its
+  // own entry, badged with how many exist, and it opens the Library view
+  // filtered to music, which is where those tracks are listed.
+  const media = rendered.container.querySelector('[data-section="media"]');
+  const entry = media.querySelector('[data-testid="nav-library-kind-music"]');
+  expect(entry?.getAttribute('data-nav')).toBe('/library?kind=music');
+  expect(entry.textContent).toContain('Music');
+  expect(entry.querySelector('[data-testid="nav-count-music"]')?.textContent?.trim()).toBe('1');
+
+  // The router's signal is captured before the click: it fires when the
+  // route re-parses, so awaiting it afterwards would wait for a change
+  // that already happened.
+  const toCollection = routeSettled();
+  entry.click();
+  await toCollection;
+  expect(currentPath()).toBe('/library');
+  expect(route()?.params?.kind).toBe('music');
+  expect(rendered.container.querySelector('[data-testid="view-label"]')?.textContent).toBe('Music Library');
+  // Exactly one My Media entry lights up: the collection they are in, not
+  // the plain Library view that shares its route.
+  expect(entry.getAttribute('aria-current')).toBe('page');
+  expect(rendered.container.querySelector('[data-nav="/library"]')?.hasAttribute('aria-current')).toBe(false);
+
+  // With nothing downloaded the entry leaves the rail: a Music link that
+  // opens an empty collection is a dead end rather than a destination.
+  tracks = [];
+  invalidate();
+  await refresh();
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    if (media.querySelector('[data-testid="nav-library-kind-music"]') === null) break;
+    await null;
+  }
+  expect(media.querySelector('[data-testid="nav-library-kind-music"]')).toBeNull();
+
   globalThis.fetch = defaultFetch;
 });

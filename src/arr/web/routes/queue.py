@@ -11,6 +11,7 @@ from arr.core.models import MediaType, Release
 from arr.core.parsing import Scored
 from arr.log import get_logger
 from arr.pipeline import (
+    _db,
     _rpc,
     check_media_availability,
     download_magnet,
@@ -170,6 +171,91 @@ async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
 async def get_queue(request: Request) -> list[dict[str, Any]]:
     cfg = request.app.state.cfg
     return await fetch_merged_queue(cfg)
+
+
+async def fetch_music_queue(cfg: Any, *, limit: int = 25) -> dict[str, Any]:
+    """Music jobs and settled tracks, read from the watch tables.
+
+    A track has no infohash and no daemon-side identity, so the Queue view's
+    music group cannot come from ``rpc.list_torrents()``: it comes from the
+    state a watch keeps about its own list.  That is also why this read works
+    with Transmission stopped, unreachable or not installed.
+
+    The group is capped rather than exhaustive.  ``tracks`` holds the work
+    nearest the front of each playlist plus the ``limit`` most recent
+    settled rows, while ``total`` and ``in_flight`` count everything the
+    watches know, so a hundred-track list costs the view a bounded number of
+    rows and still tells the truth about how much is left.
+    """
+    from arr.core.models import DownloadState
+
+    working = {
+        DownloadState.QUEUED.value,
+        DownloadState.ADDED.value,
+        DownloadState.DOWNLOADING.value,
+        DownloadState.RETRY_PENDING.value,
+    }
+
+    pending: list[dict[str, Any]] = []
+    settled: list[dict[str, Any]] = []
+    total = 0
+    in_flight = 0
+    try:
+        with _db(cfg) as db:
+            for watch in db.list_music_watches():
+                watch_id = int(watch["id"])
+                watch_name = str(watch.get("name") or "")
+                for track in db.music_watch_tracks(watch_id):
+                    total += 1
+                    state = str(track.get("state") or "")
+                    row = {
+                        "key": f"{watch_id}:{track.get('match_key') or ''}",
+                        "watch_id": watch_id,
+                        "watch_name": watch_name,
+                        "state": state,
+                        "title": str(track.get("title") or ""),
+                        "artist": str(track.get("artist") or ""),
+                        "album": str(track.get("album") or ""),
+                        "track_number": track.get("track_number"),
+                        # A track's place in the list it came from, which is
+                        # how a person finds it again in a long playlist.
+                        "position": int(track.get("order_index") or 0) + 1,
+                        "destination": str(track.get("path") or ""),
+                        "reason": str(track.get("reason") or ""),
+                        "media_type": "music",
+                    }
+                    if state in working:
+                        in_flight += 1
+                        # Emitted in playlist order, so the cap keeps the work
+                        # nearest the front rather than an arbitrary slice.
+                        pending.append(row)
+                    else:
+                        # Acquired, refused or skipped: all three are settled,
+                        # so they share the recency-capped half of the group
+                        # and a fresh failure stays visible as long as a fresh
+                        # acquisition would.
+                        settled.append({**row, "settled_at": float(track.get("updated_at") or 0.0)})
+    except Exception as exc:
+        logger.warning(f"Music queue rows unavailable: {exc}")
+        return {"tracks": [], "total": 0, "in_flight": 0}
+
+    settled.sort(key=lambda row: row["settled_at"], reverse=True)
+    # The sort key is an internal detail of this read: the payload carries
+    # only what a row needs to be displayed.
+    tracks = [
+        {key: value for key, value in row.items() if key != "settled_at"}
+        for row in pending[:limit] + settled[:limit]
+    ]
+    return {"tracks": tracks, "total": total, "in_flight": in_flight}
+
+
+@router.get("/music")
+async def get_queue_music(request: Request) -> dict[str, Any]:
+    # Separate from ``/api/queue`` on purpose: that endpoint stays a list of
+    # torrents, so nothing that addresses a daemon id has to learn that a
+    # track might turn up in it.
+    cfg = request.app.state.cfg
+    return await fetch_music_queue(cfg)
 
 
 @router.post("/{torrent_id}/pause")

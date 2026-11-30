@@ -1,11 +1,12 @@
 // Cached disk-library lookup: /library and the Ctrl+K palette both read this
 // in-memory copy, so palette typing never hits the network.
 import { api } from '../../lib/api';
-import type { LibraryMovie, LibraryShow } from '../../lib/api';
+import type { LibraryMovie, LibraryMusic, LibraryShow } from '../../lib/api';
 
 interface Cache {
   movies: LibraryMovie[];
   shows: LibraryShow[];
+  music: LibraryMusic[];
   syncing: boolean;
   storage: { free_bytes: number; total_bytes: number } | null;
   fetchedAt: number;
@@ -34,8 +35,19 @@ export function shows(): LibraryShow[] {
   return cache.cached?.shows ?? [];
 }
 
+export function music(): LibraryMusic[] {
+  return cache.cached?.music ?? [];
+}
+
 export function libraryCount(): number {
+  // Titles, deliberately: a downloaded track is counted by its own accessor
+  // so the My Media Music badge and the Library badge say different things
+  // rather than the same number twice.
   return movies().length + shows().length;
+}
+
+export function musicCount(): number {
+  return music().length;
 }
 
 export function seededTitles(): number {
@@ -55,6 +67,9 @@ export async function refresh(rescan = false): Promise<void> {
   cache.cached = {
     movies: scanned.movies,
     shows: scanned.shows,
+    // Optional in the payload: a cached SPA talking to an older backend
+    // simply sees no music rows rather than an error.
+    music: scanned.music ?? [],
     syncing: Boolean(scanned.syncing),
     storage: scanned.storage ?? null,
     fetchedAt: Date.now(),

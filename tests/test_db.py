@@ -144,3 +144,154 @@ def test_library_matches_crud_and_migration(tmp_path):
     assert db.get_library_match("movie", "Unknown Clip (2020)") is None
     db.close()
 
+
+def test_music_watch_tables_round_trip_without_disturbing_older_rows(tmp_path):
+    """Task 5.1: watches and their tracks arrive, and nothing older moves."""
+    db = DB(tmp_path / "arr.db")
+    db.add_download("AB" * 20, media_type="movie", title="In Inception (2010)")
+    db.add_monitored(12, "Breaking", None, "Returning", None)
+    db.upsert_library_match("tv", "Breaking (2015)", "tt1234567", title="Breaking", year=2015)
+
+    key = db.link_key("spotify", "playlist", "XYZ")
+    watch_id, created = db.add_music_watch(
+        link_key=key,
+        source="spotify",
+        kind="playlist",
+        ref="XYZ",
+        url="https://open.spotify.com/playlist/XYZ",
+        name="Today's Top Hits",
+        cover="https://c/1.jpg",
+        interval_minutes=60,
+    )
+    assert created and watch_id > 0
+    assert db.find_music_watch(key)["name"] == "Today's Top Hits"
+
+    again = db.add_music_watch(
+        link_key=key,
+        source="spotify",
+        kind="playlist",
+        ref="XYZ",
+        url="https://open.spotify.com/embed/playlist/XYZ?si=tracking",
+        name="Today's Top Hits",
+        interval_minutes=60,
+    )
+    assert again == (watch_id, False), "a duplicate link is refused, not created"
+
+    db.add_music_watch_track(
+        watch_id,
+        match_key="artist one|track one",
+        source_id="TRK1",
+        artist="Artist One",
+        album="Album One",
+        title="Track One",
+        track_number=1,
+        duration_ms=181_000,
+        state=DownloadState.COMPLETED,
+        path="downloads/music/Artist One/Album One/01 - Track One.mp3",
+        order_index=1,
+    )
+    rows = db.music_watch_tracks(watch_id)
+    assert len(rows) == 1
+    assert rows[0]["state"] == "completed" and rows[0]["path"].endswith(".mp3")
+    assert rows[0]["source_id"] == "TRK1"
+
+    db.update_music_watch_track(
+        watch_id,
+        "artist one|track one",
+        source_id="TRK9",
+        state=DownloadState.FAILED,
+        reason="no audio within 3s",
+    )
+    moved = db.music_watch_track(watch_id, "artist one|track one")
+    assert moved["source_id"] == "TRK9" and moved["reason"] == "no audio within 3s"
+
+    assert db.find_music_watch_track(watch_id, source_id="TRK9") is not None
+    assert db.find_music_watch_track(watch_id, match_key="artist one|track one") is not None
+    assert db.find_music_watch_track(watch_id, source_id="NOPE") is None
+
+    assert [w["watch_id"] for w in db.watches_listing("artist one|track one")] == [watch_id]
+    assert db.music_tracks_in_state("failed")[0]["playlist"] == "Today's Top Hits"
+
+    db.set_music_watch_enabled(watch_id, False)
+    frozen = db.music_watch(watch_id)
+    assert frozen["enabled"] == 0 and frozen["interval_minutes"] == 60, (
+        "the switch keeps the interval"
+    )
+
+    db.set_music_watch_last_checked(watch_id, time.time())
+    assert db.music_watch(watch_id)["last_checked_at"] is not None
+
+    db.set_music_watch_meta(watch_id, "", "")
+    assert db.music_watch(watch_id)["name"] == "Today's Top Hits", (
+        "an empty re-read cannot blank a name"
+    )
+
+    db.remove_music_watch(watch_id)
+    assert db.list_music_watches() == [] and db.music_watch_tracks(watch_id) == []
+
+    # Nothing older moved.
+    assert db.get_download("AB" * 20)["title"] == "In Inception (2010)"
+    assert db.list_monitored()[0]["title"] == "Breaking"
+    assert db.get_library_match("tv", "Breaking (2015)")["external_id"] == "tt1234567"
+    db.close()
+
+
+def test_a_pre_existing_database_gains_the_music_tables(tmp_path):
+    """SCHEMA only runs on a first-ever database, so `_migrate` carries the rest."""
+    path = tmp_path / "arr.db"
+    db = DB(path)
+    db.add_monitored(12, "Breaking", None, "Returning", None)
+    db.close()
+
+    import sqlite3
+
+    old = sqlite3.connect(str(path))
+    old.execute("DROP TABLE music_watches")
+    old.execute("DROP TABLE music_watch_tracks")
+    old.commit()
+    old.close()
+
+    reopened = DB(path)
+    assert reopened.list_music_watches() == [], "the tables exist again, empty"
+    key = reopened.link_key("deezer", "playlist", "7983699971")
+    watch_id, created = reopened.add_music_watch(
+        link_key=key,
+        source="deezer",
+        kind="playlist",
+        ref="7983699971",
+        url="https://www.deezer.com/playlist/7983699971",
+        name="Charts",
+        interval_minutes=30,
+    )
+    assert created and watch_id > 0
+    assert reopened.list_monitored()[0]["title"] == "Breaking", "the old rows survived"
+    reopened.close()
+
+
+def test_the_watch_list_is_newest_first(tmp_path):
+    """Task 11.5: a pasted playlist appears at the top of the list, not the bottom.
+
+    created_at is a float timestamp, so the second watch is strictly newer;
+    the id tie-break covers the (unreliable-in-practice) same-timestamp case.
+    """
+    db = DB(tmp_path / "arr.db")
+    first_id, _ = db.add_music_watch(
+        link_key=db.link_key("spotify", "playlist", "A"),
+        source="spotify",
+        kind="playlist",
+        ref="A",
+        url="https://open.spotify.com/playlist/A",
+        name="First",
+    )
+    second_id, _ = db.add_music_watch(
+        link_key=db.link_key("spotify", "playlist", "B"),
+        source="spotify",
+        kind="playlist",
+        ref="B",
+        url="https://open.spotify.com/playlist/B",
+        name="Second",
+    )
+    listed = [row["id"] for row in db.list_music_watches()]
+    assert listed == [second_id, first_id], "the watch just added leads the list"
+    db.close()
+

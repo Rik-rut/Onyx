@@ -9,6 +9,8 @@
     isCached,
     isSyncing,
     libraryCount,
+    music,
+    musicCount,
     movies,
     refresh,
     refreshIfStale,
@@ -16,17 +18,21 @@
     shows,
     storageInfo,
   } from '../lib/stores/library.svelte';
-  import type { LibraryMovie, LibraryShow, MediaItem } from '../lib/api';
+  import type { LibraryMovie, LibraryMusic, LibraryShow, MediaItem } from '../lib/api';
 
-  type FilterKey = 'all' | 'movies' | 'tv' | 'seeding';
+  type FilterKey = 'all' | 'movies' | 'tv' | 'music' | 'seeding';
   type SortKey = 'title' | 'year' | 'size';
   type LibraryAction = 'remove-seed' | 'track' | 'untrack' | 'delete';
 
   interface LibraryRow {
     key: string;
-    kind: 'movie' | 'tv';
+    kind: 'movie' | 'tv' | 'music';
     name: string;
     title: string;
+    // Artist and album are empty for a movie or a show and are the whole
+    // identity of a track, so the search box can find a song by who sang it.
+    artist: string;
+    album: string;
     year: number | null;
     imdb_id: string | null;
     tmdb_id: number | null;
@@ -46,6 +52,8 @@
       kind: 'movie',
       name: item.name,
       title: item.title || item.name,
+      artist: '',
+      album: '',
       year: item.year,
       imdb_id: item.imdb_id,
       tmdb_id: null,
@@ -66,6 +74,8 @@
       kind: 'tv',
       name: item.name,
       title: item.title || item.name,
+      artist: '',
+      album: '',
       year: item.year,
       imdb_id: null,
       tmdb_id: item.tmdb_id,
@@ -80,10 +90,51 @@
     };
   }
 
+  function musicRow(item: LibraryMusic): LibraryRow {
+    /* A track is listed with what a person scans for: who performed it,
+     * which album it sat on, and the position it held in the list it came
+     * from.  A one-shot download has no watch behind it, so the position and
+     * playlist lines appear only when the layout the folder names them carries
+     * them — never as a guess.  The artwork is the watch's own, and the card
+     * points at the watch page, because that is where a track's actions live:
+     * a track has no seeding, no tracking and no daemon to remove.
+     */
+    const detail = [item.artist, item.album];
+    if (item.watch_name) {
+      detail.push(item.track_number ? `#${item.track_number} in ${item.watch_name}` : item.watch_name);
+    } else if (item.track_number) {
+      detail.push(`#${item.track_number}`);
+    }
+    detail.push(formatBytes(item.size_mb * 1_000_000));
+    return {
+      key: `music:${item.watch_id}:${item.path || item.source_id || item.title}`,
+      kind: 'music',
+      name: item.watch_name || item.name,
+      title: item.title,
+      artist: item.artist,
+      album: item.album,
+      year: null,
+      imdb_id: null,
+      tmdb_id: null,
+      seeded: false,
+      tracked: false,
+      missingCount: 0,
+      sizeMb: item.size_mb,
+      detail: detail.filter(Boolean).join(' · '),
+      badge: null,
+      poster: item.cover || item.poster || '',
+      // A track a watch filed points at the watch page, where its actions
+      // live.  A one-shot download has no such page, so its card is plain
+      // rather than a dead link.
+      link: item.watch_name ? pathFor('playlists', {}) : null,
+    };
+  }
+
   const FILTERS: Array<{ key: FilterKey; label: string }> = [
     { key: 'all', label: 'All' },
     { key: 'movies', label: 'Movies' },
     { key: 'tv', label: 'TV Shows' },
+    { key: 'music', label: 'Music' },
     { key: 'seeding', label: 'Seeding' },
   ];
 
@@ -123,19 +174,47 @@
     }
   });
 
-  const allRows = $derived([...movies().map(movieRow), ...shows().map(showRow)]);
+  const allRows = $derived([
+    ...movies().map(movieRow),
+    ...shows().map(showRow),
+    ...music().map(musicRow),
+  ]);
   const searchQuery = $derived(route()?.params?.q ?? '');
+
+  // The My Media Music entry reaches this view as `/library?kind=music`, so
+  // the address chooses the collection. Only a *change* in the address is
+  // applied, which is what keeps a pill click on the plain Library address
+  // from being undone by the URL that did not change.
+  const collectionKind = $derived(route()?.params?.kind ?? '');
+  let appliedKind = '';
+  $effect(() => {
+    const kind = collectionKind;
+    if (kind === appliedKind) return;
+    appliedKind = kind;
+    pageState.filter = kind === 'music' ? 'music' : 'all';
+  });
 
   function matchesFilter(row: LibraryRow): boolean {
     if (pageState.filter === 'movies') return row.kind === 'movie';
     if (pageState.filter === 'tv') return row.kind === 'tv';
+    if (pageState.filter === 'music') return row.kind === 'music';
+    // Seeding is a daemon state, and music never touches the daemon: a track
+    // belongs in the Music filter, not here.
     if (pageState.filter === 'seeding') return row.seeded;
     return true;
   }
 
   function matchesSearch(row: LibraryRow): boolean {
     const needle = searchQuery.trim().toLowerCase();
-    return needle === '' || row.title.toLowerCase().includes(needle) || row.name.toLowerCase().includes(needle);
+    if (needle === '') return true;
+    // Artist and album are how a person names a song they already own, so
+    // the box matches them as readily as it matches a title.
+    return (
+      row.title.toLowerCase().includes(needle) ||
+      row.name.toLowerCase().includes(needle) ||
+      row.artist.toLowerCase().includes(needle) ||
+      row.album.toLowerCase().includes(needle)
+    );
   }
 
   function compareRows(a: LibraryRow, b: LibraryRow): number {
@@ -234,6 +313,10 @@
   async function applyFixMatch(candidate: MediaItem): Promise<void> {
     const row = matchModal.row;
     if (!row || matchModal.saving) return;
+    // Fix Match posts a kind the music path never answers to, and the markup
+    // never offers it on a track card: the guard is what tells the compiler
+    // the same thing the view already shows.
+    if (row.kind === 'music') return;
     const extId =
       row.kind === 'movie'
         ? String(candidate.imdb_id ?? candidate.id ?? '')
@@ -263,6 +346,10 @@
   }
 
   async function runAction(row: LibraryRow, action: LibraryAction, confirm = false): Promise<void> {
+    // Every action here posts to a movie/tv route: a track card shows none of
+    // them, so the early return is the honest shape of the call rather than
+    // a cast that would let a music kind through to a 404.
+    if (row.kind === 'music') return;
     try {
       await api.libraryAction(action, row.kind, row.name, confirm);
       await refresh();
@@ -326,6 +413,10 @@
       <div class="mt-1.5 flex flex-wrap items-center gap-3 text-xs">
         <span class="font-semibold text-slate-200 font-mono" data-testid="library-count">{libraryCount()} titles</span>
         <span class="text-slate-600">•</span>
+        {#if musicCount() > 0}
+          <span class="font-semibold text-slate-200 font-mono" data-testid="library-music-count">{musicCount()} tracks</span>
+          <span class="text-slate-600">•</span>
+        {/if}
         <span class="text-sky-300 font-mono" data-testid="library-seeded">{seededTitles()} seeded</span>
         {#if storage && storage.total_bytes > 0}
           <span class="text-slate-600">•</span>
@@ -469,7 +560,7 @@
           {/if}
 
           <span class="absolute top-2 left-2 rounded-md bg-black/70 backdrop-blur-sm border border-white/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-300">
-            {row.kind === 'tv' ? 'TV' : 'Movie'}
+            {row.kind === 'tv' ? 'TV' : row.kind === 'music' ? 'Music' : 'Movie'}
           </span>
 
           <div class="absolute bottom-2 left-2 right-2 flex flex-wrap gap-1">
@@ -531,18 +622,24 @@
                 onclick={stopSeeding.bind(null, row)}
               >Stop seeding</button>
             {/if}
-            <button
-              class="flex-1 rounded-lg px-2 py-1.5 bg-onyx-raised hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer"
-              type="button"
-              data-testid="fix-match"
-              onclick={openFixMatch.bind(null, row)}
-            >Fix Match</button>
-            <button
-              class="flex-1 rounded-lg px-2 py-1.5 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
-              type="button"
-              data-testid="delete-library"
-              onclick={deleteEntry.bind(null, row)}
-            >Delete</button>
+            {#if row.kind !== 'music'}
+              <!-- Fix Match and Delete act on a movie or a show: they post a
+                   kind the music path never answers to, so a track card
+                   offers no action strip at all and points at the watch
+                   page instead. -->
+              <button
+                class="flex-1 rounded-lg px-2 py-1.5 bg-onyx-raised hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                type="button"
+                data-testid="fix-match"
+                onclick={openFixMatch.bind(null, row)}
+              >Fix Match</button>
+              <button
+                class="flex-1 rounded-lg px-2 py-1.5 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                type="button"
+                data-testid="delete-library"
+                onclick={deleteEntry.bind(null, row)}
+              >Delete</button>
+            {/if}
           </div>
         </div>
       </div>

@@ -525,3 +525,177 @@ def test_library_storage_telemetry_and_fix_match(
             json={"kind": "movie", "name": "../outside", "external_id": "tt1"},
         )
         assert missing.status_code == 404
+
+
+def test_library_folders_gains_music_without_disturbing_the_rest():
+    """2.2: `music` is a browsable library folder under library_root, like the
+    other two; the movie/tv branches and their folder names are unchanged."""
+    from arr.config.settings import DEFAULTS, Config
+    from arr.web.routes.library import LIBRARY_FOLDERS
+
+    assert LIBRARY_FOLDERS["movie"] == "movies"
+    assert LIBRARY_FOLDERS["tv"] == "tv-shows"
+    assert LIBRARY_FOLDERS["music"] == "music"
+
+    cfg = Config(values=dict(DEFAULTS, library_root=str(Path("D:/media"))))
+    root = pipeline._library_root(cfg)
+    for kind, folder in LIBRARY_FOLDERS.items():
+        entry = root / folder
+        assert entry.is_relative_to(root)
+        assert entry.name == folder
+
+
+# ---------------------------------------------------------------------------
+# 10.6 downloaded music is library content
+
+
+def make_music(
+    cfg: Config,
+    *,
+    state: str = "completed",
+    path: str | None = "Aurora/Singles/01 - Woken.m4a",
+    index: int = 1,
+) -> None:
+    """One watch and one track, filed the way the watch service files them.
+
+    The stored path is relative to the music root — the tree is meant to move
+    — so the route resolves it against that root rather than trusting an
+    absolute path it never got.
+    """
+    root = Path(str(cfg.get("library_root"))) / "music"
+    db = pipeline._db(cfg)
+    watch_id, _created = db.add_music_watch(
+        link_key=f"spotify:playlist:PLS{index}",
+        source="spotify",
+        kind="playlist",
+        ref=f"PLS{index}",
+        url=f"https://open.spotify.com/playlist/PLS{index}",
+        name="Today’s Top Hits",
+        cover="https://i.scdn.co/hits.jpg",
+    )
+    if path is not None:
+        payload = root / path
+        payload.parent.mkdir(parents=True, exist_ok=True)
+        # A real recording's size, so the row's size_mb is a number a person
+        # can read rather than a rounding artifact of a two-byte stub.
+        payload.write_bytes(b"y" * 1_300_000)
+    db.add_music_watch_track(
+        watch_id,
+        match_key=f"Aurora::Woken{index}",
+        source_id=f"TRK{index}",
+        artist="Aurora",
+        album="Singles",
+        title="Woken",
+        track_number=1,
+        duration_ms=210_000,
+        state=state,
+        path=path,
+    )
+    db.close()
+
+
+def test_the_library_lists_downloaded_music(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """A track the music path filed is a library entry.
+
+    It is listed with what a person scans for — artist, album, and its position
+    in the list it came from — plus the watch that produced it, so the Library
+    view can point back at the music section.
+    """
+    make_music(test_cfg)
+
+    payload = client.get("/api/library").json()
+    assert payload["music"], "the music section is visible in the Library view"
+    row = payload["music"][0]
+    assert row["title"] == "Woken"
+    assert row["artist"] == "Aurora" and row["album"] == "Singles"
+    assert row["track_number"] == 1, "its position in the list it came from"
+    assert row["watch_name"] == "Today’s Top Hits" and row["watch_id"]
+    assert row["media_type"] == "music", "typed so no other tab can claim it"
+    assert row["cover"] == "https://i.scdn.co/hits.jpg", "the watch's own artwork"
+    assert row["seeding"] is False, "music never touches the daemon"
+    assert row["size_mb"] > 1, "the file is on disk, and the row says so"
+
+
+def test_unfinished_music_is_not_listed_as_owned(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """Only a filed track belongs in the library.
+
+    A queued track has no file, and a done row with no path is the watch's
+    note about a recording rather than a file Onyx made — neither is something
+    the Library view may claim to hold.
+    """
+    make_music(test_cfg, state="queued", path=None, index=1)
+    make_music(test_cfg, state="completed", path=None, index=2)
+
+    payload = client.get("/api/library").json()
+    assert payload["music"] == []
+    assert "movies" in payload and "shows" in payload, "the rest of the view is intact"
+
+
+def test_downloads_without_a_watch_are_listed_from_the_folder(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """A one-shot download never created a watch, so the folder must speak.
+
+    "Download all" and a single-track fetch file a track into the
+    artist/album layout with no row in the watch tables; the Library lists it
+    from the layout itself instead of pretending it was never downloaded.
+    """
+    # .webm, the container yt-dlp actually delivers from YouTube when no
+    # format is requested: the scanner must see it.
+    root = Path(str(test_cfg.get("library_root"))) / "music"
+    (root / "Aurora" / "Singles").mkdir(parents=True, exist_ok=True)
+    (root / "Aurora" / "Singles" / "01 - Woken.webm").write_bytes(b"y" * 1_300_000)
+
+    rows = client.get("/api/library").json()["music"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["title"] == "Woken"
+    assert row["artist"] == "Aurora" and row["album"] == "Singles"
+    assert row["track_number"] == 1, "the position the layout was filed into"
+    assert row["watch_id"] == 0 and row["watch_name"] == "", "no watch produced it"
+    assert row["path"] == "Aurora/Singles/01 - Woken.webm"
+    assert row["cover"] == "" and row["source"] == ""
+    assert row["media_type"] == "music" and row["seeding"] is False
+    assert row["size_mb"] > 1, "the file is on disk, and the row says so"
+
+
+def test_files_without_a_track_prefix_are_listed_without_a_position(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """A person's own layout is still library content.
+
+    No `NN - ` prefix means no position to report rather than a guessed one,
+    and an album-less file still says who performs it.
+    """
+    root = Path(str(test_cfg.get("library_root"))) / "music"
+    (root / "Solo").mkdir(parents=True, exist_ok=True)
+    (root / "Solo" / "Stray Song.mp3").write_bytes(b"z" * 1_300_000)
+
+    rows = client.get("/api/library").json()["music"]
+    assert rows == [row for row in rows if row["title"] == "Stray Song"]
+    row = rows[0]
+    assert row["artist"] == "Solo" and row["album"] == ""
+    assert row["track_number"] == 0, "the layout carries no position"
+    assert row["path"] == "Solo/Stray Song.mp3"
+
+
+def test_watch_owned_files_are_not_listed_twice(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """The folder pass skips what a watch row already claimed: one file, one row.
+
+    The watch row carries the richer identity (watch, cover, position in the
+    list), so the folder pass must not add a second, plainer row for the same
+    file.
+    """
+    make_music(test_cfg)  # a watch row plus its file on disk
+
+    rows = client.get("/api/library").json()["music"]
+    assert len(rows) == 1, "the watch row and the folder pass agree"
+    assert rows[0]["watch_name"] == "Today’s Top Hits"
+    assert rows[0]["title"] == "Woken"
+

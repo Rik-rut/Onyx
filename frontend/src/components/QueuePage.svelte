@@ -12,12 +12,15 @@
     retryNow,
     statusGroup,
     torrents,
+    music,
+    musicInFlight,
+    musicTotal,
     totalDownloadRate,
     totalUploadRate,
     wsConnected,
   } from '../lib/stores/queue.svelte';
   import { askConfirmation, pushToast } from '../lib/stores/ui.svelte';
-  import type { QueueItem } from '../lib/api';
+  import type { MusicQueueRow, QueueItem } from '../lib/api';
 
   interface QueueRow extends QueueItem {
     seeds?: number | null;
@@ -45,6 +48,10 @@
   const visibleRows = $derived(
     activeFilter === 'all' ? rows : rows.filter((row) => statusGroup(row) === activeFilter),
   );
+  // The music group is a second data source on the same page: its rows
+  // bypass the status pills, because a track is neither active, seeding nor
+  // paused in the daemon's sense.
+  const musicRows = $derived(music());
   const wsLive = $derived(wsConnected());
   const overallProgress = $derived(
     rows.length === 0 ? 0 : Math.round(rows.reduce((sum, row) => sum + row.progress, 0) / rows.length),
@@ -63,6 +70,30 @@
     const pad = (value: number): string => String(value).padStart(2, '0');
     return `${stamp.getUTCFullYear()}-${pad(stamp.getUTCMonth() + 1)}-${pad(stamp.getUTCDate())} ${pad(stamp.getUTCHours())}:${pad(stamp.getUTCMinutes())}`;
   };
+
+  // A track's own vocabulary. It is fetched rather than transferred, and
+  // refused rather than failed-while-seeding, so the labels say what the
+  // watch recorded instead of borrowing the daemon's status names.
+  function musicStateLabel(state: string): string {
+    const labels: Record<string, string> = {
+      queued: 'Queued',
+      retry_pending: 'Retrying',
+      downloading: 'Fetching',
+      completed: 'Acquired',
+      imported: 'Acquired',
+      failed: 'Refused',
+      skipped: 'Skipped',
+    };
+    return labels[state] ?? state;
+  }
+
+  function musicStateTone(state: string): string {
+    if (state === 'completed' || state === 'imported') return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
+    if (state === 'failed') return 'bg-rose-500/15 text-rose-300 border-rose-500/40';
+    if (state === 'skipped') return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
+    if (state === 'downloading') return 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40';
+    return 'bg-onyx-raised text-slate-300 border-onyx-border';
+  }
 
   function rowLink(row: QueueRow): string | null {
     if (row.imdb_id) return pathFor('movie', { imdbId: row.imdb_id });
@@ -429,4 +460,84 @@
       </div>
     {/each}
   </div>
+
+  <!-- Music gets its own labelled group rather than extra rows in the list
+       above: a track has no infohash, no transfer rate and no daemon id, so
+       pause, priority and removal cannot be honored on it. It still lives
+       on this page because this is where a download is started, and where a
+       person expects to see it finish. -->
+  {#if musicRows.length > 0 || musicTotal() > 0}
+    <section
+      class="flex flex-col gap-3 rounded-2xl p-4 bg-onyx-surface/40 border border-dashed border-onyx-border/70"
+      data-testid="queue-music-group"
+      aria-label="Music downloads"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <h2 class="text-sm font-bold uppercase tracking-wide text-slate-300" data-testid="queue-music-title">
+          Music
+        </h2>
+        <span class="text-[11px] font-mono text-slate-400" data-testid="queue-music-count">
+          {musicRows.length === musicTotal()
+            ? `${musicTotal()} tracks`
+            : `${musicRows.length} of ${musicTotal()} tracks`}
+        </span>
+        {#if musicInFlight() > 0}
+          <span class="text-[11px] font-mono text-indigo-300" data-testid="queue-music-in-flight">
+            {musicInFlight()} being fetched
+          </span>
+        {/if}
+        <button
+          class="ml-auto rounded-lg px-2.5 py-1 bg-onyx-raised hover:bg-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
+          type="button"
+          data-testid="queue-music-watches"
+          aria-label="Open the watched playlists these tracks came from"
+          title="The watches that fetched these tracks"
+          onclick={() => navigate(pathFor('playlists'))}
+        >
+          Watches
+        </button>
+      </div>
+      <div class="flex flex-col gap-2" data-testid="queue-music-list">
+        {#each musicRows as row (row.key)}
+          <div
+            class="flex items-center gap-3 rounded-xl border border-onyx-border/70 bg-onyx-surface/70 px-3 py-2"
+            data-testid="queue-music-row"
+            data-state={row.state}
+          >
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex items-baseline gap-2">
+                <span class="truncate text-sm font-semibold text-white" data-testid="queue-music-name">
+                  {row.title}
+                </span>
+                <span class="truncate text-[11px] text-slate-400">
+                  {row.artist}{row.album ? ` · ${row.album}` : ''}{row.position > 0 ? ` · #${row.position}` : ''}
+                </span>
+              </div>
+              {#if row.destination}
+                <!-- The destination is the proof a finished track is really
+                     here, and the address a person would go look for it. -->
+                <span class="block truncate font-mono text-[10px] text-slate-500" data-testid="queue-music-destination">
+                  music/{row.destination}
+                </span>
+              {/if}
+              {#if row.reason}
+                <span class="block truncate text-[10px] text-rose-300" data-testid="queue-music-reason">{row.reason}</span>
+              {/if}
+            </div>
+            <span
+              class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide {musicStateTone(
+                row.state,
+              )}"
+              data-testid="queue-music-state"
+            >
+              {musicStateLabel(row.state)}
+            </span>
+          </div>
+        {/each}
+      </div>
+      <p class="text-[11px] text-slate-500" data-testid="queue-music-note">
+        Fetched without Transmission: pause, priority and removal belong to the torrents above.
+      </p>
+    </section>
+  {/if}
 </div>

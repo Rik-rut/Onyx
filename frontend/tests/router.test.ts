@@ -12,6 +12,9 @@ test('static views resolve from the history path', () => {
   expect(resolve('/trending/invalid', '')).toBe(null);
   expect(resolve('/queue', '').view).toBe('queue');
   expect(resolve('/settings', '').view).toBe('settings');
+  // Music is its own destination, and the watch list is separate from it.
+  expect(resolve('/music', '').view).toBe('music');
+  expect(resolve('/playlists', '').view).toBe('playlists');
 });
 
 test('unknown client paths fall through to the shell default', () => {
@@ -32,10 +35,15 @@ test('detail routes extract typed params', () => {
   expect(anime.params.anilistId).toBe('21');
 });
 
-test('query parsing keeps only q, genre, and sort', () => {
+test('query parsing keeps q, genre, sort and kind', () => {
   const matched = resolve('/search', '?q=the%20lake&genre=Comedy&sort=rating&csrf=abc');
   expect(matched.view).toBe('search');
   expect(matched.params).toEqual({ q: 'the lake', genre: 'Comedy', sort: 'rating' });
+  // `kind` selects which collection the Library view shows, which is how the
+  // My Media Music entry reaches the same route as a distinct destination.
+  const collection = resolve('/library', '?kind=music&csrf=abc');
+  expect(collection.view).toBe('library');
+  expect(collection.params).toEqual({ kind: 'music' });
 });
 
 test('pathFor round-trips through resolve', () => {
@@ -44,7 +52,10 @@ test('pathFor round-trips through resolve', () => {
     ['trending', { category: 'movies' }],
     ['trending', { category: 'anime' }],
     ['queue', {}],
+    ['music', {}],
+    ['playlists', {}],
     ['search', { q: 'the lake' }],
+    ['library', { kind: 'music' }],
     ['tv', { genre: 'Drama', sort: 'rating' }],
     ['anime', { genre: 'Fantasy' }],
     ['movie', { imdbId: 'tt1375666' }],

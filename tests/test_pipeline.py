@@ -482,6 +482,21 @@ def test_staging_dir_isolated_from_library_roots(tmp_path):
     assert (tmp_path / "downloads" / ".staging") == movie_dir.parent
     # neither staging folder lives inside the browsable library roots
     assert (tmp_path / "downloads" / "movies") not in movie_dir.parents
+
+
+def test_staging_dir_music_branch_resolves_under_download_root(tmp_path):
+    """2.2: music gets its own staging branch without disturbing movies/tv."""
+    cfg = make_cfg(tmp_path)
+    music_dir = pipeline._staging_dir(cfg, "music")
+    movie_dir = pipeline._staging_dir(cfg, "movie")
+    tv_dir = pipeline._staging_dir(cfg, MediaType.TV)
+
+    assert music_dir.parts[-2:] == (".staging", "music")
+    assert music_dir.exists()
+    assert music_dir.parent == movie_dir.parent == tv_dir.parent
+    assert (tmp_path / "downloads" / "music") not in music_dir.parents
+    # a MediaType member resolves the same way the plain strings do
+    assert pipeline._staging_dir(cfg, MediaType.MUSIC) == music_dir
     assert (tmp_path / "downloads" / "tv-shows") not in tv_dir.parents
 
 

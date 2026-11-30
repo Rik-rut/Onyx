@@ -34,6 +34,10 @@ const respond = (payload: unknown) => ({
   text: async () => JSON.stringify(payload),
 });
 
+// Downloaded tracks ride in the same payload; empty by default so the
+// movie/tv assertions above stay about movies and TV shows.
+let musicRows: Array<Record<string, unknown>> = [];
+
 function libraryBody() {
   return {
     movies: [
@@ -95,6 +99,7 @@ function libraryBody() {
         poster: '',
       },
     ],
+    music: musicRows,
     sync: {},
     syncing: false,
     storage: { free_bytes: 500_000_000_000, total_bytes: 1_000_000_000_000 },
@@ -104,7 +109,7 @@ function libraryBody() {
 let calls: string[] = [];
 let bodies: Record<string, unknown>[] = [];
 
-globalThis.fetch = (path: string, options?: Record<string, unknown>) => {
+const stub = (path: string, options?: Record<string, unknown>) => {
   calls.push(path);
   bodies.push(JSON.parse(String(options?.body ?? '{}')) as Record<string, unknown>);
   const [bare] = path.split('?');
@@ -116,6 +121,10 @@ globalThis.fetch = (path: string, options?: Record<string, unknown>) => {
   if (bare === '/api/queue/import') return respond({ status: 'queued' });
   throw new Error(`unmocked path ${bare}`);
 };
+
+// Named so a later test can re-install it: the file's last test restores the
+// real fetch, and a test that follows it needs the mock again.
+globalThis.fetch = stub;
 
 const rowTitles = (container: HTMLElement): Array<string | null> =>
   Array.from(container.querySelectorAll('[data-testid="library-row"]'))
@@ -144,7 +153,7 @@ test('filter pills and the sort selector reshape the cached rows', async () => {
   expect(container.querySelector('[data-testid="library-seeded"]').textContent).toBe('2 seeded');
 
   expect(Array.from(container.querySelectorAll('[data-testid="library-filter-pill"]'))
-    .map((button) => button.textContent.trim())).toEqual(['All', 'Movies', 'TV Shows', 'Seeding']);
+    .map((button) => button.textContent.trim())).toEqual(['All', 'Movies', 'TV Shows', 'Music', 'Seeding']);
   expect(Array.from(container.querySelectorAll('[data-testid="library-sort"] option'))
     .map((option) => option.textContent.trim())).toEqual(['Title', 'Year', 'Size']);
   expect(rowTitles(container)).toEqual(['Disk Only Special', 'Heat', 'Orphan Clip', 'The Last of Us']);
@@ -339,5 +348,179 @@ test('the search box filters the library grid locally without extra backend call
   });
 
   navigate('/library');
+  globalThis.fetch = realFetch;
+});
+
+test('downloaded music is filtered and searched like any other library content', async () => {
+  musicRows = [
+    {
+      name: 'Aurora - Singles',
+      title: 'Woken',
+      artist: 'Aurora',
+      album: 'Singles',
+      track_number: 3,
+      year: null,
+      path: 'Aurora/Singles/03 - Woken.m4a',
+      file_count: 1,
+      size_mb: 1_200,
+      primary_ext: 'm4a',
+      media_type: 'music',
+      seeding: false,
+      poster: '',
+      cover: 'https://i.scdn.co/hits.jpg',
+      watch_id: 7,
+      watch_name: 'Today’s Top Hits',
+      source: 'spotify',
+      source_id: 'TRK3',
+      duration_ms: 210_000,
+    },
+  ];
+  invalidate();
+  globalThis.fetch = stub;
+  navigate('/library');
+  const rendered = render(LibraryPage);
+  await settle(() => isCached() && libraryCount() === 4, 24);
+  const container = rendered.container;
+
+  // The Music filter is a category like Movies or TV Shows, and the row
+  // carries the identity a person scans for: who performed it, which album
+  // it sat on, and the position it held in the list it came from.
+  pill(container, 'Music').click();
+  flushSync();
+  expect(rowTitles(container)).toEqual(['Woken']);
+  const track = findRow(container, 'Woken');
+  expect(track.getAttribute('data-kind')).toBe('music');
+  expect(track.querySelector('[data-testid="library-detail"]')?.textContent).toBe(
+    `Aurora · Singles · #3 in Today’s Top Hits · ${formatBytes(1_200 * 1_000_000)}`,
+  );
+  // The artwork is the watch's own, and the card points at the watch page
+  // because that is where a track's actions live: a track has no seeding,
+  // no tracking and no daemon to remove, so it gets no movie/tv action strip.
+  expect(track.querySelector('[data-testid="library-link"]')?.getAttribute('href')).toBe('/playlists');
+  expect(track.querySelectorAll('[data-testid="fix-match"]').length).toBe(0);
+  expect(track.querySelectorAll('[data-testid="delete-library"]').length).toBe(0);
+  expect(container.querySelector('[data-testid="library-music-count"]')?.textContent).toBe('1 tracks');
+
+  // The box matches artist, album and the playlist a track came from, not
+  // just a title: that is how a person names something they already own.
+  pill(container, 'All').click();
+  navigate('/library?q=aurora');
+  await settle(() => rowTitles(container).includes('Woken'), 24);
+  expect(rowTitles(container)).toEqual(['Woken']);
+  navigate('/library?q=today');
+  await settle(() => rowTitles(container).includes('Woken'), 24);
+  expect(rowTitles(container)).toEqual(['Woken']);
+  navigate('/library');
+  musicRows = [];
+  globalThis.fetch = realFetch;
+});
+
+test('a track no watch filed is listed from the folder layout and stays plain', async () => {
+  // A one-shot download ("Download all", a single track) created no watch, so
+  // the row carries no watch identity: the layout it was filed into is all the
+  // Library knows, and there is no watch page for the card to point at.
+  musicRows = [
+    {
+      name: 'Aurora - Singles',
+      title: 'Woken',
+      artist: 'Aurora',
+      album: 'Singles',
+      track_number: 1,
+      year: null,
+      path: 'Aurora/Singles/01 - Woken.m4a',
+      file_count: 1,
+      size_mb: 1_200,
+      primary_ext: 'm4a',
+      media_type: 'music',
+      seeding: false,
+      poster: '',
+      cover: '',
+      watch_id: 0,
+      watch_name: '',
+      source: '',
+      source_id: '',
+      duration_ms: 0,
+    },
+  ];
+  invalidate();
+  globalThis.fetch = stub;
+  navigate('/library');
+  const rendered = render(LibraryPage);
+  await settle(() => isCached() && libraryCount() === 4, 24);
+  const container = rendered.container;
+
+  pill(container, 'Music').click();
+  flushSync();
+  expect(rowTitles(container)).toEqual(['Woken']);
+  const track = findRow(container, 'Woken');
+  expect(track.getAttribute('data-kind')).toBe('music');
+  // The position comes from the file layout, and there is no playlist to
+  // name: "in …" would be a guess the layout never carried.
+  expect(track.querySelector('[data-testid="library-detail"]')?.textContent).toBe(
+    `Aurora · Singles · #1 · ${formatBytes(1_200 * 1_000_000)}`,
+  );
+  // No watch page exists for a one-shot download, so the card is plain rather
+  // than a dead link, and it keeps its initials artwork fallback.
+  expect(track.querySelector('[data-testid="library-link"]')).toBeNull();
+  expect(track.querySelector('[data-testid="library-title-plain"]')?.textContent).toBe('Woken');
+  expect(track.querySelectorAll('[data-testid="fix-match"]').length).toBe(0);
+  expect(track.querySelectorAll('[data-testid="delete-library"]').length).toBe(0);
+  expect(container.querySelector('[data-testid="library-music-count"]')?.textContent).toBe('1 tracks');
+
+  musicRows = [];
+  globalThis.fetch = realFetch;
+});
+
+test('the My Media Music address opens the view already showing the collection', async () => {
+  musicRows = [
+    {
+      name: 'Aurora - Singles',
+      title: 'Woken',
+      artist: 'Aurora',
+      album: 'Singles',
+      track_number: 3,
+      year: null,
+      path: 'Aurora/Singles/03 - Woken.m4a',
+      file_count: 1,
+      size_mb: 1_200,
+      primary_ext: 'm4a',
+      media_type: 'music',
+      seeding: false,
+      poster: '',
+      cover: 'https://i.scdn.co/hits.jpg',
+      watch_id: 7,
+      watch_name: 'Today’s Top Hits',
+      source: 'spotify',
+      source_id: 'TRK3',
+      duration_ms: 210_000,
+    },
+  ];
+  invalidate();
+  globalThis.fetch = stub;
+
+  // The nav's My Media Music entry arrives as `/library?kind=music`, so the
+  // filter has to be chosen by the address: someone who clicked a Music
+  // link should not have to hunt for a pill to get what the link promised.
+  navigate('/library?kind=music');
+  const rendered = render(LibraryPage);
+  await settle(() => isCached() && libraryCount() === 4, 24);
+  const container = rendered.container;
+  expect(container.querySelector('[data-testid="library-tabs"]')?.getAttribute('data-active')).toBe('music');
+  expect(rowTitles(container)).toEqual(['Woken']);
+
+  // Arriving at the plain address releases the collection again: the Library
+  // view shows the Library, rather than a filter someone left open earlier.
+  navigate('/library');
+  await settle(() => rowTitles(container).length === 5, 24);
+  expect(container.querySelector('[data-testid="library-tabs"]')?.getAttribute('data-active')).toBe('all');
+  expect(rowTitles(container)).toContain('Woken');
+
+  // A pill click on the plain address still lands, because the address did
+  // not change and so has nothing to re-apply over it.
+  pill(container, 'Music').click();
+  flushSync();
+  expect(rowTitles(container)).toEqual(['Woken']);
+
+  musicRows = [];
   globalThis.fetch = realFetch;
 });

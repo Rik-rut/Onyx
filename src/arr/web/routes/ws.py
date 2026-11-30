@@ -8,7 +8,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from arr.log import get_logger
 from arr.pipeline import _rpc
 from arr.web.routes.auth import has_valid_session
-from arr.web.routes.queue import fetch_merged_queue
+from arr.web.routes.queue import fetch_merged_queue, fetch_music_queue
 
 logger = get_logger("ws")
 router = APIRouter(tags=["websocket"])
@@ -34,10 +34,19 @@ async def websocket_queue(websocket: WebSocket) -> None:
             except Exception:
                 rpc_client = None
             torrents_data = await fetch_merged_queue(cfg, rpc=rpc_client)
+            # Music rides along so a track that finishes shows up where it
+            # was started. It is read from the watch tables, which means a
+            # socket keeps working with the daemon stopped, and it travels
+            # beside the torrent list rather than inside it: the two groups
+            # have different identities and different controls.
+            music_data = await fetch_music_queue(cfg)
 
             payload = {
                 "timestamp": time.time(),
                 "torrents": torrents_data,
+                "music": music_data["tracks"],
+                "music_total": music_data["total"],
+                "music_in_flight": music_data["in_flight"],
             }
 
             await websocket.send_json(payload)

@@ -6,12 +6,14 @@ export type RouteView =
   | 'movies'
   | 'tv'
   | 'anime'
+  | 'music'
   | 'search'
   | 'movie'
   | 'tvshow'
   | 'animedetail'
   | 'library'
   | 'monitored'
+  | 'playlists'
   | 'queue'
   | 'settings'
   | 'login';
@@ -21,17 +23,21 @@ export interface Match {
   params: Record<string, string>;
 }
 
-// Query parameters the SPA understands; anything else is dropped.
-const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre', 'sort'];
+// Query parameters the SPA understands; anything else is dropped. `kind`
+// selects which collection a Library view is showing, which is how the My
+// Media Music entry reaches the same view filtered to downloaded tracks.
+const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre', 'sort', 'kind'];
 
 const STATIC_VIEWS: ReadonlyArray<[string, RouteView]> = [
   ['', 'discover'],
   ['/movies', 'movies'],
   ['/tv', 'tv'],
   ['/anime', 'anime'],
+  ['/music', 'music'],
   ['/search', 'search'],
   ['/library', 'library'],
   ['/monitored', 'monitored'],
+  ['/playlists', 'playlists'],
   ['/queue', 'queue'],
   ['/settings', 'settings'],
   ['/login', 'login'],
@@ -84,12 +90,14 @@ export function pathFor(view: RouteView, params: Record<string, string> = {}): s
     movies: '/movies',
     tv: '/tv',
     anime: '/anime',
+    music: '/music',
     search: '/search',
     movie: `/movie/${encodeURIComponent(params.imdbId ?? '')}`,
     tvshow: `/tv/${encodeURIComponent(params.showId ?? '')}`,
     animedetail: `/anime/${encodeURIComponent(params.anilistId ?? '')}`,
     library: '/library',
     monitored: '/monitored',
+    playlists: '/playlists',
     queue: '/queue',
     settings: '/settings',
     login: '/login',

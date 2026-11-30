@@ -2,22 +2,36 @@
      count badge, and persistent live transfer footer. -->
 <script lang="ts">
   import NavIcon from './NavIcon.svelte';
-  import { currentPath, navigate } from '../lib/router.svelte';
-  import { NAV_SECTIONS } from '../lib/nav';
+  import { currentPath, navigate, route } from '../lib/router.svelte';
+  import { isNavItemActive, navTestId, NAV_SECTIONS } from '../lib/nav';
+  import type { NavItem } from '../lib/nav';
   import { formatSpeed } from '../lib/api';
   import { queueCount, totalDownloadRate, totalUploadRate, wsConnected } from '../lib/stores/queue.svelte';
+  import { musicCount } from '../lib/stores/library.svelte';
   import { sidebarCollapsed, setSidebarCollapsed } from '../lib/stores/ui.svelte';
 
   const collapsed = $derived(sidebarCollapsed());
   const activePath = $derived(currentPath());
+  const activeParams = $derived(route()?.params ?? {});
   const activeCount = $derived(queueCount());
+  const trackCount = $derived(musicCount());
   const downRate = $derived(totalDownloadRate());
   const upRate = $derived(totalUploadRate());
   const live = $derived(wsConnected());
 
-  function isActive(itemPath: string): boolean {
-    if (itemPath === '/') return activePath === '/';
-    return activePath === itemPath;
+  // The count a rail entry wears. A queue badge counts what the daemon is
+  // working on; a music badge counts what the music path has filed, and
+  // the two are different numbers by design.
+  function badgeFor(item: NavItem): number {
+    if (item.badge === 'music') return trackCount;
+    if (item.badge === 'queue') return activeCount;
+    return 0;
+  }
+
+  // An entry that would open an empty collection is left out of the rail
+  // entirely: a Music link over no downloaded tracks is a dead end.
+  function isReachable(item: NavItem): boolean {
+    return !item.hideWhenEmpty || badgeFor(item) > 0;
   }
 </script>
 
@@ -75,15 +89,15 @@
           <div class="mx-2 my-2 h-px bg-onyx-border/60" aria-hidden="true"></div>
         {/if}
 
-        {#each section.items as item (item.path)}
-          {@const active = isActive(item.path)}
+        {#each section.items.filter(isReachable) as item (item.path)}
+          {@const active = isNavItemActive(item.path, activePath, activeParams)}
           <a
             class="relative group flex items-center {collapsed ? 'justify-center px-0 py-2.5' : 'justify-between px-3 py-2'} rounded-xl text-sm font-medium transition-colors border {active
               ? 'bg-indigo-500/15 text-white border-indigo-500/35 shadow-sm shadow-indigo-950/40'
               : 'border-transparent text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'}"
             href={item.path}
             data-nav={item.path}
-            data-testid={`nav-${item.path === '/' ? 'discover' : item.path.slice(1)}`}
+            data-testid={navTestId(item.path)}
             aria-current={active ? 'page' : undefined}
             title={item.label}
             onclick={(event) => {
@@ -103,16 +117,20 @@
               {/if}
             </span>
 
-            {#if item.path === '/queue'}
+            {#if item.badge}
+              {@const worn = badgeFor(item)}
               <span
                 class="{collapsed
                   ? 'absolute top-1 right-1.5 min-w-[16px] h-4 px-1 text-[10px] leading-4'
-                  : 'px-2 py-0.5 text-[11px]'} inline-flex items-center justify-center rounded-full font-semibold tabular-nums {activeCount > 0
-                  ? 'bg-indigo-500/25 text-indigo-300 border border-indigo-400/30'
+                  : 'px-2 py-0.5 text-[11px]'} inline-flex items-center justify-center rounded-full font-semibold tabular-nums {worn > 0
+                  ? item.badge === 'music'
+                    ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/30'
+                    : 'bg-indigo-500/25 text-indigo-300 border border-indigo-400/30'
                   : 'bg-onyx-raised text-slate-400'}"
-                data-testid="queue-count"
+                data-testid={item.badge === 'music' ? 'nav-count-music' : 'queue-count'}
+                aria-label={`${item.label}: ${worn}`}
               >
-                {activeCount}
+                {worn}
               </span>
             {/if}
           </a>

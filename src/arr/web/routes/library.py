@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -11,10 +12,12 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from arr.db import DB
+from arr.importer.layout import audio_files
 from arr.log import get_logger
 from arr.metadata.matching import pick_match
 from arr.metadata.posters import PosterResolver
 from arr.metadata.tvmaze import TvmazeClient
+from arr.music.watches import DONE_STATES
 from arr.pipeline import (
     _DISK_HASH_PREFIX,
     _db,
@@ -30,7 +33,10 @@ from arr.web.library_cache import get_library_cache
 logger = get_logger("library")
 router = APIRouter(prefix="/api", tags=["library"])
 
-LIBRARY_FOLDERS = {"movie": "movies", "tv": "tv-shows"}
+# `music` is a browsable library folder like movies and tv-shows; the Library
+# view itself still lists only movies and shows (music items are out of scope
+# for this change), so the request models keep Literal["movie", "tv"].
+LIBRARY_FOLDERS = {"movie": "movies", "tv": "tv-shows", "music": "music"}
 
 
 class LibraryItemRequest(BaseModel):
@@ -200,6 +206,139 @@ def _track(cfg: Any, title: str, year: int | None) -> dict[str, Any]:
     return {"status": "tracked", "id": series_id, "title": series.title}
 
 
+def _track_identity(relative: str) -> tuple[str, str, int, str]:
+    """``(artist, album, number, title)`` out of a music-root-relative path.
+
+    The layout is the record for a track no watch accounts for:
+    ``<Artist>/<Album>/NN - <Title>.<ext>`` is what ``track_dest`` files, so a
+    one-shot download still names its performer, its album and its position in
+    the list it came from.  A file without the ``NN - `` prefix (a person's own
+    file, or one the source could not number) carries no position rather than a
+    guessed one, and deeper nesting is folded into the album line instead of
+    losing the track.
+    """
+    parts = [part for part in str(relative).replace("\\", "/").split("/") if part]
+    if not parts:
+        return "", "", 0, ""
+    stem = Path(parts.pop()).stem
+    number = 0
+    title = stem
+    match = re.match(r"^(\d{1,4})\s+-\s+(.+)$", stem)
+    if match:
+        number, title = int(match.group(1)), match.group(2)
+    artist = parts[0] if parts else ""
+    album = " / ".join(parts[1:]) if len(parts) > 1 else ""
+    return artist, album, number, title
+
+
+def _music_rows(cfg: Any) -> list[dict[str, Any]]:
+    """Downloaded tracks, for the Library's Music filter.
+
+    Two paths file music, and the view must not miss either one.  A playlist
+    watch accounts for every track it filed in the watch tables — artist,
+    album, the position in the list, and the watch that produced it — so those
+    rows are read from the tables, which also keeps a preview fragment (never
+    recorded) out of the list and lists a file the watch filed even before a
+    media server sees it.  A one-shot download — the playlist's "download all",
+    a single track — creates no watch, so its tracks are read from the music
+    folder itself, with identity parsed from the layout they were filed into;
+    a file a watch row already claims is not listed a second time.
+    """
+    rows: list[dict[str, Any]] = []
+    try:
+        with _db(cfg) as db:
+            music_root = Path(str(cfg.get("library_root", "downloads"))) / "music"
+            for watch in db.list_music_watches():
+                cover = str(watch.get("cover") or "")
+                for track in db.music_watch_tracks(int(watch["id"])):
+                    state = str(track.get("state") or "")
+                    relative = str(track.get("path") or "")
+                    if state not in DONE_STATES or relative == "":
+                        continue
+                    payload = music_root / relative
+                    try:
+                        size_mb = round(payload.stat().st_size / 1_048_576, 1)
+                    except OSError:
+                        # Recorded but not on disk: listed anyway, because the
+                        # watch says it filed it, with a size nobody should read.
+                        size_mb = 0.0
+                    position = track.get("track_number") or int(track.get("order_index") or 0) + 1
+                    artist = str(track.get("artist") or "")
+                    album = str(track.get("album") or "")
+                    rows.append(
+                        {
+                            "name": f"{artist} - {album}".strip(" -"),
+                            "title": str(track.get("title") or ""),
+                            "artist": artist,
+                            "album": album,
+                            "track_number": position,
+                            "year": None,
+                            "path": relative,
+                            "file_count": 1,
+                            "size_mb": size_mb,
+                            "primary_ext": payload.suffix.lstrip(".").lower(),
+                            "cover": cover,
+                            "watch_id": int(watch["id"]),
+                            "watch_name": str(watch.get("name") or ""),
+                            "source": str(watch.get("source") or ""),
+                            "source_id": str(track.get("source_id") or ""),
+                            "duration_ms": int(track.get("duration_ms") or 0),
+                            "media_type": "music",
+                            # Music never touches the daemon, so it can never be
+                            # seeding: the Library's Seeding filter excludes it
+                            # on purpose rather than by accident.
+                            "seeding": False,
+                            "poster": "",
+                        }
+                    )
+            # A one-shot download never created a watch, so the watch tables
+            # remember nothing about it: the folder itself must speak.  Every
+            # audio file under the music root that no watch row claims is a
+            # library entry too, named by the layout Onyx filed it into.
+            claimed = {str(row["path"]).replace("\\", "/").lower() for row in rows}
+            for file in audio_files(music_root):
+                try:
+                    relative = file.relative_to(music_root).as_posix()
+                except ValueError:
+                    continue
+                if relative.lower() in claimed:
+                    continue  # a watch row already lists this file
+                artist, album, number, title = _track_identity(relative)
+                try:
+                    size_mb = round(file.stat().st_size / 1_048_576, 1)
+                except OSError:
+                    size_mb = 0.0
+                rows.append(
+                    {
+                        "name": f"{artist} - {album}".strip(" -"),
+                        "title": title,
+                        "artist": artist,
+                        "album": album,
+                        "track_number": number,
+                        "year": None,
+                        "path": relative,
+                        "file_count": 1,
+                        "size_mb": size_mb,
+                        "primary_ext": file.suffix.lstrip(".").lower(),
+                        # No watch means no watch artwork: the card falls back
+                        # to the initials it renders for any row without a cover.
+                        "cover": "",
+                        "watch_id": 0,
+                        "watch_name": "",
+                        "source": "",
+                        "source_id": "",
+                        "duration_ms": 0,
+                        "media_type": "music",
+                        "seeding": False,
+                        "poster": "",
+                    }
+                )
+    except Exception as exc:  # a missing database costs the Music filter, not the view
+        logger.warning(f"Library music rows unavailable: {exc}")
+        return []
+    return rows
+
+
 @router.get("/library")
 async def get_library(request: Request, rescan: bool = False) -> dict[str, Any]:
     cfg = request.app.state.cfg
@@ -238,6 +377,9 @@ async def get_library(request: Request, rescan: bool = False) -> dict[str, Any]:
         return {
             "movies": movies,
             "shows": shows,
+            # Downloaded tracks ride along so the Library view can show them:
+            # they come from the watch tables, not from a second folder walk.
+            "music": _music_rows(cfg),
             "sync": sync_out,
             "syncing": cache.syncing,
             "storage": storage_out,

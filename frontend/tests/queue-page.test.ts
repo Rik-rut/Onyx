@@ -12,6 +12,9 @@ import {
   retryDelayMs,
   statusGroup,
   torrents,
+  music,
+  musicInFlight,
+  musicTotal,
   wsConnected,
 } from '../src/lib/stores/queue.svelte';
 
@@ -135,11 +138,20 @@ let removedIds: number[] = [];
 let calls: string[] = [];
 let posts: Array<{ path: string; body: unknown }> = [];
 
+// The music group's rows and counts, as the server caps them. Empty by
+// default so the torrent assertions above stay about torrents.
+let musicPayload: { tracks: Array<Record<string, unknown>>; total: number; in_flight: number } = {
+  tracks: [],
+  total: 0,
+  in_flight: 0,
+};
+
 const resetMock = () => {
   failing = false;
   removedIds = [];
   calls = [];
   posts = [];
+  musicPayload = { tracks: [], total: 0, in_flight: 0 };
 };
 
 const ok = (payload: unknown): Fetched => ({
@@ -159,6 +171,7 @@ function serve(path: string, options?: FetchOptions): Fetched {
   if (bare === '/api/queue') {
     return ok(allRows.filter((row) => !removedIds.includes(Number(row.id))));
   }
+  if (bare === '/api/queue/music') return ok(musicPayload);
   if (/^\/api\/queue\/\d+\/(pause|resume|priority\/up|priority\/down)$/.test(bare)) return ok({ status: 'ok' });
   if (bare === '/api/queue/download/magnet') return ok({ status: 'queued' });
   if (bare === '/api/queue/import') return ok({ status: 'imported' });
@@ -396,6 +409,106 @@ test('row clicks jump to the match route', async () => {
   await flush();
   expect(currentPath()).toBe('/library');
   expect(route()?.params?.q).toBe('Planet.Earth.2024.2160p');
+
+  globalThis.fetch = realFetch;
+});
+
+test('a music track sits in its own group, and the torrent controls stay on torrent rows', async () => {
+  globalThis.fetch = (path: string, options?: FetchOptions) => serve(path, options);
+  resetMock();
+  musicPayload = {
+    tracks: [
+      {
+        key: '1:TRK2',
+        watch_id: 1,
+        watch_name: 'Deep Cuts',
+        state: 'downloading',
+        title: 'Nomad',
+        artist: 'Aurora',
+        album: 'Singles',
+        track_number: 4,
+        position: 4,
+        destination: '',
+        reason: '',
+        media_type: 'music',
+      },
+      {
+        key: '1:TRK1',
+        watch_id: 1,
+        watch_name: 'Deep Cuts',
+        state: 'completed',
+        title: 'Woken',
+        artist: 'Aurora',
+        album: 'Singles',
+        track_number: 3,
+        position: 3,
+        destination: 'Aurora/Singles/03 - Woken.m4a',
+        reason: '',
+        media_type: 'music',
+      },
+      {
+        key: '1:TRK3',
+        watch_id: 1,
+        watch_name: 'Deep Cuts',
+        state: 'failed',
+        title: 'Missed One',
+        artist: 'Aurora',
+        album: 'Singles',
+        track_number: 5,
+        position: 5,
+        destination: '',
+        reason: 'no audio within 3s of the expected 3:00',
+        media_type: 'music',
+      },
+    ],
+    total: 98,
+    in_flight: 1,
+  };
+  const rendered = render(QueuePage);
+  await refreshFromRest();
+  // The group is a second source on the same page, so wait for it to render
+  // rather than assuming one flush was enough for two requests.
+  await settle(() => rendered.container.querySelector('[data-testid="queue-music-group"]') !== null);
+  const container = rendered.container;
+
+  // A track is listed as itself, in a group a person can tell apart from the
+  // daemon's list, and a finished one says where it landed: this is the page
+  // where the download was started.
+  const group = container.querySelector('[data-testid="queue-music-group"]') as HTMLElement;
+  expect(group.querySelector('[data-testid="queue-music-title"]')?.textContent?.trim()).toBe('Music');
+  const trackNodes = Array.from(group.querySelectorAll('[data-testid="queue-music-row"]'));
+  expect(trackNodes.map((node) => node.getAttribute('data-state'))).toEqual([
+    'downloading',
+    'completed',
+    'failed',
+  ]);
+  expect(trackNodes[1].querySelector('[data-testid="queue-music-destination"]')?.textContent?.trim()).toBe(
+    'music/Aurora/Singles/03 - Woken.m4a',
+  );
+  expect(trackNodes[2].querySelector('[data-testid="queue-music-reason"]')?.textContent).toContain('no audio within 3s');
+  expect(
+    trackNodes.map((node) => node.querySelector('[data-testid="queue-music-state"]')?.textContent?.trim()),
+  ).toEqual(['Fetching', 'Acquired', 'Refused']);
+  // The header counts what exists, not merely what is on screen.
+  expect(group.querySelector('[data-testid="queue-music-count"]')?.textContent?.trim()).toBe('3 of 98 tracks');
+  expect(group.querySelector('[data-testid="queue-music-in-flight"]')?.textContent?.trim()).toBe('1 being fetched');
+  expect(musicTotal()).toBe(98);
+  expect(musicInFlight()).toBe(1);
+
+  // None of the daemon's controls are offered on a music row, because a
+  // track has no daemon id to answer to: the group says so in words as well.
+  for (const node of trackNodes) {
+    for (const testid of ['queue-pause', 'queue-resume', 'priority-up', 'priority-down', 'delete-torrent']) {
+      expect(node.querySelector(`[data-testid="${testid}"]`)).toBeNull();
+    }
+  }
+  expect(group.querySelector('[data-testid="queue-music-note"]')?.textContent).toContain('pause, priority and removal');
+  // The separation belongs to the group, not the page: torrents keep their
+  // controls, and the track never joined their list.
+  const torrentRow = container.querySelector('[data-testid="queue-row"][data-id="7"]') as HTMLElement;
+  expect(torrentRow.querySelector('[data-testid="queue-pause"]')).toBeTruthy();
+  expect(torrentRow.querySelector('[data-testid="delete-torrent"]')).toBeTruthy();
+  expect(rowIds(container)).toEqual(['7', '8', '9', '10', '11']);
 
   globalThis.fetch = realFetch;
 });
