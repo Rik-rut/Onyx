@@ -1,0 +1,207 @@
+"""Folder-first Music Library: tree rows, identity, and embedded-art covers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import quote
+
+import pytest
+from starlette.testclient import TestClient
+
+from arr import pipeline
+from arr.config.settings import DEFAULTS, Config
+from arr.web.app import create_app
+
+JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00"
+
+
+def make_cfg(tmp_path: Path) -> Config:
+    values = dict(
+        DEFAULTS,
+        download_root=str(tmp_path / "downloads"),
+        library_root=str(tmp_path / "downloads"),
+    )
+    return Config(values=values)
+
+
+@pytest.fixture
+def test_cfg(tmp_path: Path) -> Config:
+    return make_cfg(tmp_path)
+
+
+@pytest.fixture
+def client(test_cfg: Config, tmp_path: Path) -> TestClient:
+    client = TestClient(create_app(test_cfg, auth_path=tmp_path / "auth.toml"))
+    client.post("/api/auth/login", json={"username": "admin", "password": "1234"})
+    return client
+
+
+@pytest.fixture(autouse=True)
+def _no_real_daemon():
+    with patch("arr.pipeline.ensure_daemon", return_value=None):
+        yield
+
+
+def music_root(cfg: Config) -> Path:
+    return Path(str(cfg.get("library_root"))) / "music"
+
+
+def add_track(
+    cfg: Config,
+    *,
+    relative: str,
+    watch_name: str = "Road Trip",
+    kind: str = "playlist",
+    manual: bool = False,
+    cover: str = "https://src.example/cover.jpg",
+    track_cover: str = "",
+    artist: str = "Aurora",
+    album: str = "",
+    title: str = "Woken",
+) -> None:
+    """A collection (a watch or a manual one-shot) with one filed track."""
+    payload = music_root(cfg) / relative
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes(b"y" * 256)
+    db = pipeline._db(cfg)
+    watch_id, _ = db.add_music_watch(
+        link_key=f"{kind}:{watch_name}",
+        source="deezer",
+        kind=kind,
+        ref=watch_name,
+        url=f"https://src.example/{kind}/{watch_name}",
+        name=watch_name,
+        cover=cover,
+        manual_only=manual,
+    )
+    db.add_music_watch_track(
+        watch_id,
+        match_key=f"{artist}::{title}",
+        source_id="TRK1",
+        artist=artist,
+        album=album,
+        title=title,
+        track_number=1,
+        duration_ms=210_000,
+        state="completed",
+        path=relative,
+        cover=track_cover,
+    )
+    db.close()
+
+
+def write_loose(cfg: Config, relative: str) -> Path:
+    """A file on disk with no collection row claiming it."""
+    payload = music_root(cfg) / relative
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes(b"z" * 256)
+    return payload
+
+
+def test_manual_collection_song_has_identity_and_embedded_cover(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """A manual one-shot is a collection now, and its picture is served locally.
+
+    The row is read from the watch tables (so the manual collection is not a
+    nameless folder scan), and the artwork tagged into the audio file wins over
+    the source URL.  A file nobody claims is still parsed from its
+    ``<Artist> - <Title>`` filename rather than the old numeric rule.
+    """
+    relative = "Road Trip/Aurora - Woken.m4a"
+    add_track(test_cfg, relative=relative, manual=True, artist="Aurora", title="Woken")
+    loose = "Dusty/Muse - Hysteria.mp3"
+    write_loose(test_cfg, loose)
+
+    def artwork(path: Path) -> tuple[bytes, str]:
+        return (JPEG, "image/jpeg") if "Woken" in path.name else (b"", "")
+
+    with patch("arr.web.routes.library.read_embedded_artwork", side_effect=artwork, create=True):
+        rows = client.get("/api/library").json()["music"]
+
+    row = next(r for r in rows if r["path"] == relative)
+    assert row["artist"] == "Aurora" and row["title"] == "Woken"
+    assert row["watch_id"] != 0, "the manual collection owns this row"
+    assert row["cover"] == "/api/library/music/cover?path=" + quote(relative, safe="")
+
+    loose_row = next(r for r in rows if r["path"] == loose)
+    assert loose_row["artist"] == "Muse" and loose_row["title"] == "Hysteria"
+    assert loose_row["cover"] == ""
+
+
+def test_cover_endpoint_rejects_a_path_outside_music_root(
+    client: TestClient, test_cfg: Config, tmp_path: Path
+) -> None:
+    """The cover route only ever reads a tagged file under the music root."""
+    root = Path(str(test_cfg.get("library_root")))
+    root.mkdir(parents=True, exist_ok=True)
+    victim = root / "secret.txt"
+    victim.write_bytes(b"not a record")
+
+    with patch(
+        "arr.web.routes.library.read_embedded_artwork",
+        return_value=(JPEG, "image/jpeg"),
+        create=True,
+    ):
+        outside = client.get("/api/library/music/cover", params={"path": "../secret.txt"})
+        assert outside.status_code == 404
+        absolute = client.get("/api/library/music/cover", params={"path": str(victim)})
+        assert absolute.status_code == 404
+
+    good = write_loose(test_cfg, "Aurora - Woken.m4a")
+    with patch(
+        "arr.web.routes.library.read_embedded_artwork",
+        return_value=(JPEG, "image/jpeg"),
+        create=True,
+    ):
+        resp = client.get("/api/library/music/cover", params={"path": "Aurora - Woken.m4a"})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("image/jpeg")
+    assert resp.content == JPEG
+    assert good.exists()
+
+
+def test_root_tree_groups_playlists_and_loose_songs(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """The root lists one group per top-level folder plus root-level songs."""
+    add_track(test_cfg, relative="Road Trip/Aurora - Woken.m4a", watch_name="Road Trip")
+    add_track(test_cfg, relative="Chill Mix/Bjork - Human.m4a", watch_name="Chill Mix")
+    write_loose(test_cfg, "Stray.mp3")
+
+    data = client.get("/api/library/music").json()
+    assert data["folder"] == ""
+    assert data["breadcrumb"] == [{"name": "Music", "path": ""}]
+    assert [f["name"] for f in data["folders"]] == ["Chill Mix", "Road Trip"]
+    road = next(f for f in data["folders"] if f["name"] == "Road Trip")
+    assert road["path"] == "Road Trip"
+    assert road["song_count"] == 1
+    assert road["kind"] == "playlist"
+    assert road["cover"] == "https://src.example/cover.jpg"
+    assert [s["path"] for s in data["songs"]] == ["Stray.mp3"]
+
+
+def test_folder_drilldown_returns_nested_folders(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """Opening a folder shows only its own songs and its immediate children."""
+    write_loose(test_cfg, "Aurora/Singles/01 - Woken.webm")
+    write_loose(test_cfg, "Aurora/Deep/02 - Runaway.webm")
+    write_loose(test_cfg, "Aurora/Stray.mp3")
+
+    data = client.get("/api/library/music", params={"folder": "Aurora"}).json()
+    assert data["folder"] == "Aurora"
+    assert data["breadcrumb"] == [
+        {"name": "Music", "path": ""},
+        {"name": "Aurora", "path": "Aurora"},
+    ]
+    assert [f["name"] for f in data["folders"]] == ["Deep", "Singles"]
+    assert [f["song_count"] for f in data["folders"]] == [1, 1]
+    assert all(f["kind"] == "folder" for f in data["folders"])
+    assert [s["path"] for s in data["songs"]] == ["Aurora/Stray.mp3"]
+
+    nested = client.get("/api/library/music", params={"folder": "Aurora/Singles"}).json()
+    assert nested["breadcrumb"][-1] == {"name": "Singles", "path": "Aurora/Singles"}
+    assert nested["folders"] == []
+    assert [s["path"] for s in nested["songs"]] == ["Aurora/Singles/01 - Woken.webm"]

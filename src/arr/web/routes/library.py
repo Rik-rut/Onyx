@@ -8,15 +8,16 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel
 
 from arr.db import DB
-from arr.importer.layout import audio_files
+from arr.importer.layout import audio_files, playlist_stem
 from arr.log import get_logger
 from arr.metadata.matching import pick_match
 from arr.metadata.posters import PosterResolver
 from arr.metadata.tvmaze import TvmazeClient
+from arr.music.tagging import read_embedded_artwork
 from arr.music.watches import DONE_STATES
 from arr.pipeline import (
     _DISK_HASH_PREFIX,
@@ -226,12 +227,51 @@ def _track_identity(relative: str) -> tuple[str, str, int, str]:
     stem = Path(parts.pop()).stem
     number = 0
     title = stem
+    named_artist = ""
     match = re.match(r"^(\d{1,4})\s+-\s+(.+)$", stem)
     if match:
         number, title = int(match.group(1)), match.group(2)
-    artist = parts[0] if parts else ""
+    else:
+        # A playlist files its tracks as `<Artist> - <Title>.<ext>`.  That name
+        # is the honest identity; the folder above it is only the collection.
+        # The numeric rule has to win first, or `01 - Title` would name "01"
+        # as its performer.
+        match = re.match(r"^(.+?)\s+-\s+(.+)$", stem)
+        if match:
+            named_artist, title = match.group(1), match.group(2)
+    artist = named_artist or (parts[0] if parts else "")
     album = " / ".join(parts[1:]) if len(parts) > 1 else ""
     return artist, album, number, title
+
+
+def _music_root(cfg: Any) -> Path:
+    return Path(str(cfg.get("library_root", "downloads"))) / "music"
+
+
+def _cover_endpoint(relative: str) -> str:
+    """The local URL for a picture tagged into a downloaded audio file."""
+    return "/api/library/music/cover?path=" + quote(str(relative).replace("\\", "/"), safe="")
+
+
+def _resolve_music_path(music_root: Path, relative: str) -> Path | None:
+    """Resolve a stored relative path, refusing anything outside the music root."""
+    if not relative:
+        return None
+    target = (music_root / Path(str(relative))).resolve()
+    return target if _inside(target, music_root) else None
+
+
+def _row_cover(music_root: Path, relative: str, fallback: str) -> str:
+    """Embedded picture first, then the recorded source URL, then nothing."""
+    payload = _resolve_music_path(music_root, relative)
+    if payload is not None:
+        try:
+            data, _mime = read_embedded_artwork(payload)
+        except Exception:
+            data = b""  # a broken file costs a cover, not the whole Library
+        if data:
+            return _cover_endpoint(relative)
+    return str(fallback or "")
 
 
 def _music_rows(cfg: Any) -> list[dict[str, Any]]:
@@ -242,16 +282,20 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
     album, the position in the list, and the watch that produced it — so those
     rows are read from the tables, which also keeps a preview fragment (never
     recorded) out of the list and lists a file the watch filed even before a
-    media server sees it.  A one-shot download — the playlist's "download all",
-    a single track — creates no watch, so its tracks are read from the music
-    folder itself, with identity parsed from the layout they were filed into;
-    a file a watch row already claims is not listed a second time.
+    media server sees it.  A manual one-shot collection has a watch row too
+    (``manual_only=1``), so it takes the same path; a file with no membership
+    row at all is read from the music folder itself, with identity parsed from
+    the layout it was filed into.  A file a watch row already claims is not
+    listed a second time.
     """
     rows: list[dict[str, Any]] = []
     try:
         with _db(cfg) as db:
-            music_root = Path(str(cfg.get("library_root", "downloads"))) / "music"
-            for watch in db.list_music_watches():
+            music_root = _music_root(cfg)
+            # A one-shot playlist download is stored as manual_only=1: its
+            # tracks have the same identity as a monitored watch's, so hiding
+            # those rows would demote them to nameless folder-scan entries.
+            for watch in db.list_music_watches(include_manual=True):
                 cover = str(watch.get("cover") or "")
                 for track in db.music_watch_tracks(int(watch["id"])):
                     state = str(track.get("state") or "")
@@ -280,11 +324,15 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
                             "file_count": 1,
                             "size_mb": size_mb,
                             "primary_ext": payload.suffix.lstrip(".").lower(),
-                            # The track's own artwork first — the album cover the
-                            # source supplied — with the watch's playlist cover
-                            # only as a last resort, so a row shows the art of
-                            # the album it sat on, not the list that filed it.
-                            "cover": str(track.get("cover") or "") or cover,
+                            # A picture tagged into the file is what a person
+                            # sees on a recent download, even when the URL the
+                            # source supplied is gone; the recorded URL stands
+                            # in only until there is one.
+                            "cover": _row_cover(
+                                music_root,
+                                relative,
+                                str(track.get("cover") or "") or cover,
+                            ),
                             "watch_id": int(watch["id"]),
                             "watch_name": str(watch.get("name") or ""),
                             "source": str(watch.get("source") or ""),
@@ -327,9 +375,11 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
                         "file_count": 1,
                         "size_mb": size_mb,
                         "primary_ext": file.suffix.lstrip(".").lower(),
-                        # No watch means no watch artwork: the card falls back
-                        # to the initials it renders for any row without a cover.
-                        "cover": "",
+                        # No watch means no recorded artwork, but the file can
+                        # still carry a tagged picture; otherwise the card
+                        # falls back to the initials it renders for any row
+                        # without a cover.
+                        "cover": _row_cover(music_root, relative, ""),
                         "watch_id": 0,
                         "watch_name": "",
                         "source": "",
@@ -344,6 +394,120 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
         logger.warning(f"Library music rows unavailable: {exc}")
         return []
     return rows
+
+
+def _music_watch_folders(cfg: Any) -> dict[str, dict[str, Any]]:
+    """Collections keyed by the folder stem they file their tracks into."""
+    db = _db(cfg)
+    try:
+        watches = db.list_music_watches(include_manual=True)
+    finally:
+        db.close()
+    return {
+        playlist_stem(str(w.get("name") or ""), str(w.get("kind") or "playlist")).casefold(): w
+        for w in watches
+    }
+
+
+def _music_breadcrumb(relative: str) -> list[dict[str, str]]:
+    crumbs = [{"name": "Music", "path": ""}]
+    current = ""
+    for part in [p for p in str(relative).replace("\\", "/").split("/") if p]:
+        current = f"{current}/{part}" if current else part
+        crumbs.append({"name": part, "path": current})
+    return crumbs
+
+
+def _folder_cover(rows: list[dict[str, Any]], watch: dict[str, Any] | None) -> str:
+    """A group shows a member's embedded picture before its stored collection art."""
+    local = next(
+        (
+            str(row.get("cover") or "")
+            for row in rows
+            if str(row.get("cover") or "").startswith("/api/library/music/cover?")
+        ),
+        "",
+    )
+    if local:
+        return local
+    if watch and watch.get("cover"):
+        return str(watch["cover"])
+    return next((str(row.get("cover") or "") for row in rows if row.get("cover")), "")
+
+
+def _music_tree(
+    rows: list[dict[str, Any]], relative: str, watches: dict[str, dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split the flat rows into this folder's songs and its immediate children."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    songs: list[dict[str, Any]] = []
+    for row in rows:
+        path = str(row.get("path") or "").replace("\\", "/")
+        if relative:
+            # Stored paths are normalized before comparison: Windows is
+            # case-insensitive, so the query's case must not hide a folder.
+            if not path.casefold().startswith(relative.casefold() + "/"):
+                continue
+            rest = path[len(relative) + 1 :]
+        else:
+            rest = path
+        parent = rest.rpartition("/")[0]
+        if not parent:
+            songs.append(row)
+            continue
+        child = parent.split("/", 1)[0]
+        child_path = f"{relative}/{child}" if relative else child
+        grouped.setdefault(child_path, []).append(row)
+
+    folders = []
+    for path, members in grouped.items():
+        watch = watches.get(path.casefold())
+        folders.append(
+            {
+                "name": path.rsplit("/", 1)[-1],
+                "path": path,
+                "cover": _folder_cover(members, watch),
+                "song_count": len(members),
+                "kind": str(watch.get("kind") or "playlist") if watch else "folder",
+            }
+        )
+    folders.sort(key=lambda folder: folder["name"].casefold())
+    return folders, songs
+
+
+@router.get("/library/music/cover")
+async def music_library_cover(request: Request, path: str) -> Response:
+    """Serve a picture tagged into an audio file under the music root only."""
+    cfg = request.app.state.cfg
+    music_root = _music_root(cfg)
+    payload = _resolve_music_path(music_root, path)
+    if payload is None or not payload.is_file():
+        raise HTTPException(status_code=404, detail="No such music file.")
+    data, mime = await asyncio.to_thread(read_embedded_artwork, payload)
+    if not data:
+        raise HTTPException(status_code=404, detail="No embedded cover art found.")
+    return Response(content=data, media_type=mime or "image/jpeg")
+
+
+@router.get("/library/music")
+async def music_library_tree(request: Request, folder: str = "") -> dict[str, Any]:
+    """The Music Library at `folder`, mirroring the on-disk folder structure."""
+    cfg = request.app.state.cfg
+    music_root = _music_root(cfg)
+    relative = str(folder or "").replace("\\", "/").strip("/")
+    if relative:
+        target = _resolve_music_path(music_root, relative)
+        if target is None or not target.is_dir():
+            raise HTTPException(status_code=404, detail="No such music folder.")
+    rows = await asyncio.to_thread(_music_rows, cfg)
+    watches = await asyncio.to_thread(_music_watch_folders, cfg)
+    folders, songs = _music_tree(rows, relative, watches)
+    return {
+        "folder": relative,
+        "breadcrumb": _music_breadcrumb(relative),
+        "folders": folders,
+        "songs": songs,
+    }
 
 
 @router.get("/library")
