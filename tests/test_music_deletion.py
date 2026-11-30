@@ -194,6 +194,96 @@ def test_delete_song_keeps_a_shared_file(tmp_path: Path):
     db.close()
 
 
+def test_path_only_deletion_refuses_when_a_collection_lists_the_file(tmp_path: Path):
+    """A path alone must never turn every protector into the deletion target."""
+    config = cfg(tmp_path)
+    db = DB(tmp_path / "arr.db")
+    owner = collection(db, "Road Trip", ref="A")
+    other = collection(db, "Chill Mix", ref="B")
+    relative = "Shared/Artist - Song.mp3"
+    key = match_key("Artist", "Song")
+    payload = file_and_membership(config, db, owner, relative, key=key)
+    file_and_membership(config, db, other, relative, key=key, title="Song")
+
+    result = DeletionService(config, db).delete_song(relative, confirm=True)
+
+    assert result["deleted"] is False
+    assert result["trashed"] == [] and result["kept_shared"] == []
+    assert "watch_id" in result["reason"]
+    assert payload.is_file() and not trash_root(config).exists()
+    assert len(db.path_references(relative)) == 2
+    for watch_id in (owner, other):
+        row = db.find_music_watch_track(watch_id, match_key=key)
+        assert row is not None and row["deleted"] == 0
+    db.close()
+
+
+def test_path_only_with_a_match_key_also_refuses(tmp_path: Path):
+    """A match key is not collection-scoped, so it cannot name an owner either."""
+    config = cfg(tmp_path)
+    db = DB(tmp_path / "arr.db")
+    relative = "Shared/Artist - Song.mp3"
+    key = match_key("Artist", "Song")
+    for ref in ("A", "B"):
+        file_and_membership(config, db, collection(db, ref, ref=ref), relative, key=key)
+
+    result = DeletionService(config, db).delete_song(relative, match_key=key, confirm=True)
+
+    assert result["deleted"] is False and result["trashed"] == []
+    assert len(db.path_references(relative)) == 2
+    assert (music_root(config) / relative).is_file()
+    db.close()
+
+
+def test_manual_collection_protects_a_shared_file(tmp_path: Path):
+    config = cfg(tmp_path)
+    db = DB(tmp_path / "arr.db")
+    owner = collection(db, "Road Trip", ref="A")
+    protector = collection(db, "Saved For Later", ref="B", manual=True)
+    relative = "Shared/Artist - Song.mp3"
+    key = match_key("Artist", "Song")
+    payload = file_and_membership(config, db, owner, relative, key=key)
+    file_and_membership(config, db, protector, relative, key=key, title="Song")
+    protector_m3u = export(config, db, protector)
+
+    result = DeletionService(config, db).delete_song(
+        relative, watch_id=owner, match_key=key, confirm=True
+    )
+
+    assert result["deleted"] is True and result["kept_shared"] == [relative]
+    assert result["trashed"] == [] and payload.is_file()
+    assert int(db.music_watch(protector)["manual_only"]) == 1
+    assert len(db.music_watch_tracks(protector)) == 1
+    assert [int(r["watch_id"]) for r in db.path_references(relative)] == [protector]
+    assert any("Artist - Song" in e.path for e in read_playlist(protector_m3u))
+    db.close()
+
+
+def test_disabled_watch_protects_a_shared_file(tmp_path: Path):
+    config = cfg(tmp_path)
+    db = DB(tmp_path / "arr.db")
+    owner = collection(db, "Road Trip", ref="A")
+    protector = collection(db, "Frozen", ref="B", enabled=False)
+    relative = "Shared/Artist - Song.mp3"
+    key = match_key("Artist", "Song")
+    payload = file_and_membership(config, db, owner, relative, key=key)
+    file_and_membership(config, db, protector, relative, key=key, title="Song")
+    protector_m3u = export(config, db, protector)
+
+    result = DeletionService(config, db).delete_song(
+        relative, watch_id=owner, match_key=key, confirm=True
+    )
+
+    assert result["deleted"] is True and result["kept_shared"] == [relative]
+    assert result["trashed"] == [] and payload.is_file()
+    watch = db.music_watch(protector)
+    assert int(watch["enabled"]) == 0 and int(watch["manual_only"]) == 0
+    assert len(db.music_watch_tracks(protector)) == 1
+    assert [int(r["watch_id"]) for r in db.path_references(relative)] == [protector]
+    assert any("Artist - Song" in e.path for e in read_playlist(protector_m3u))
+    db.close()
+
+
 def test_deleting_from_a_disabled_watch_rewrites_its_playlist(tmp_path: Path):
     config = cfg(tmp_path)
     db = DB(tmp_path / "arr.db")
@@ -376,6 +466,31 @@ def test_a_path_outside_the_music_root_is_refused(tmp_path: Path):
 
     assert result["deleted"] is False and result["trashed"] == []
     assert victim.is_file() and not trash_root(config).exists()
+    db.close()
+
+
+def test_song_endpoint_refuses_path_only_for_a_listed_file(
+    tmp_path: Path, client: TestClient
+):
+    config = cfg(tmp_path)
+    db = _db(config)
+    relative = "Shared/Artist - Song.mp3"
+    key = match_key("Artist", "Song")
+    for ref, name in (("A", "Road Trip"), ("B", "Chill Mix")):
+        file_and_membership(
+            config, db, collection(db, name, ref=ref), relative, key=key
+        )
+    payload = music_root(config) / relative
+
+    response = client.post(
+        "/api/library/music/song/delete", json={"path": relative, "confirm": True}
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["deleted"] is False and result["trashed"] == []
+    assert "watch_id" in result["reason"]
+    assert payload.is_file() and len(db.path_references(relative)) == 2
     db.close()
 
 

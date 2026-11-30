@@ -174,9 +174,19 @@ class DeletionService:
         ``path_references`` answers the ownership question for every path,
         including manual one-shots and disabled real watches.  The target
         membership is excluded from that set: it is the one being deleted, not
-        a reason to protect the file.
+        a reason to protect the file.  A path with no membership row at all is
+        a loose library file and may be removed without an owner.
+
+        A listed path without a ``watch_id`` is refused.  A path alone cannot
+        say which collection's membership to forget, and treating every row as
+        the target would tombstone the very protectors this check exists to
+        honor.  ``match_key`` narrows a row inside one collection; on its own
+        it is not collection-scoped and is not enough either.
         """
         refs = self.db.path_references(relative)
+        if refs and watch_id is None:
+            self._note(result, "a collection owns this file: resend with its watch_id")
+            return False
         targets = [row for row in refs if self._is_target(row, watch_id, match_key)]
         if refs and not targets:
             self._note(result, "this collection does not list that path")
@@ -232,9 +242,10 @@ class DeletionService:
     ) -> dict[str, Any]:
         """Delete one Library song (a membership, a file, or both).
 
-        ``watch_id`` and ``match_key`` identify the membership being removed
-        when the song came from a collection; a loose file supplies neither and
-        is treated as library-managed, so it goes to recoverable trash.
+        ``watch_id`` (optionally narrowed by ``match_key``) identifies the
+        membership being removed and is required whenever a collection lists
+        the path.  A loose file with no membership row supplies neither and is
+        treated as library-managed, so it goes to recoverable trash.
         """
         result = _result()
         if not confirm:
