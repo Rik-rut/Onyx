@@ -16,7 +16,6 @@ folder is where a retired file waits long enough to be recovered.
 
 from __future__ import annotations
 
-import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -36,6 +35,7 @@ from .errors import MusicSourceError
 from .export import write_playlist
 from .fetcher import Fetcher
 from .sources import MusicSources, parse_link
+from .trash import move_to_trash
 
 __all__ = ["SweepReport", "WatchService", "match_key"]
 
@@ -618,29 +618,12 @@ class WatchService:
             return str(path)
 
     def _to_trash(self, source: Path) -> Path:
-        """Move a retired file and its lyric sidecar into the same trash shape.
+        """Retire a file via :func:`~arr.music.trash.move_to_trash`.
 
-        Only files under the music root are ours to retire: a stored absolute
-        path outside it is left exactly where it is.  The ``.lrc`` companion
-        moves with the audio, so a retired track never leaves an orphaned
-        lyric file behind in the folder the media server scans.
+        Kept as a thin wrapper so a sweep's prune keeps its existing entry
+        point while every other deletion path shares the same trash behavior.
         """
-        try:
-            relative = source.relative_to(self.music_root)
-        except ValueError:
-            return source  # outside the scanned root: never move it
-        target = self.trash_root / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(target))
-        sidecar = source.with_suffix(".lrc")
-        if sidecar.is_file():
-            # Same relative location in the trash; the sidecar keeps the
-            # audio's stem, so a later restore still pairs them.
-            shutil.move(str(sidecar), str(target.with_suffix(".lrc")))
-        # The emptied album folder goes with it, and the music root itself
-        # never does: prune_empty_dirs is audio-aware and boundary-aware.
-        prune_empty_dirs(source.parent, stop_at=self.music_root)
-        return target
+        return move_to_trash(self.cfg, source, self.music_root)
 
     def write_playlist(self, watch_id: int) -> Path | None:
         """Rewrite a collection's exported file from its stored track rows.

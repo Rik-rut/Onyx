@@ -23,7 +23,7 @@ from arr.config.settings import DEFAULTS, Config
 from arr.core.models import MusicTrack
 from arr.music import tagging
 from arr.music.errors import DependencyUnavailable, TrackUnavailable
-from arr.music.tagging import Tagger, fetch_artwork
+from arr.music.tagging import Tagger, fetch_artwork, read_embedded_artwork
 
 
 def cfg(**over) -> Config:
@@ -399,3 +399,79 @@ def test_unsupported_container_is_a_track_error(tmp_path: Path):
     with pytest.raises(TrackUnavailable) as raised:
         Tagger(cfg()).tag(path, track())
     assert "tagging path" in str(raised.value)
+
+
+# ---------------------------------------------------------------------------
+# 2.3 reading a picture back out of a tagged file
+
+
+class CoverMP4(dict):
+    """An MP4 tag stand-in; a real MP4 object exposes `tags` as its dict."""
+
+    def __init__(self, path: Path, cover: MP4Cover) -> None:
+        super().__init__(covr=[cover])
+        self.path = path
+        self.tags = self
+
+
+def test_read_embedded_artwork_returns_png_bytes_and_mime_from_id3(tmp_path: Path):
+    path = tiny_mp3(tmp_path / "song.mp3")
+    Tagger(cfg()).tag(path, track(), artwork=png_bytes(), artwork_mime="image/png")
+    assert read_embedded_artwork(path) == (png_bytes(), "image/png")
+
+
+def test_read_embedded_artwork_returns_nothing_for_an_untagged_file(tmp_path: Path):
+    path = tiny_mp3(tmp_path / "song.mp3")
+    assert read_embedded_artwork(path) == (b"", "")
+
+
+def test_read_embedded_artwork_reads_a_flac_picture_block(tmp_path: Path):
+    path = tiny_flac(tmp_path / "song.flac")
+    Tagger(cfg()).tag(path, track(), artwork=jpeg_bytes(), artwork_mime="image/jpeg")
+    assert read_embedded_artwork(path) == (jpeg_bytes(), "image/jpeg")
+
+
+def test_read_embedded_artwork_reads_an_ogg_opus_picture_block(tmp_path: Path):
+    path = tiny_opus(tmp_path / "song.opus")
+    Tagger(cfg()).tag(path, track(), artwork=png_bytes(), artwork_mime="image/png")
+    assert read_embedded_artwork(path) == (png_bytes(), "image/png")
+
+
+def test_read_embedded_artwork_reads_an_ogg_vorbis_picture_block(tmp_path: Path):
+    path = tiny_vorbis(tmp_path / "song.ogg")
+    Tagger(cfg()).tag(path, track(), artwork=jpeg_bytes(), artwork_mime="image/jpeg")
+    assert read_embedded_artwork(path) == (jpeg_bytes(), "image/jpeg")
+
+
+def test_read_embedded_artwork_reads_an_mp4_cover_atom(tmp_path: Path, monkeypatch):
+    path = tiny_mp3(tmp_path / "song.m4a")
+    cover = MP4Cover(png_bytes(), imageformat=MP4Cover.FORMAT_PNG)
+    created: list[CoverMP4] = []
+
+    def open_mp4(path_arg: Path) -> CoverMP4:
+        tag = CoverMP4(path_arg, cover)
+        created.append(tag)
+        return tag
+
+    monkeypatch.setattr(tagging, "MP4", open_mp4)
+    assert read_embedded_artwork(path) == (png_bytes(), "image/png")
+    assert created and created[0].path == path
+
+
+def test_read_embedded_artwork_trusts_the_bytes_over_a_mislabelled_atom(
+    tmp_path: Path, monkeypatch
+):
+    path = tiny_mp3(tmp_path / "song.m4a")
+    cover = MP4Cover(png_bytes())  # default imageformat claims JPEG
+    monkeypatch.setattr(tagging, "MP4", lambda p: CoverMP4(p, cover))
+    assert read_embedded_artwork(path) == (png_bytes(), "image/png")
+
+
+def test_read_embedded_artwork_of_a_missing_file_is_empty(tmp_path: Path):
+    assert read_embedded_artwork(tmp_path / "missing.mp3") == (b"", "")
+
+
+def test_read_embedded_artwork_of_an_unsupported_container_is_empty(tmp_path: Path):
+    path = tmp_path / "song.xyz"
+    path.write_bytes(b"unknown bytes")
+    assert read_embedded_artwork(path) == (b"", "")

@@ -34,7 +34,7 @@ from ..core.models import MusicTrack
 from ..importer.layout import require_ffmpeg
 from .errors import DependencyUnavailable, TrackUnavailable
 
-__all__ = ["Tagger", "fetch_artwork"]
+__all__ = ["Tagger", "fetch_artwork", "read_embedded_artwork"]
 
 Runner = Callable[[Sequence[str]], tuple[int, bytes, bytes]]
 
@@ -98,6 +98,67 @@ def fetch_artwork(url: str, cfg: Config, *, client: Any | None = None) -> tuple[
     if mime not in RECOGNIZED_MIMES or not _sniff_image(data):
         return b"", ""
     return data, mime
+
+
+def _picture_result(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Return an embedded picture with a MIME that matches its actual bytes."""
+    payload = bytes(data)
+    if not payload:
+        return b"", ""
+    sniffed = _sniff_image(payload)
+    if sniffed:
+        return payload, "image/jpeg" if sniffed == "jpg" else f"image/{sniffed}"
+    declared = str(mime or "").split(";", 1)[0].strip().lower()
+    return (payload, declared) if declared in RECOGNIZED_MIMES else (b"", "")
+
+
+def read_embedded_artwork(path: Path) -> tuple[bytes, str]:
+    """Read the picture tagged into an audio file, or ``(b"", "")``.
+
+    This is the read side of :meth:`Tagger._embed_picture`: the same four
+    containers the tagger writes are understood here — ID3/APIC for MP3, FLAC
+    picture blocks, MP4's ``covr`` atom, and the base64 picture block carried
+    by Ogg Opus/Vorbis.  A missing, unreadable or untagged file is simply "no
+    artwork", never an error for the Library trying to show a cover.
+    """
+    target = Path(path)
+    suffix = target.suffix.lower()
+    try:
+        if suffix == ".mp3":
+            for apic in ID3(target).getall("APIC"):
+                return _picture_result(apic.data, apic.mime)
+        elif suffix in {".m4a", ".mp4", ".m4b"}:
+            covers = (MP4(target).tags or {}).get("covr", [])
+            for cover in covers:
+                fmt = getattr(cover, "imageformat", None)
+                if fmt == MP4Cover.FORMAT_PNG:
+                    mime = "image/png"
+                elif fmt == MP4Cover.FORMAT_JPEG:
+                    mime = "image/jpeg"
+                else:
+                    mime = ""
+                return _picture_result(bytes(cover), mime)
+        elif suffix == ".flac":
+            for picture in FLAC(target).pictures:
+                return _picture_result(picture.data, picture.mime)
+        elif suffix in {".opus", ".ogg", ".oga"}:
+            # Opus and Vorbis keep the same picture block in a text field; a
+            # .ogg may hold either codec, so try both before giving up.
+            readers = (OggOpus,) if suffix == ".opus" else (OggOpus, OggVorbis)
+            for reader in readers:
+                try:
+                    audio = reader(target)
+                except Exception:
+                    continue
+                for block in (audio.tags or {}).get("metadata_block_picture", []):
+                    try:
+                        picture = Picture(base64.b64decode(block))
+                    except Exception:
+                        continue
+                    return _picture_result(picture.data, picture.mime)
+    except Exception:
+        return b"", ""
+    return b"", ""
 
 
 class Tagger:
