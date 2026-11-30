@@ -271,6 +271,25 @@ def _resolve_music_path(music_root: Path, relative: str) -> Path | None:
     return target if _inside(target, music_root) else None
 
 
+def _added_at(recorded: object, payload: Path) -> float:
+    """When a track was added: the recorded membership time, else file mtime.
+
+    A watch track carries ``created_at`` in epoch seconds.  A loose file has no
+    membership row at all, so its own modification time is the only honest
+    answer; a missing file reports 0 rather than guessing.
+    """
+    try:
+        value = float(recorded or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if value > 0:
+        return value
+    try:
+        return payload.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _row_cover(music_root: Path, relative: str, fallback: str) -> str:
     """Embedded picture first, then the recorded source URL, then nothing."""
     payload = _resolve_music_path(music_root, relative)
@@ -348,6 +367,7 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
                             "source": str(watch.get("source") or ""),
                             "source_id": str(track.get("source_id") or ""),
                             "duration_ms": int(track.get("duration_ms") or 0),
+                            "added_at": _added_at(track.get("created_at"), payload),
                             "media_type": "music",
                             # Music never touches the daemon, so it can never be
                             # seeding: the Library's Seeding filter excludes it
@@ -395,6 +415,7 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
                         "source": "",
                         "source_id": "",
                         "duration_ms": 0,
+                        "added_at": _added_at(0, file),
                         "media_type": "music",
                         "seeding": False,
                         "poster": "",
@@ -479,6 +500,9 @@ def _music_tree(
                 "cover": _folder_cover(members, watch),
                 "song_count": len(members),
                 "kind": str(watch.get("kind") or "playlist") if watch else "folder",
+                # The collection that owns this folder, never guessed from a
+                # member song: another watch may file a song into it too.
+                "watch_id": int(watch["id"]) if watch else 0,
             }
         )
     folders.sort(key=lambda folder: folder["name"].casefold())

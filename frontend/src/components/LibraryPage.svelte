@@ -234,7 +234,15 @@
 
   function onSearchInput(event: Event): void {
     const input = event.currentTarget as HTMLInputElement;
-    navigate(pathFor('library', { q: input.value }));
+    const params: Record<string, string> = { q: input.value };
+    if (pageState.filter === 'music') {
+      // The Music tree reads `q` from the address too, so keep the collection
+      // and the open folder alongside it instead of dropping back to All.
+      params.kind = 'music';
+      const openFolder = route()?.params?.folder;
+      if (openFolder) params.folder = openFolder;
+    }
+    navigate(pathFor('library', params));
   }
 
   function preventLinkDefault(event: MouseEvent): void {

@@ -18,9 +18,9 @@
 
   const state = $state({ brokenCover: false, deleting: false });
   const name = $derived(folder?.name || payload.breadcrumb.at(-1)?.name || 'Music');
-  // The tree tile carries no watch id, so the collection's own track rows are
-  // the source of it: a watch files every track of a collection into its folder.
-  const watchId = $derived(payload.songs.find((song) => song.watch_id > 0)?.watch_id ?? 0);
+  // The folder names its own collection. Never infer it from a song: another
+  // watch can file a track into this folder, which would delete the wrong one.
+  const watchId = $derived(folder?.watch_id ?? 0);
   // Only a folder that the tree identifies as a collection may be deleted as
   // one: a plain directory that happens to hold watched songs is not a watch.
   const canDeleteCollection = $derived(watchId > 0 && folder !== null && folder.kind !== 'folder');

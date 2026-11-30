@@ -47,6 +47,7 @@ const folderRow = {
   cover: '/api/library/music/cover?path=Late%20Night%2F01%20-%20Woken.m4a',
   song_count: 2,
   kind: 'playlist',
+  watch_id: 7,
 };
 const collectedSong = {
   name: 'Aurora - Singles',
@@ -68,6 +69,7 @@ const collectedSong = {
   source: 'deezer',
   source_id: 'T1',
   duration_ms: 210_000,
+  added_at: 1_700_000_000,
 };
 const secondSong = {
   ...collectedSong,
@@ -516,6 +518,8 @@ test('opening a folder shows the ordered playlist row table with per-row art', a
   expect(songRows(container)[0].querySelector('[data-testid="music-song-number"]').textContent).toBe('1');
   expect(songRows(container)[0].querySelector('[data-testid="music-song-title"]').textContent).toContain('Aurora');
   expect(songRows(container)[0].querySelector('[data-testid="music-song-album"]').textContent).toBe('Singles');
+  expect(songRows(container)[0].querySelector('[data-testid="music-song-added"]').textContent.trim())
+    .toBe(new Date(1_700_000_000 * 1000).toLocaleDateString());
   expect(songRows(container)[0].querySelector('[data-testid="music-song-cover"]').getAttribute('src'))
     .toBe(folderRow.cover);
   // A row without a cover gets its own initials, never another song's artwork.
@@ -692,6 +696,92 @@ test('a saved folder deep link opens the row list and the plain address releases
   flushSync();
   await settle(() => musicFolders(container).length === 1, 24);
   expect(musicFolders(container).map((folder) => folder.getAttribute('data-name'))).toEqual(['Late Night']);
+
+  globalThis.fetch = realFetch;
+});
+
+test('collection deletion uses the folder watch id, not a song from another watch', async () => {
+  resetMusicFixtures();
+  treeOverride = {
+    folder: 'Late Night',
+    breadcrumb: [
+      { name: 'Music', path: '' },
+      { name: 'Late Night', path: 'Late Night' },
+    ],
+    folders: [{ ...folderRow, watch_id: 42 }],
+    songs: [
+      { ...collectedSong, watch_id: 9 },
+      { ...secondSong, watch_id: 9 },
+    ] as MusicLibraryPayload['songs'],
+  };
+  navigate('/library?kind=music&folder=Late%20Night');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => songRows(rendered.container).length === 2, 24);
+  const container = rendered.container;
+
+  container.querySelector('[data-testid="music-collection-delete"]').click();
+  flushSync();
+  answerConfirmation(true);
+  await settle(() => calls.includes('/api/library/music/collection/delete'), 24);
+  expect(bodies[calls.indexOf('/api/library/music/collection/delete')]).toEqual({
+    watch_id: 42,
+    confirm: true,
+  });
+
+  globalThis.fetch = realFetch;
+});
+
+test('a stale folder cover falls back to that folder’s initials', async () => {
+  resetMusicFixtures();
+  treeOverride = {
+    ...treePayload(),
+    folders: [{ ...folderRow, cover: 'https://stale.example/missing.jpg' }],
+  };
+  navigate('/library?kind=music');
+  calls = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+
+  expect(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover"]')).toBeTruthy();
+  await fireEvent.error(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover"]'));
+  flushSync();
+  expect(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover"]')).toBeNull();
+  expect(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover-fallback"]').textContent).toBe('LN');
+
+  globalThis.fetch = realFetch;
+});
+
+test('the search box filters the Music tree and keeps its router state', async () => {
+  resetMusicFixtures();
+  navigate('/library?kind=music');
+  calls = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+  const input = container.querySelector('[data-testid="library-search-input"]') as HTMLInputElement;
+
+  fireEvent.input(input, { target: { value: 'late' } });
+  flushSync();
+  await flush();
+  expect(route()?.params?.q).toBe('late');
+  expect(route()?.params?.kind).toBe('music');
+  expect(musicFolders(container).map((folder) => folder.getAttribute('data-name'))).toEqual(['Late Night']);
+  expect(songRows(container)).toEqual([]);
+
+  fireEvent.input(input, { target: { value: 'aurora' } });
+  flushSync();
+  await flush();
+  expect(musicFolders(container)).toEqual([]);
+  expect(songRows(container).map((row) => row.getAttribute('data-title'))).toEqual(['Unfiled']);
+
+  fireEvent.input(input, { target: { value: '' } });
+  flushSync();
+  await flush();
+  expect(musicFolders(container).length).toBe(1);
+  expect(songRows(container).map((row) => row.getAttribute('data-title'))).toEqual(['Unfiled']);
 
   globalThis.fetch = realFetch;
 });

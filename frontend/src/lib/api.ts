@@ -310,6 +310,9 @@ export interface LibraryMusic {
   source: string;
   source_id: string;
   duration_ms?: number;
+  /** Epoch seconds: the watch-track created_at, or file mtime for a loose
+   * file. Optional so a cached SPA reading an older backend shows no date. */
+  added_at?: number | null;
 }
 
 export interface LibraryPayload {
@@ -332,6 +335,8 @@ export interface MusicLibraryFolder {
   cover: string;
   song_count: number;
   kind: string;
+  /** The collection that owns this folder; 0 for a plain directory. */
+  watch_id?: number;
 }
 
 /** A single folder's contents from GET /api/library/music, breadcrumb first. */

@@ -59,7 +59,7 @@ def add_track(
     artist: str = "Aurora",
     album: str = "",
     title: str = "Woken",
-) -> None:
+) -> int:
     """A collection (a watch or a manual one-shot) with one filed track."""
     payload = music_root(cfg) / relative
     payload.parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +89,7 @@ def add_track(
         cover=track_cover,
     )
     db.close()
+    return watch_id
 
 
 def write_loose(cfg: Config, relative: str) -> Path:
@@ -166,7 +167,9 @@ def test_root_tree_groups_playlists_and_loose_songs(
     client: TestClient, test_cfg: Config
 ) -> None:
     """The root lists one group per top-level folder plus root-level songs."""
-    add_track(test_cfg, relative="Road Trip/Aurora - Woken.m4a", watch_name="Road Trip")
+    road_watch = add_track(
+        test_cfg, relative="Road Trip/Aurora - Woken.m4a", watch_name="Road Trip"
+    )
     add_track(test_cfg, relative="Chill Mix/Bjork - Human.m4a", watch_name="Chill Mix")
     write_loose(test_cfg, "Stray.mp3")
 
@@ -179,6 +182,7 @@ def test_root_tree_groups_playlists_and_loose_songs(
     assert road["song_count"] == 1
     assert road["kind"] == "playlist"
     assert road["cover"] == "https://src.example/cover.jpg"
+    assert road["watch_id"] == road_watch
     assert [s["path"] for s in data["songs"]] == ["Stray.mp3"]
 
 
@@ -199,9 +203,59 @@ def test_folder_drilldown_returns_nested_folders(
     assert [f["name"] for f in data["folders"]] == ["Deep", "Singles"]
     assert [f["song_count"] for f in data["folders"]] == [1, 1]
     assert all(f["kind"] == "folder" for f in data["folders"])
+    assert all(f["watch_id"] == 0 for f in data["folders"])
     assert [s["path"] for s in data["songs"]] == ["Aurora/Stray.mp3"]
 
     nested = client.get("/api/library/music", params={"folder": "Aurora/Singles"}).json()
     assert nested["breadcrumb"][-1] == {"name": "Singles", "path": "Aurora/Singles"}
     assert nested["folders"] == []
     assert [s["path"] for s in nested["songs"]] == ["Aurora/Singles/01 - Woken.webm"]
+
+
+def test_added_at_comes_from_the_watch_track_or_the_file_mtime(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """The Added column is backed by real timestamps, not an empty placeholder."""
+    watched = "Road Trip/Aurora - Woken.m4a"
+    watch_id = add_track(test_cfg, relative=watched, watch_name="Road Trip")
+    db = pipeline._db(test_cfg)
+    db._conn.execute(
+        "UPDATE music_watch_tracks SET created_at=? WHERE watch_id=?",
+        (1_700_000_000.0, watch_id),
+    )
+    db._conn.commit()
+    db.close()
+
+    loose_path = "Stray.mp3"
+    loose = write_loose(test_cfg, loose_path)
+    mtime = loose.stat().st_mtime
+
+    rows = client.get("/api/library").json()["music"]
+    assert next(row for row in rows if row["path"] == watched)["added_at"] == 1_700_000_000.0
+    assert next(row for row in rows if row["path"] == loose_path)["added_at"] == mtime
+
+    tree = client.get("/api/library/music").json()
+    assert tree["songs"][0]["added_at"] == mtime
+    folder = client.get("/api/library/music", params={"folder": "Road Trip"}).json()
+    assert folder["songs"][0]["added_at"] == 1_700_000_000.0
+
+
+def test_folder_tiles_carry_the_real_watch_id(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """A folder identifies the collection it is for, so a delete targets it
+    rather than whichever track happened to be listed first."""
+    road_watch = add_track(
+        test_cfg, relative="Road Trip/Aurora - Woken.m4a", watch_name="Road Trip"
+    )
+    add_track(test_cfg, relative="Chill Mix/Bjork - Human.m4a", watch_name="Chill Mix")
+    write_loose(test_cfg, "Aurora/Stray.mp3")
+
+    data = client.get("/api/library/music").json()
+    folders = {folder["name"]: folder for folder in data["folders"]}
+    assert folders["Road Trip"]["watch_id"] == road_watch
+    assert folders["Chill Mix"]["watch_id"] != road_watch
+    assert folders["Aurora"]["watch_id"] == 0
+
+    drilldown = client.get("/api/library/music", params={"folder": "Chill Mix"}).json()
+    assert drilldown["songs"][0]["watch_id"] == folders["Chill Mix"]["watch_id"]

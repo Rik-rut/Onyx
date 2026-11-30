@@ -30,22 +30,45 @@
   );
   const loading = $derived(musicTreeLoading());
   const error = $derived(musicTreeError());
-  const view = $state({ notice: '' });
+  const view = $state({ notice: '', brokenFolders: {} as Record<string, boolean> });
+
+  // The Library's search box writes `q` to the address; the tree reads it from
+  // there, so filtering is shared with every other router state and survives
+  // reload and Back/Forward.
+  const query = $derived((route()?.params?.q ?? '').trim().toLowerCase());
+  const visible: MusicLibraryPayload | null = $derived(
+    !payload || !query
+      ? payload
+      : {
+          ...payload,
+          folders: payload.folders.filter((item) => item.name.toLowerCase().includes(query)),
+          songs: payload.songs.filter((song) =>
+            [song.title, song.artist, song.album, song.name, song.watch_name].some((value) =>
+              (value || '').toLowerCase().includes(query),
+            ),
+          ),
+        },
+  );
 
   // A deep link opens a folder without first visiting its parent, so the tile
   // is not in this payload. Reconstruct the header from the folder's own rows
-  // and breadcrumb rather than depending on a click that never happened.
-  const currentFolder: MusicLibraryFolder | null = $derived(
-    !payload || !payload.folder
-      ? null
-      : (payload.folders.find((item) => item.path === payload.folder) ?? {
-          name: payload.breadcrumb.at(-1)?.name ?? payload.folder.split('/').at(-1) ?? payload.folder,
-          path: payload.folder,
-          cover: payload.songs.find((song) => song.cover)?.cover ?? '',
-          song_count: payload.songs.length,
-          kind: payload.songs.some((song) => song.watch_id > 0) ? 'playlist' : 'folder',
-        }),
-  );
+  // and breadcrumb rather than depending on a click that never happened. Where
+  // songs name more than one watch, no single collection can be claimed.
+  const currentFolder: MusicLibraryFolder | null = $derived.by(() => {
+    if (!payload || !payload.folder) return null;
+    const tile = payload.folders.find((item) => item.path === payload.folder);
+    if (tile) return tile;
+    const watchIds = [...new Set(payload.songs.map((song) => song.watch_id).filter((id) => id > 0))];
+    const watchId = watchIds.length === 1 ? watchIds[0] : 0;
+    return {
+      name: payload.breadcrumb.at(-1)?.name ?? payload.folder.split('/').at(-1) ?? payload.folder,
+      path: payload.folder,
+      cover: payload.songs.find((song) => song.cover)?.cover ?? '',
+      song_count: payload.songs.length,
+      kind: watchId > 0 ? 'playlist' : 'folder',
+      watch_id: watchId,
+    };
+  });
 
   $effect(() => {
     const target = folder;
@@ -119,12 +142,12 @@
     <p class="text-xs text-indigo-300" role="status" data-testid="music-tree-loading">Reading music folders…</p>
   {/if}
 
-  {#if payload}
+  {#if visible}
     <nav class="flex flex-wrap items-center gap-1.5" aria-label="Music folders" data-testid="music-breadcrumb">
-      {#each payload.breadcrumb as crumb, i (crumb.path)}
+      {#each visible.breadcrumb as crumb, i (crumb.path)}
         {#if i > 0}<span class="text-slate-600" aria-hidden="true">/</span>{/if}
         <button
-          class="rounded-lg px-2 py-1 text-xs font-semibold transition-colors cursor-pointer {i === payload.breadcrumb.length - 1
+          class="rounded-lg px-2 py-1 text-xs font-semibold transition-colors cursor-pointer {i === visible.breadcrumb.length - 1
             ? 'bg-indigo-600/20 text-indigo-200'
             : 'text-slate-400 hover:text-white'}"
           type="button"
@@ -134,12 +157,12 @@
       {/each}
     </nav>
 
-    {#if payload.folders.length > 0}
+    {#if visible.folders.length > 0}
       <div
         class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 sm:gap-5"
         data-testid="music-folder-grid"
       >
-        {#each payload.folders as item (item.path)}
+        {#each visible.folders as item (item.path)}
           <button
             class="group rounded-2xl overflow-hidden bg-onyx-surface border border-onyx-border/80 flex flex-col text-left shadow-md shadow-black/40 transition-colors hover:border-indigo-500/80 cursor-pointer"
             type="button"
@@ -149,13 +172,14 @@
             onclick={() => goToFolder(item.path)}
           >
             <div class="relative w-full aspect-square bg-onyx-raised overflow-hidden">
-              {#if item.cover}
+              {#if item.cover && !view.brokenFolders[item.path]}
                 <img
                   class="w-full h-full object-cover poster-zoom"
                   data-testid="music-folder-cover"
                   src={item.cover}
                   alt={`Cover for ${item.name}`}
                   loading="lazy"
+                  onerror={() => (view.brokenFolders = { ...view.brokenFolders, [item.path]: true })}
                 />
               {:else}
                 <div
@@ -182,7 +206,7 @@
     {/if}
 
     <MusicPlaylistDetail
-      payload={payload}
+      payload={visible}
       folder={currentFolder}
       onDeleted={songDeleted}
       onCollectionDeleted={collectionDeleted}

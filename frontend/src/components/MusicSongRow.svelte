@@ -26,18 +26,13 @@
   const hasCover = $derived(Boolean(song.cover) && !state.brokenCover);
   const duration = $derived(durationLabel(song.duration_ms ?? 0));
 
-  // Older tree payloads carry no added-at field; the column stays honestly
-  // empty rather than claiming a date the backend never supplied.
-  type DatedTrack = LibraryMusic & {
-    created_at?: string | number | null;
-    added_at?: string | number | null;
-  };
-  const dated = $derived(song as DatedTrack);
-  const added = $derived(formatAdded(dated.added_at ?? dated.created_at));
+  // An older tree payload has no added_at; the column stays honestly empty
+  // rather than claiming a date the backend never supplied.
+  const added = $derived(formatAdded(song.added_at));
 
-  function formatAdded(value: string | number | null | undefined): string {
-    if (value === null || value === undefined || value === '') return '—';
-    const stamp = new Date(typeof value === 'number' ? (value < 1e11 ? value * 1000 : value) : value);
+  function formatAdded(value: number | null | undefined): string {
+    if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return '—';
+    const stamp = new Date(value < 1e11 ? value * 1000 : value);
     return Number.isNaN(stamp.getTime()) ? '—' : stamp.toLocaleDateString();
   }
 
