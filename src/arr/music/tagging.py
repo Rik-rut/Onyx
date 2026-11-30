@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from mutagen.flac import FLAC, Picture
@@ -128,7 +128,7 @@ def read_embedded_artwork(path: Path) -> tuple[bytes, str]:
             for apic in ID3(target).getall("APIC"):
                 return _picture_result(apic.data, apic.mime)
         elif suffix in {".m4a", ".mp4", ".m4b"}:
-            covers = (MP4(target).tags or {}).get("covr", [])
+            covers = cast("dict[str, Any]", MP4(target).tags or {}).get("covr", [])
             for cover in covers:
                 fmt = getattr(cover, "imageformat", None)
                 if fmt == MP4Cover.FORMAT_PNG:
@@ -150,7 +150,9 @@ def read_embedded_artwork(path: Path) -> tuple[bytes, str]:
                     audio = reader(target)
                 except Exception:
                     continue
-                for block in (audio.tags or {}).get("metadata_block_picture", []):
+                for block in cast("dict[str, Any]", audio.tags or {}).get(
+                    "metadata_block_picture", []
+                ):
                     try:
                         picture = Picture(base64.b64decode(block))
                     except Exception:

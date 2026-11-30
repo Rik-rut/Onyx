@@ -30,7 +30,12 @@
   );
   const loading = $derived(musicTreeLoading());
   const error = $derived(musicTreeError());
-  const view = $state({ notice: '', brokenFolders: {} as Record<string, boolean> });
+  type DeletionTone = 'info' | 'success' | 'error';
+  const view = $state({
+    notice: '',
+    noticeTone: 'success' as DeletionTone,
+    brokenFolders: {} as Record<string, boolean>,
+  });
 
   // The Library's search box writes `q` to the address; the tree reads it from
   // there, so filtering is shared with every other router state and survives
@@ -92,11 +97,18 @@
 
   function report(result: MusicDeletionPayload): void {
     const message = noticeOf(result);
+    // deleted: false is a refusal: the file stayed put and the collection still
+    // lists it. Never paint that as a success, even when no kept/left bucket is
+    // populated to downgrade it to an informational toast.
+    const tone: DeletionTone =
+      result.deleted === false
+        ? 'error'
+        : result.kept_shared.length || result.left_on_disk.length
+          ? 'info'
+          : 'success';
     view.notice = message;
-    pushToast({
-      message,
-      kind: result.kept_shared.length || result.left_on_disk.length ? 'info' : 'success',
-    });
+    view.noticeTone = tone;
+    pushToast({ message, kind: tone });
   }
 
   function songDeleted(result: MusicDeletionPayload): void {
@@ -126,9 +138,12 @@
 <section class="flex flex-col gap-5" data-testid="music-library-tree" data-folder={folder}>
   {#if view.notice}
     <p
-      class="rounded-xl px-4 py-3 bg-emerald-950/40 border border-emerald-700/50 text-emerald-200 text-xs"
+      class="rounded-xl px-4 py-3 text-xs {view.noticeTone === 'error'
+        ? 'bg-rose-950/40 border border-rose-800/50 text-rose-300'
+        : 'bg-emerald-950/40 border border-emerald-700/50 text-emerald-200'}"
       role="status"
       data-testid="music-deletion-notice"
+      data-tone={view.noticeTone}
     >{view.notice}</p>
   {/if}
   {#if error}

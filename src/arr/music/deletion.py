@@ -169,7 +169,7 @@ class DeletionService:
         result: dict[str, Any],
         rewrite: bool = True,
     ) -> bool:
-        """Forget the target membership, then decide whether bytes may move.
+        """Check whether bytes may move, then forget the target membership.
 
         ``path_references`` answers the ownership question for every path,
         including manual one-shots and disabled real watches.  The target
@@ -192,6 +192,33 @@ class DeletionService:
             self._note(result, "this collection does not list that path")
             return False
 
+        others = [row for row in refs if not self._is_target(row, watch_id, match_key)]
+        shared = bool(others)
+        adopted = bool(refs and not any(int(row["downloaded"]) for row in targets))
+
+        # Every step that can refuse the move happens before the membership is
+        # forgotten: a failed move must never leave the collection listing no
+        # song while the audio is still on disk. Shared and adopted files are
+        # explicitly never moved, but still forget the membership below.
+        destination = None
+        if not shared and not adopted:
+            source = self._absolute(relative)
+            if source.exists() and not source.is_file():
+                self._note(result, "that path is not a music file")
+                return False
+            if not source.is_file():
+                self._note(result, "the file was already missing")
+            else:
+                try:
+                    moved = move_to_trash(self.cfg, source, self.music_root)
+                except OSError as exc:
+                    self._note(result, f"could not move the file to trash: {exc}")
+                    return False
+                if Path(moved) == source:
+                    self._note(result, "refused: the file is outside the music root")
+                    return False
+                destination = moved
+
         for row in targets:
             self.db.mark_music_watch_track_deleted(
                 int(row["watch_id"]), str(row["match_key"])
@@ -199,34 +226,15 @@ class DeletionService:
         if rewrite:
             self._rewrite_exports([int(row["watch_id"]) for row in targets])
 
-        others = [row for row in refs if not self._is_target(row, watch_id, match_key)]
-        if others:
+        if shared:
             result["kept_shared"].append(relative)
             self._note(result, "kept: another collection still lists this file")
-            return True
-
-        if refs and not any(int(row["downloaded"]) for row in targets):
+        elif adopted:
             result["left_on_disk"].append(relative)
             self._note(result, "left on disk: Onyx did not download this file")
-            return True
-
-        source = self._absolute(relative)
-        if source.exists() and not source.is_file():
-            self._note(result, "that path is not a music file")
-            return False
-        if not source.is_file():
-            self._note(result, "the file was already missing")
-            return True
-        try:
-            destination = move_to_trash(self.cfg, source, self.music_root)
-        except OSError as exc:
-            self._note(result, f"could not move the file to trash: {exc}")
-            return False
-        if Path(destination) == source:
-            self._note(result, "refused: the file is outside the music root")
-            return False
-        result["trashed"].append(self._trashed_relative(destination))
-        self._note(result, "moved to recoverable trash")
+        elif destination is not None:
+            result["trashed"].append(self._trashed_relative(destination))
+            self._note(result, "moved to recoverable trash")
         return True
 
     # ------------------------------------------------------------------

@@ -5,7 +5,7 @@ import LibraryPage from '../src/components/LibraryPage.svelte';
 import { currentPath, navigate, route } from '../src/lib/router.svelte';
 import { formatBytes, libraryBadgeLabel } from '../src/lib/api';
 import type { MusicDeletionPayload, MusicLibraryPayload } from '../src/lib/api';
-import { answerConfirmation, confirmation } from '../src/lib/stores/ui.svelte';
+import { answerConfirmation, clearToasts, confirmation, toasts } from '../src/lib/stores/ui.svelte';
 import { invalidate, invalidateMusicTree, isCached, libraryCount, seededTitles } from '../src/lib/stores/library.svelte';
 
 declare const globalThis: {
@@ -531,6 +531,7 @@ test('opening a folder shows the ordered playlist row table with per-row art', a
 
 test('row deletion confirms first, sends watch_id, and refreshes the tree', async () => {
   resetMusicFixtures();
+  clearToasts();
   navigate('/library?kind=music');
   calls = [];
   bodies = [];
@@ -560,14 +561,18 @@ test('row deletion confirms first, sends watch_id, and refreshes the tree', asyn
     confirm: true,
   });
   await settle(() => treeReads() > beforeReads, 24);
+  expect(toasts().at(-1)?.kind).toBe('success');
 
   globalThis.fetch = realFetch;
 });
 
 test('a shared-file deletion shows a kept-shared notice rather than claiming removal', async () => {
   resetMusicFixtures();
+  clearToasts();
   deletionResult = {
-    deleted: false,
+    // The backend reports a kept shared file as a completed deletion of the
+    // membership; only a real refusal sets deleted: false.
+    deleted: true,
     trashed: [],
     kept_shared: ['Late Night/01 - Woken.m4a'],
     left_on_disk: [],
@@ -589,6 +594,41 @@ test('a shared-file deletion shows a kept-shared notice rather than claiming rem
   expect(notice).toContain('Kept in another collection');
   expect(notice).toContain('Late Night/01 - Woken.m4a');
   expect(notice).not.toContain('Moved to trash');
+  expect(container.querySelector('[data-testid="music-deletion-notice"]').getAttribute('data-tone'))
+    .toBe('info');
+  expect(toasts().at(-1)?.kind).toBe('info');
+
+  globalThis.fetch = realFetch;
+});
+
+test('a refused deletion is shown as a failure, not a green success', async () => {
+  resetMusicFixtures();
+  clearToasts();
+  deletionResult = {
+    deleted: false,
+    trashed: [],
+    kept_shared: [],
+    left_on_disk: [],
+    reason: 'a collection owns this file: resend with its watch_id',
+  };
+  navigate('/library?kind=music');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+  await openLateNight(container);
+
+  songRows(container)[0].querySelector('[data-testid="music-song-delete"]').click();
+  flushSync();
+  answerConfirmation(true);
+  await settle(() => container.querySelector('[data-testid="music-deletion-notice"]') !== null, 24);
+  const notice = container.querySelector('[data-testid="music-deletion-notice"]');
+  expect(notice.textContent).toContain('resend with its watch_id');
+  expect(notice.getAttribute('data-tone')).toBe('error');
+  expect(notice.className).toContain('rose');
+  expect(toasts().at(-1)?.kind).toBe('error');
+  expect(toasts().at(-1)?.message).toContain('resend with its watch_id');
 
   globalThis.fetch = realFetch;
 });

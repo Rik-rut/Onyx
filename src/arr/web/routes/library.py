@@ -279,7 +279,7 @@ def _added_at(recorded: object, payload: Path) -> float:
     answer; a missing file reports 0 rather than guessing.
     """
     try:
-        value = float(recorded or 0)
+        value = float(recorded) if isinstance(recorded, (int, float, str)) else 0.0
     except (TypeError, ValueError):
         value = 0.0
     if value > 0:
@@ -490,7 +490,7 @@ def _music_tree(
         child_path = f"{relative}/{child}" if relative else child
         grouped.setdefault(child_path, []).append(row)
 
-    folders = []
+    folders: list[dict[str, Any]] = []
     for path, members in grouped.items():
         watch = watches.get(path.casefold())
         folders.append(

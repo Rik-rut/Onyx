@@ -367,6 +367,68 @@ def test_delete_song_leaves_adopted_file_on_disk(tmp_path: Path):
     db.close()
 
 
+def test_failed_move_does_not_forget_the_membership_or_rewrite_the_playlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A refusal on disk must not leave the collection half-deleted."""
+    config = cfg(tmp_path)
+    db = DB(tmp_path / "arr.db")
+    watch_id = collection(db, "Road Trip", ref="A")
+    relative = "Road Trip/Artist - Song.mp3"
+    key = match_key("Artist", "Song")
+    payload = file_and_membership(config, db, watch_id, relative, key=key)
+    playlist = export(config, db, watch_id)
+    assert playlist is not None and any(
+        "Artist - Song" in entry.path for entry in read_playlist(playlist)
+    )
+
+    def boom(*args, **kwargs):
+        raise OSError("disk is full")
+
+    monkeypatch.setattr("arr.music.deletion.move_to_trash", boom)
+    result = DeletionService(config, db).delete_song(
+        relative, watch_id=watch_id, match_key=key, confirm=True
+    )
+
+    assert result["deleted"] is False
+    assert result["trashed"] == [] and "disk is full" in result["reason"]
+    assert payload.is_file() and payload.with_suffix(".lrc").is_file()
+    assert not trash_root(config).exists()
+    assert len(db.music_watch_tracks(watch_id)) == 1
+    row = db.find_music_watch_track(watch_id, match_key=key)
+    assert row is not None and row["deleted"] == 0
+    assert len(db.path_references(relative)) == 1
+    assert any("Artist - Song" in entry.path for entry in read_playlist(playlist))
+    db.close()
+
+
+def test_a_directory_target_is_refused_without_touching_membership(tmp_path: Path):
+    config = cfg(tmp_path)
+    db = DB(tmp_path / "arr.db")
+    watch_id = collection(db, "Road Trip", ref="A")
+    relative = "Road Trip/Artist - Song.mp3"
+    key = match_key("Artist", "Song")
+    payload = file_and_membership(config, db, watch_id, relative, key=key)
+    payload.unlink()
+    payload.mkdir()
+    playlist = export(config, db, watch_id)
+    assert playlist is not None
+    before = playlist.read_text(encoding="utf-8")
+
+    result = DeletionService(config, db).delete_song(
+        relative, watch_id=watch_id, match_key=key, confirm=True
+    )
+
+    assert result["deleted"] is False and result["trashed"] == []
+    assert "not a music file" in result["reason"]
+    assert payload.is_dir() and not trash_root(config).exists()
+    assert len(db.music_watch_tracks(watch_id)) == 1
+    row = db.find_music_watch_track(watch_id, match_key=key)
+    assert row is not None and row["deleted"] == 0
+    assert playlist.read_text(encoding="utf-8") == before
+    db.close()
+
+
 def test_delete_collection_stops_monitoring_and_trashes_unshared_files(tmp_path: Path):
     config = cfg(tmp_path)
     db = DB(tmp_path / "arr.db")
