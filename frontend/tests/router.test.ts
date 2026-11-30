@@ -44,6 +44,26 @@ test('query parsing keeps q, genre, sort, kind and tab', () => {
   const collection = resolve('/library', '?kind=music&csrf=abc');
   expect(collection.view).toBe('library');
   expect(collection.params).toEqual({ kind: 'music' });
+  // `folder` carries the Music Library drill-down, so a deep link into a
+  // collection resolves alongside the Music filter.
+  const deepLinked = resolve('/library', '?kind=music&folder=P&csrf=abc');
+  expect(deepLinked.view).toBe('library');
+  expect(deepLinked.params).toEqual({ kind: 'music', folder: 'P' });
+});
+
+test('a music folder deep link round-trips through pathFor', () => {
+  const deepLink = '/library?kind=music&folder=P';
+  const [bare, query] = deepLink.split('?', 2);
+  const matched = resolve(bare, query);
+  expect(matched?.view).toBe('library');
+  expect(matched?.params.folder).toBe('P');
+  expect(pathFor('library', matched?.params ?? {})).toBe(deepLink);
+  // Nested folders and spaces survive the encode/decode round trip.
+  const nested = resolve('/library', '?kind=music&folder=P%2FSub%20playlist');
+  expect(nested?.params.folder).toBe('P/Sub playlist');
+  const nestedPath = pathFor('library', nested?.params ?? {});
+  const [nestedBare, nestedQuery] = nestedPath.split('?', 2);
+  expect(resolve(nestedBare, nestedQuery)?.params.folder).toBe('P/Sub playlist');
 });
 
 test('music chart tabs and genre ids survive a deep link', () => {
@@ -67,6 +87,7 @@ test('pathFor round-trips through resolve', () => {
     ['playlists', {}],
     ['search', { q: 'the lake' }],
     ['library', { kind: 'music' }],
+    ['library', { kind: 'music', folder: 'P/Sub playlist' }],
     ['tv', { genre: 'Drama', sort: 'rating' }],
     ['anime', { genre: 'Fantasy' }],
     ['movie', { imdbId: 'tt1375666' }],

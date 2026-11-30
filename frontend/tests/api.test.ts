@@ -10,6 +10,7 @@ declare const globalThis: {
 };
 
 import { api, ApiError, BADGE_LABELS, bestRelease, filterReleases, formatBytes, formatEta, formatSpeed, isDuplicateDownload, libraryBadgeLabel, releaseResolutionChip, sortReleases } from '../src/lib/api';
+import type { MusicDeletionPayload, MusicLibraryFolder, MusicLibraryPayload } from '../src/lib/api';
 
 const realFetch = globalThis.fetch;
 
@@ -125,6 +126,144 @@ test('music repair is explicit and posts the confirmation gate', async () => {
   expect(payload.results[2].reason).toBe('tag write failed');
   await api.musicRepair();
   expect(bodies[1]).toEqual({ confirm: true });
+  restore();
+});
+
+test('music library tree reads the requested folder and types its rows', async () => {
+  const calls: string[] = [];
+  const folder: MusicLibraryFolder = {
+    name: 'Late Night',
+    path: 'Late Night',
+    cover: '/api/library/music/cover?path=Late%20Night%2F01%20-%20Woken.mp3',
+    song_count: 2,
+    kind: 'playlist',
+  };
+  const song = {
+    name: 'Aurora - Singles',
+    title: 'Woken',
+    artist: 'Aurora',
+    album: 'Singles',
+    track_number: 1,
+    year: null,
+    path: 'Late Night/01 - Woken.mp3',
+    file_count: 1,
+    size_mb: 8.2,
+    primary_ext: 'mp3',
+    media_type: 'music',
+    seeding: false,
+    poster: '',
+    cover: folder.cover,
+    watch_id: 7,
+    watch_name: 'Late Night',
+    source: 'deezer',
+    source_id: 'T1',
+  };
+  installMock(
+    {
+      '/api/library/music': {
+        status: 200,
+        body: {
+          folder: 'Late Night',
+          breadcrumb: [
+            { name: 'Music', path: '' },
+            { name: 'Late Night', path: 'Late Night' },
+          ],
+          folders: [folder],
+          songs: [song],
+        },
+      },
+    },
+    calls,
+  );
+  const payload: MusicLibraryPayload = await api.musicLibrary('Late Night');
+  expect(calls).toEqual(['/api/library/music?folder=Late%20Night']);
+  expect(payload.folder).toBe('Late Night');
+  expect(payload.breadcrumb.map((crumb) => crumb.path)).toEqual(['', 'Late Night']);
+  expect(payload.folders[0].song_count).toBe(2);
+  expect(payload.folders[0].kind).toBe('playlist');
+  expect(payload.songs[0].watch_id).toBe(7);
+  expect(payload.songs[0].cover).toBe(folder.cover);
+  // The root call omits the empty query parameter entirely.
+  await api.musicLibrary();
+  expect(calls[1]).toBe('/api/library/music');
+  restore();
+});
+
+test('music deletions post the confirmation gate and report recovery details', async () => {
+  const calls: string[] = [];
+  const bodies: unknown[] = [];
+  const result = {
+    deleted: true,
+    trashed: ['Late Night/01 - Woken.mp3'],
+    kept_shared: [] as string[],
+    left_on_disk: [] as string[],
+    reason: 'moved to trash',
+  };
+  installMock(
+    {
+      '/api/library/music/song/delete': { status: 200, body: result },
+      '/api/library/music/collection/delete': {
+        status: 200,
+        body: { ...result, reason: 'watch forgotten' },
+      },
+    },
+    calls,
+    bodies,
+  );
+  const songResult: MusicDeletionPayload = await api.deleteMusicSong({
+    path: 'Late Night/01 - Woken.mp3',
+    watch_id: 7,
+    match_key: 'deezer:T1',
+    confirm: true,
+  });
+  expect(calls[0]).toBe('/api/library/music/song/delete');
+  expect(bodies[0]).toEqual({
+    path: 'Late Night/01 - Woken.mp3',
+    watch_id: 7,
+    match_key: 'deezer:T1',
+    confirm: true,
+  });
+  expect(songResult.deleted).toBe(true);
+  expect(songResult.trashed).toEqual(['Late Night/01 - Woken.mp3']);
+  expect(songResult.kept_shared).toEqual([]);
+  expect(songResult.left_on_disk).toEqual([]);
+  expect(songResult.reason).toBe('moved to trash');
+
+  const collectionResult = await api.deleteMusicCollection({ watch_id: 7, confirm: true });
+  expect(calls[1]).toBe('/api/library/music/collection/delete');
+  expect(bodies[1]).toEqual({ watch_id: 7, confirm: true });
+  expect(collectionResult.deleted).toBe(true);
+  expect(collectionResult.reason).toBe('watch forgotten');
+  restore();
+});
+
+test('a refused path-only deletion still returns a typed, undeleted result', async () => {
+  const calls: string[] = [];
+  const bodies: unknown[] = [];
+  installMock(
+    {
+      '/api/library/music/song/delete': {
+        status: 200,
+        body: {
+          deleted: false,
+          trashed: [],
+          kept_shared: ['Late Night/01 - Woken.mp3'],
+          left_on_disk: [],
+          reason: 'a file listed by a collection needs watch_id',
+        },
+      },
+    },
+    calls,
+    bodies,
+  );
+  const result: MusicDeletionPayload = await api.deleteMusicSong({
+    path: 'Late Night/01 - Woken.mp3',
+    confirm: true,
+  });
+  expect(bodies).toEqual([{ path: 'Late Night/01 - Woken.mp3', confirm: true }]);
+  expect(result.deleted).toBe(false);
+  expect(result.kept_shared).toEqual(['Late Night/01 - Woken.mp3']);
+  expect(result.reason).toContain('watch_id');
   restore();
 });
 

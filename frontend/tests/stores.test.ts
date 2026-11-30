@@ -1,7 +1,20 @@
 import { expect, test } from 'vitest';
 import { acceptMessage, backendDown, closeSocket, openSocket, queueCount, refreshFromRest, retryDelayMs, statusGroup, torrents, totalDownloadRate, totalUploadRate, wsConnected } from '../src/lib/stores/queue.svelte';
 import { fetchStatus } from '../src/lib/stores/auth.svelte';
-import { findMovie, invalidate, isCached, libraryCount, localMatches, refresh, seededTitles } from '../src/lib/stores/library.svelte';
+import {
+  findMovie,
+  invalidate,
+  invalidateMusicTree,
+  isCached,
+  libraryCount,
+  loadMusicTree,
+  localMatches,
+  musicTree,
+  musicTreeError,
+  musicTreeLoading,
+  refresh,
+  seededTitles,
+} from '../src/lib/stores/library.svelte';
 import {
   activeChart,
   chartError,
@@ -169,6 +182,81 @@ test('library cache answers locally', async () => {
   invalidate();
   expect(isCached()).toBe(false);
   expect(libraryCount()).toBe(0);
+  restore();
+});
+
+test('music tree caches per folder, clears stale results and ignores a stale reply', async () => {
+  let releaseSlow!: (body: unknown) => void;
+  const slow = new Promise<unknown>((resolve) => {
+    releaseSlow = resolve;
+  });
+  let slowA = true;
+  const calls: string[] = [];
+  const treeBody = (folder: string) => ({
+    folder,
+    breadcrumb: [
+      { name: 'Music', path: '' },
+      { name: folder, path: folder },
+    ],
+    folders: [],
+    songs: [{ path: `${folder}/01 - Woken.mp3`, title: `Woken ${folder}`, media_type: 'music' }],
+  });
+  globalThis.fetch = ((path: string) => {
+    calls.push(path);
+    const folder = new URLSearchParams(path.split('?')[1] ?? '').get('folder') ?? '';
+    if (folder === 'A' && slowA) return slow;
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => JSON.stringify(treeBody(folder)),
+    };
+  }) as typeof globalThis.fetch;
+
+  invalidateMusicTree();
+  expect(musicTree()).toBe(null);
+
+  const stale = loadMusicTree('A');
+  expect(musicTreeLoading()).toBe(true);
+  expect(musicTree()).toBe(null);
+
+  // Switching folders clears the old view immediately and loads the new one.
+  const fresh = loadMusicTree('B');
+  expect(musicTree()).toBe(null);
+  expect(musicTreeLoading()).toBe(true);
+  await fresh;
+  expect(musicTree()?.folder).toBe('B');
+  expect(musicTreeLoading()).toBe(false);
+  expect(musicTreeError()).toBe(null);
+  expect(calls).toEqual(['/api/library/music?folder=A', '/api/library/music?folder=B']);
+
+  // A slower earlier reply must not overwrite the folder now on screen.
+  releaseSlow(treeBody('A'));
+  await stale;
+  expect(musicTree()?.folder).toBe('B');
+  expect(calls.length).toBe(2);
+  slowA = false;
+
+  // A second read of the same folder is served from its per-folder cache.
+  await loadMusicTree('B');
+  expect(calls.length).toBe(2);
+
+  // Invalidation drops the cache: the next read goes back to the network.
+  invalidateMusicTree();
+  expect(musicTree()).toBe(null);
+  await loadMusicTree('B');
+  expect(musicTree()?.folder).toBe('B');
+  expect(calls.at(-1)).toBe('/api/library/music?folder=B');
+  expect(calls.length).toBe(3);
+
+  // A failed load reports the error without leaving stale rows behind.
+  globalThis.fetch = (() => {
+    throw new Error('unmocked path');
+  }) as typeof globalThis.fetch;
+  await loadMusicTree('C');
+  expect(musicTree()).toBe(null);
+  expect(musicTreeError()).toContain('backend unreachable');
+  expect(musicTreeLoading()).toBe(false);
   restore();
 });
 

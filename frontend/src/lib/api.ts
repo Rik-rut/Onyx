@@ -324,6 +324,33 @@ export interface LibraryPayload {
   storage?: { free_bytes: number; total_bytes: number };
 }
 
+/** One group tile in the folder-first Music Library. `kind` is the watch's
+ * kind when the folder is a collection, or `folder` for a plain directory. */
+export interface MusicLibraryFolder {
+  name: string;
+  path: string;
+  cover: string;
+  song_count: number;
+  kind: string;
+}
+
+/** A single folder's contents from GET /api/library/music, breadcrumb first. */
+export interface MusicLibraryPayload {
+  folder: string;
+  breadcrumb: Array<{ name: string; path: string }>;
+  folders: MusicLibraryFolder[];
+  songs: LibraryMusic[];
+}
+
+/** Shared, recoverable result from a song or collection deletion. */
+export interface MusicDeletionPayload {
+  deleted: boolean;
+  trashed: string[];
+  kept_shared: string[];
+  left_on_disk: string[];
+  reason: string;
+}
+
 export interface AnimeDetails {
   id: number;
   anilist_id: number;
@@ -847,6 +874,42 @@ export const api = {
   async library(rescan = false): Promise<LibraryPayload> {
     const query = rescan ? '?rescan=true' : '';
     return (await request('GET', `${BASE}/library${query}`)) as LibraryPayload;
+  },
+
+  // The Music Library mirrors the on-disk folders. The empty folder is the
+  // root; the cover URLs returned in the payload are same-origin image paths.
+  async musicLibrary(folder = ''): Promise<MusicLibraryPayload> {
+    return (await request(
+      'GET',
+      `${BASE}/library/music${buildQuery({ folder })}`,
+    )) as MusicLibraryPayload;
+  },
+
+  // Both deletion surfaces are confirmed by the caller and recoverable
+  // server-side. A file listed by a collection must carry its watch_id (a
+  // path-only call is refused); a loose file may be sent with just its path.
+  async deleteMusicSong(body: {
+    path: string;
+    watch_id?: number | null;
+    match_key?: string | null;
+    confirm: boolean;
+  }): Promise<MusicDeletionPayload> {
+    return (await request(
+      'POST',
+      `${BASE}/library/music/song/delete`,
+      body,
+    )) as MusicDeletionPayload;
+  },
+
+  async deleteMusicCollection(body: {
+    watch_id: number;
+    confirm: boolean;
+  }): Promise<MusicDeletionPayload> {
+    return (await request(
+      'POST',
+      `${BASE}/library/music/collection/delete`,
+      body,
+    )) as MusicDeletionPayload;
   },
 
   async libraryAction(action: string, kind: 'movie' | 'tv', name: string, confirm = false): Promise<Record<string, unknown>> {
