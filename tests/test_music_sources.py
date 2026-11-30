@@ -1151,3 +1151,96 @@ def test_every_rail_down_is_the_source_failing():
 
     assert tracks == []
     assert errors == {"spotify": "connection reset"}
+
+
+# ---------------------------------------------------------------------------
+# Spotify 429 regression: the embed page rate-limits, so one playlist read must
+# not flood it, and a transient 429 must not become a hard failure.
+
+
+def test_music_sources_read_enriches_only_visible_tracks():
+    """A 98-track playlist must not cost 98 per-track Spotify page reads."""
+
+    class CountingSpotify:
+        def __init__(self) -> None:
+            self.read_covers: list[bool] = []
+            self.enriched: list[str] = []
+
+        async def read(self, kind, ref, covers: bool = True):  # noqa: ANN001
+            self.read_covers.append(covers)
+            return MusicPlaylist(
+                source=MusicSource.SPOTIFY,
+                playlist_id=ref,
+                name="Big Playlist",
+                kind=kind,
+                tracks=[
+                    MusicTrack(
+                        source=MusicSource.SPOTIFY,
+                        source_id=f"T{i}",
+                        title=f"Track {i}",
+                        artist="Artist",
+                    )
+                    for i in range(1, 26)
+                ],
+            )
+
+        async def enrich(self, track: MusicTrack) -> None:
+            self.enriched.append(track.source_id)
+
+    fake = CountingSpotify()
+    music = MusicSources(cfg(), spotify=fake, deezer=Silent(), youtube=Silent())
+    playlist = asyncio.run(music.read("spotify", MusicKind.PLAYLIST, "BIG"))
+
+    assert playlist is not None and len(playlist.tracks) == 25
+    assert fake.read_covers == [False], "the aggregate read must not ask for full enrichment"
+    assert fake.enriched == [f"T{i}" for i in range(1, 21)], "only the first 20 visible rows"
+
+
+def test_spotify_retries_a_transient_429_and_succeeds():
+    """One 429 followed by a 200 loads the playlist instead of failing the route."""
+
+    class FlakySession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get(self, url: str, *, timeout: float = 12.0):
+            self.calls += 1
+            if self.calls == 1:
+                return httpx.Response(429, text="Too Many Requests", headers={"Retry-After": "0"})
+            return httpx.Response(200, text=embed_html([row(1)]))
+
+    session = FlakySession()
+    delays: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    playlist = asyncio.run(
+        SpotifyClient(cfg(), http=session, sleeper=record_sleep).read(
+            MusicKind.PLAYLIST, "XYZ", covers=False
+        )
+    )
+
+    assert playlist is not None and len(playlist.tracks) == 1
+    assert session.calls == 2, "the failed page is retried once"
+    assert len(delays) == 1 and delays[0] >= 1.0, "backed off before retrying"
+
+
+def test_spotify_exhausted_429_is_an_actionable_error():
+    """After the retry budget, a rate limit says so rather than leaking a bare status."""
+
+    class AlwaysLimited:
+        async def get(self, url: str, *, timeout: float = 12.0):
+            return httpx.Response(429, text="Too Many Requests")
+
+    async def no_sleep(seconds: float) -> None:
+        return None
+
+    with pytest.raises(MusicSourceError) as raised:
+        asyncio.run(
+            SpotifyClient(cfg(), http=AlwaysLimited(), sleeper=no_sleep).read(
+                MusicKind.PLAYLIST, "XYZ", covers=False
+            )
+        )
+    assert "rate" in raised.value.message.lower()
+    assert "429" in raised.value.message

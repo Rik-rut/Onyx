@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -411,27 +412,51 @@ class SpotifyClient:
 
     cfg: Config
     http: Session | None = None
+    sleeper: Callable[[float], Awaitable[None]] | None = None
 
     def _session(self) -> Session:
         return self.http or CurlSession()
 
     async def _page(self, url: str) -> str:
-        try:
-            response = await self._session().get(
-                url, timeout=float(self.cfg.get("http_timeout") or 12)
-            )
-        except Exception as exc:  # a source that is down costs this source alone
-            raise MusicSourceError("spotify", f"Spotify did not answer: {exc}") from None
-        status = getattr(response, "status_code", 0)
-        if status in {401, 403}:
-            raise MusicSourceError(
-                "spotify",
-                "Spotify refused the request: it serves the embed page to clients "
-                "that look like a browser, and this one did not",
-            )
-        if status != 200:
-            raise MusicSourceError("spotify", f"Spotify answered HTTP {status}")
-        return getattr(response, "text", "") or ""
+        """Read one embed page, backing off when Spotify rate-limits us.
+
+        Deezer gets throttle-and-retry from ``HttpClient``; the browser-shaped
+        embed client has no such protection, and a single 429 used to fail the
+        whole playlist read.  A short bounded retry (honouring a sane
+        ``Retry-After``) turns that transient refusal into a normal answer.
+        """
+        sleep = self.sleeper or asyncio.sleep
+        for attempt in range(3):
+            try:
+                response = await self._session().get(
+                    url, timeout=float(self.cfg.get("http_timeout") or 12)
+                )
+            except Exception as exc:  # a source that is down costs this source alone
+                raise MusicSourceError("spotify", f"Spotify did not answer: {exc}") from None
+            status = getattr(response, "status_code", 0)
+            if status in (429, 503) and attempt < 2:
+                try:
+                    after = float((getattr(response, "headers", {}) or {}).get("Retry-After") or 0)
+                except (TypeError, ValueError):
+                    after = 0.0
+                await sleep(min(max(after, float(2**attempt)), 10.0))
+                continue
+            if status in {401, 403}:
+                raise MusicSourceError(
+                    "spotify",
+                    "Spotify refused the request: it serves the embed page to clients "
+                    "that look like a browser, and this one did not",
+                )
+            if status in (429, 503):
+                raise MusicSourceError(
+                    "spotify",
+                    f"Spotify is rate-limiting or unavailable (HTTP {status} after "
+                    f"{attempt + 1} tries); try again shortly",
+                )
+            if status != 200:
+                raise MusicSourceError("spotify", f"Spotify answered HTTP {status}")
+            return getattr(response, "text", "") or ""
+        return ""  # unreachable: the loop returns or raises on every attempt
 
     async def _track_meta(self, track_id: str) -> tuple[str, str, str]:
         """(album name, album id, cover) from one track's own embed page.
@@ -1162,7 +1187,13 @@ class MusicSources:
         if source not in SOURCE_LABELS:
             raise MusicSourceError(source, "Onyx has no music reader for this source")
         try:
-            return await self._client(source).read(kind, ref, covers=covers)
+            # The reader supplies the bare list; enrichment belongs here so a
+            # 98-track playlist costs 20 per-row lookups, not 98.  Callers that
+            # only need identity (sweeps, repair) pass covers=False and pay none.
+            playlist = await self._client(source).read(kind, ref, covers=False)
+            if playlist is not None and covers:
+                await self.enrich_collection(playlist)
+            return playlist
         except MusicSourceError:
             raise
         except DependencyUnavailable:
