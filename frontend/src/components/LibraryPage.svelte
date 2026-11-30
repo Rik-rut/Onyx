@@ -19,6 +19,7 @@
     storageInfo,
   } from '../lib/stores/library.svelte';
   import type { LibraryMovie, LibraryMusic, LibraryShow, MediaItem } from '../lib/api';
+  import MusicLibraryTree from './MusicLibraryTree.svelte';
 
   type FilterKey = 'all' | 'movies' | 'tv' | 'music' | 'seeding';
   type SortKey = 'title' | 'year' | 'size';
@@ -481,18 +482,20 @@
       </nav>
     </div>
 
-    <label class="flex items-center gap-2 text-xs text-slate-400" data-testid="library-sort-label">
-      <span>Sort</span>
-      <select
-        class="rounded-xl px-3 py-2 bg-onyx-surface border border-onyx-border text-xs font-medium text-white focus:outline-none focus:border-indigo-500 cursor-pointer"
-        data-testid="library-sort"
-        bind:value={pageState.sort}
-      >
-        {#each SORTS as sortItem}
-          <option value={sortItem.key}>{sortItem.label}</option>
-        {/each}
-      </select>
-    </label>
+    {#if pageState.filter !== 'music'}
+      <label class="flex items-center gap-2 text-xs text-slate-400" data-testid="library-sort-label">
+        <span>Sort</span>
+        <select
+          class="rounded-xl px-3 py-2 bg-onyx-surface border border-onyx-border text-xs font-medium text-white focus:outline-none focus:border-indigo-500 cursor-pointer"
+          data-testid="library-sort"
+          bind:value={pageState.sort}
+        >
+          {#each SORTS as sortItem}
+            <option value={sortItem.key}>{sortItem.label}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
   </div>
 
   {#if pageState.failed && !isCached()}
@@ -506,6 +509,10 @@
     </div>
   {/if}
 
+  <!-- Music is folder-first; every other filter keeps the poster card grid. -->
+  {#if pageState.filter === 'music'}
+    <MusicLibraryTree />
+  {:else}
   <!-- Poster Card Grid -->
   <section
     class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 sm:gap-5"
@@ -645,6 +652,7 @@
       </div>
     {/each}
   </section>
+  {/if}
 
   {#if matchModal.row}
     <div
