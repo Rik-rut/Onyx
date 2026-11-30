@@ -35,6 +35,16 @@ def normalize_title(title: object) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(title or "").lower()).strip()
 
 
+def _music_path_key(path: object) -> str:
+    """Comparable form of a music-root-relative path.
+
+    Stored paths come from ``Path.as_posix()`` but older rows can carry Windows
+    separators, and Windows itself does not distinguish case.  Both sides of a
+    lookup go through this so one file is recognised however it was recorded.
+    """
+    return str(path or "").replace("\\", "/").lower()
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS downloads (
     infohash TEXT PRIMARY KEY,
@@ -116,6 +126,7 @@ CREATE TABLE IF NOT EXISTS music_watch_tracks (
     state TEXT NOT NULL,
     path TEXT,
     downloaded INTEGER NOT NULL DEFAULT 1,
+    deleted INTEGER NOT NULL DEFAULT 0,
     order_index INTEGER NOT NULL DEFAULT 0,
     reason TEXT,
     cover TEXT,
@@ -159,6 +170,7 @@ CREATE TABLE IF NOT EXISTS music_watch_tracks (
     state TEXT NOT NULL,
     path TEXT,
     downloaded INTEGER NOT NULL DEFAULT 1,
+    deleted INTEGER NOT NULL DEFAULT 0,
     order_index INTEGER NOT NULL DEFAULT 0,
     reason TEXT,
     cover TEXT,
@@ -230,6 +242,14 @@ class DB:
             }
             if "cover" not in track_cols:
                 self._conn.execute("ALTER TABLE music_watch_tracks ADD COLUMN cover TEXT")
+            # A tombstone marks a membership row as deleted without erasing it:
+            # existing rows stay live (default 0), so no collection loses its
+            # tracks and no file on disk is touched by the migration.
+            if "deleted" not in track_cols:
+                self._conn.execute(
+                    "ALTER TABLE music_watch_tracks ADD COLUMN "
+                    "deleted INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.commit()
         except sqlite3.OperationalError:
             pass
@@ -633,9 +653,14 @@ class DB:
         self._conn.commit()
 
     def music_watch_tracks(self, watch_id: int) -> list[dict]:
-        """The watch's own account of its playlist, in the playlist's order."""
+        """The watch's own account of its playlist, in the playlist's order.
+
+        Tombstones are hidden from this list-style view: a deleted song must
+        not show up in a playlist or be picked up by a sweep that walks the
+        membership rows.  ``find_music_watch_track`` still sees them.
+        """
         rows = self._conn.execute(
-            "SELECT * FROM music_watch_tracks WHERE watch_id=? "
+            "SELECT * FROM music_watch_tracks WHERE watch_id=? AND deleted=0 "
             "ORDER BY order_index, created_at",
             (watch_id,),
         ).fetchall()
@@ -658,6 +683,7 @@ class DB:
         reason: str = "",
         downloaded: bool = True,
         cover: str = "",
+        deleted: bool = False,
     ) -> None:
         """Record one track of one watch.
 
@@ -665,14 +691,22 @@ class DB:
         person already owned is accounted for by the watch without Onyx ever
         being allowed to move it.  ``cover`` is the track's own artwork — the
         album cover the source supplied — so the library can render it
-        instead of the watch's playlist cover.
+        instead of the watch's playlist cover.  ``deleted`` starts a row as a
+        tombstone, so a re-added row that is already unwanted stays invisible.
         """
+        previous = self._conn.execute(
+            "SELECT deleted FROM music_watch_tracks WHERE watch_id=? AND match_key=?",
+            (watch_id, match_key),
+        ).fetchone()
+        # A tombstone outlives a re-add: if a source list still names a song the
+        # person deleted, replacing its row must not bring it back to life.
+        is_deleted = bool(deleted) or bool(previous and previous["deleted"])
         self._conn.execute(
             "INSERT OR REPLACE INTO music_watch_tracks "
             "(watch_id, match_key, source_id, artist, album, title, track_number, "
-            "duration_ms, state, path, downloaded, order_index, reason, cover, "
-            "created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "duration_ms, state, path, downloaded, deleted, order_index, reason, "
+            "cover, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 watch_id,
                 match_key,
@@ -685,6 +719,7 @@ class DB:
                 str(state),
                 path,
                 1 if downloaded else 0,
+                1 if is_deleted else 0,
                 order_index,
                 reason,
                 cover,
@@ -729,6 +764,8 @@ class DB:
 
         Source id wins when it matches because that is the cheapest truth.  The
         triple is the fallback that catches a re-release wearing a new id.
+        Tombstones are deliberately visible here: a sweep must be able to see a
+        deleted row and skip it instead of fetching the song all over again.
         """
         if source_id:
             row = self._conn.execute(
@@ -752,8 +789,55 @@ class DB:
         )
         self._conn.commit()
 
+    def mark_music_watch_track_deleted(self, watch_id: int, match_key: str) -> None:
+        """Tombstone one membership row without deleting it.
+
+        The row stays so a later sweep can see it and skip the source track;
+        it stops counting as a listing, so it no longer protects a file and
+        no longer appears in the collection's track list.  No file is touched.
+        """
+        self._conn.execute(
+            "UPDATE music_watch_tracks SET deleted=1, updated_at=? "
+            "WHERE watch_id=? AND match_key=?",
+            (time.time(), watch_id, match_key),
+        )
+        self._conn.commit()
+
+    def path_references(self, path: str) -> list[dict]:
+        """Every live collection that lists one music-root-relative path.
+
+        This is the ownership check for deletion: a file stays when any other
+        collection still names it, whether that collection is a manual one-shot
+        or a disabled watch, and even when the person already owned the file
+        (``downloaded=0``).  Tombstoned rows no longer count.  Paths are
+        normalized on both sides because older rows can contain Windows
+        separators and Windows filenames are case-insensitive.
+        """
+        key = _music_path_key(path)
+        if not key:
+            return []
+        rows = self._conn.execute(
+            "SELECT t.watch_id, t.match_key, t.downloaded, t.path, w.manual_only, "
+            "w.enabled, w.name AS watch_name, w.kind "
+            "FROM music_watch_tracks t JOIN music_watches w ON w.id = t.watch_id "
+            "WHERE t.path IS NOT NULL AND t.deleted=0 ORDER BY t.watch_id, t.match_key"
+        ).fetchall()
+        return [
+            {
+                "watch_id": row["watch_id"],
+                "match_key": row["match_key"],
+                "downloaded": row["downloaded"],
+                "manual_only": row["manual_only"],
+                "enabled": row["enabled"],
+                "watch_name": row["watch_name"],
+                "kind": row["kind"],
+            }
+            for row in rows
+            if row["path"] and _music_path_key(row["path"]) == key
+        ]
+
     def watches_listing(self, match_key: str) -> list[dict]:
-        """Every collection that lists one track, with its monitoring state.
+        """Every collection that still lists one track, with its monitoring state.
 
         Three questions get answered here: a prune may only retire the file
         when no *enabled* watch and no *manual-only* collection still wants
@@ -761,12 +845,13 @@ class DB:
         reuses that path instead of fetching it again, and a manual export
         keeps its shared file even though its own switch is off.  Both kinds
         of collection must therefore be visible here; callers distinguish
-        them with ``enabled`` and ``manual_only``.
+        them with ``enabled`` and ``manual_only``.  A tombstoned membership is
+        not a listing any more, so deleted rows are excluded.
         """
         rows = self._conn.execute(
             "SELECT t.watch_id, w.enabled, w.manual_only, t.path, t.state "
             "FROM music_watch_tracks t JOIN music_watches w ON w.id = t.watch_id "
-            "WHERE t.match_key=? ORDER BY t.watch_id",
+            "WHERE t.match_key=? AND t.deleted=0 ORDER BY t.watch_id",
             (match_key,),
         ).fetchall()
         return [dict(r) for r in rows]
