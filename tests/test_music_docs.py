@@ -144,10 +144,11 @@ def test_media_server_contract_is_reproducible_from_the_document():
         assert token in contract, f"contract omits {token!r}"
     assert "scanner" in contract  # the server's own scanner does the importing
 
-    # The layout block spells out the artist/album layout and the m3u location.
+    # The layout block spells out both music layouts and the m3u location.
     layout = README.split("## Library layout")[1].split("## Music")[0]
+    assert "music/<Playlist Name>/NN - <Title>" in layout
+    assert "music/<Playlist Name>/<Playlist Name>.m3u" in layout
     assert "music/<Artist>/<Album>/NN - <Title>" in layout
-    assert "music/<Playlist Name>.m3u" in layout
 
 
 def test_visibility_and_preview_are_documented_where_music_is_described(tmp_path: Path):

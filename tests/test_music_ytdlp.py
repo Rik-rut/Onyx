@@ -107,3 +107,60 @@ def test_the_reuse_ignores_partial_and_temporary_files(tmp_path: Path, monkeypat
     assert ok is False
     assert payload is None
     assert "left no file" in error
+
+
+def test_a_stale_na_file_is_cleaned_and_does_not_masquerade_as_the_payload(
+    tmp_path: Path, monkeypatch
+):
+    """The old template's NA.* leftover is deleted before the fetch, so it can
+    neither block the download nor be returned as this track's payload."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    stale = staging / "NA.webm"
+    stale.write_bytes(b"leftover from the old output template")
+
+    def on_run():
+        (staging / "vid7.m4a").write_bytes(b"fresh")
+
+    _stub_clean_exit(monkeypatch, on_run=on_run)
+
+    ok, error, payload = asyncio.run(
+        ytdlp.fetch_audio(cfg(), "https://www.youtube.com/watch?v=vid7", staging, track_id="vid7")
+    )
+
+    assert ok is True
+    assert error == ""
+    assert payload == staging / "vid7.m4a", "the fresh file, not the leftover, is the payload"
+    assert not stale.exists(), "the stale NA.* artifact is cleaned before the fetch"
+
+
+def test_the_bot_block_recovery_reads_the_documented_cookies_key(
+    tmp_path: Path, monkeypatch
+):
+    """``cookies_file`` is the key the config documents: it is passed to
+    yt-dlp, and the bot-block message names it when it explains the recovery."""
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP cookie file\n")
+    config = Config(values={**DEFAULTS, "cookies_file": str(cookies)})
+
+    class _BotBlocked:
+        returncode = 1
+        stdout = ""
+        stderr = "ERROR: Sign in to confirm you're not a bot"
+
+    seen_args: list[str] = []
+
+    async def fake_run(cfg, args, timeout=0):
+        seen_args.extend(args)
+        return _BotBlocked()
+
+    monkeypatch.setattr("arr.music.ytdlp.run", fake_run)
+
+    ok, error, payload = asyncio.run(
+        ytdlp.fetch_audio(config, "https://www.youtube.com/watch?v=vid8", tmp_path / "staging")
+    )
+
+    assert ok is False
+    assert payload is None
+    assert "cookies_file" in error, "the recovery message names the documented key"
+    assert "--cookies" in seen_args and str(cookies) in seen_args

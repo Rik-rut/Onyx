@@ -204,6 +204,46 @@ def track_dest(
     return library_root / "music" / safe_artist / safe_album / f"{number:02d} - {safe_title}{ext}"
 
 
+def playlist_stem(name: str, kind: str = "playlist") -> str:
+    """The folder a watched playlist files its tracks into, and its m3u's stem.
+
+    One name serves both, so the exported file and the folder it lives in can
+    never drift apart.  Apostrophes are dropped here rather than inside
+    :func:`sanitize_name`, which also names movies and TV shows, where
+    ``Don't Look Back`` should keep its apostrophe.  A playlist with no name
+    at all falls back to the kind it came from, so it still has exactly one
+    folder and one file.
+    """
+    safe = sanitize_name(str(name or "").replace("'", "").replace("’", ""))
+    if not safe or safe == "Unknown":  # sanitize_name's own "nothing left" marker
+        safe = sanitize_name(kind)
+    return safe
+
+
+def playlist_track_dest(
+    library_root: Path,
+    playlist_name: str,
+    track_number: int | None,
+    title: str,
+    ext: str,
+) -> Path:
+    """Watch destination layout: `<Playlist Name>/NN - <Title>.<ext>`.
+
+    A watched playlist is one collection a person wants as a whole, so its
+    tracks sit flat in the folder the playlist is named for — no per-artist
+    or per-album folders inside — next to the playlist's exported file.
+    One-shot downloads keep the artist/album tree, which is where a track
+    that belongs to nobody in particular belongs.
+    """
+    safe_playlist = playlist_stem(playlist_name)
+    safe_title = sanitize_name(title) or "Unknown Track"
+    try:
+        number = max(1, int(track_number or 1))
+    except (TypeError, ValueError):
+        number = 1
+    return library_root / "music" / safe_playlist / f"{number:02d} - {safe_title}{ext}"
+
+
 def _transfer(src: Path, dst: Path, mode: str) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if mode == "move":

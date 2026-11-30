@@ -47,7 +47,9 @@ class FakeReader:
     def __init__(self, holder: dict) -> None:
         self.holder = holder
 
-    async def read(self, source: str, kind: MusicKind, ref: str) -> MusicPlaylist:
+    async def read(
+        self, source: str, kind: MusicKind, ref: str, covers: bool = True
+    ) -> MusicPlaylist:
         if self.holder.get("error"):
             raise MusicSourceError(source, self.holder["error"])
         return MusicPlaylist(
@@ -67,22 +69,29 @@ class StubFetcher:
     def __init__(self, holder: dict) -> None:
         self.holder = holder
 
-    async def fetch_one(self, wanted, *, staging: Path, library_root: Path) -> Fetched:
-        from arr.importer.layout import track_dest
+    async def fetch_one(
+        self, wanted, *, staging: Path, library_root: Path, folder: str | None = None
+    ) -> Fetched:
+        from arr.importer.layout import playlist_track_dest, track_dest
 
         if self.holder.get("fail"):
             return Fetched(reason="no audio within 3s of the expected 180s")
         staging.mkdir(parents=True, exist_ok=True)
         payload = staging / "audio.mp3"
         payload.write_bytes(b"audio")
-        destination = track_dest(
-            library_root,
-            wanted.artist,
-            wanted.album,
-            wanted.track_number,
-            wanted.title,
-            ".mp3",
-        )
+        if folder:
+            destination = playlist_track_dest(
+                library_root, folder, wanted.track_number, wanted.title, ".mp3"
+            )
+        else:
+            destination = track_dest(
+                library_root,
+                wanted.artist,
+                wanted.album,
+                wanted.track_number,
+                wanted.title,
+                ".mp3",
+            )
         destination.parent.mkdir(parents=True, exist_ok=True)
         payload.replace(destination)
         return Fetched(
@@ -92,8 +101,19 @@ class StubFetcher:
             duration_ms=180_000,
         )
 
-    async def fetch_batch(self, tracks, *, staging: Path, library_root: Path, backfill=False):
-        return [await self.fetch_one(t, staging=staging, library_root=library_root) for t in tracks]
+    async def fetch_batch(
+        self,
+        tracks,
+        *,
+        staging: Path,
+        library_root: Path,
+        backfill=False,
+        folder: str | None = None,
+    ):
+        return [
+            await self.fetch_one(t, staging=staging, library_root=library_root, folder=folder)
+            for t in tracks
+        ]
 
 
 class FakeSources:
@@ -133,7 +153,9 @@ class FakeSources:
             errors,
         )
 
-    async def read(self, source: str, kind: MusicKind, ref: str) -> MusicPlaylist:
+    async def read(
+        self, source: str, kind: MusicKind, ref: str, covers: bool = True
+    ) -> MusicPlaylist:
         return MusicPlaylist(
             source=MusicSource.SPOTIFY,
             playlist_id=ref,
@@ -230,9 +252,13 @@ def watches(monkeypatch, music_cfg: Config) -> dict:
     return holder
 
 
-def filed(tmp_path: Path, *names: str) -> list[Path]:
-    """The files a sweep should have left in the artist/album layout."""
-    root = tmp_path / "downloads" / "music" / "Artist One" / "Album One"
+def filed(tmp_path: Path, *names: str, under: str = "Todays Top Hits") -> list[Path]:
+    """The files a download should have left under the music root.
+
+    The default is a watch's playlist folder; a one-shot download passes its
+    own ``under`` (the artist/album tree).
+    """
+    root = tmp_path / "downloads" / "music" / under
     return [root / name for name in names]
 
 
@@ -423,7 +449,7 @@ def test_a_pruned_track_leaves_the_watch_and_the_exported_file(
     sweep = client.post("/api/playlists/1/check").json()["sweep"]
     assert sweep["pruned"] == ["Track 1"]
     assert not filed(tmp_path, "01 - Track 1.mp3")[0].exists()
-    exported = tmp_path / "downloads" / "music" / "Todays Top Hits.m3u"
+    exported = tmp_path / "downloads" / "music" / "Todays Top Hits" / "Todays Top Hits.m3u"
     listed = exported.read_text(encoding="utf-8")
     assert "02 - Track 2.mp3" in listed and "01 - Track 1.mp3" not in listed
 
@@ -486,7 +512,7 @@ def test_a_selected_track_downloads_on_its_own(
     payload = resp.json()
     assert payload["status"] == "downloaded"
     assert payload["path"].replace("\\", "/") == "music/Artist One/Album One/01 - Track 1.mp3"
-    assert filed(tmp_path, "01 - Track 1.mp3")[0].is_file()
+    assert filed(tmp_path, "01 - Track 1.mp3", under="Artist One/Album One")[0].is_file()
 
 
 def test_a_track_with_no_matching_audio_stays_a_retry(

@@ -555,12 +555,14 @@ def make_music(
     state: str = "completed",
     path: str | None = "Aurora/Singles/01 - Woken.m4a",
     index: int = 1,
+    track_cover: str = "",
 ) -> None:
     """One watch and one track, filed the way the watch service files them.
 
     The stored path is relative to the music root — the tree is meant to move
     — so the route resolves it against that root rather than trusting an
-    absolute path it never got.
+    absolute path it never got.  ``track_cover`` is the track's own artwork
+    (the album art the source supplied), recorded by the sweep.
     """
     root = Path(str(cfg.get("library_root"))) / "music"
     db = pipeline._db(cfg)
@@ -590,6 +592,7 @@ def make_music(
         duration_ms=210_000,
         state=state,
         path=path,
+        cover=track_cover,
     )
     db.close()
 
@@ -616,6 +619,32 @@ def test_the_library_lists_downloaded_music(
     assert row["cover"] == "https://i.scdn.co/hits.jpg", "the watch's own artwork"
     assert row["seeding"] is False, "music never touches the daemon"
     assert row["size_mb"] > 1, "the file is on disk, and the row says so"
+
+
+def test_the_library_renders_the_track_s_own_artwork(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """A watched track's row shows the album cover the sweep recorded; the
+    watch's playlist cover stands in only when no per-track art was recorded;
+    and a one-shot download — no watch, no recorded art — renders nothing, so
+    the card falls back to its initials."""
+    make_music(test_cfg, index=1, track_cover="https://i.scdn.co/album1.jpg")
+    make_music(test_cfg, index=2)  # no track cover: the playlist cover stands in
+    root = Path(str(test_cfg.get("library_root"))) / "music"
+    (root / "OneShot" / "No Watch").mkdir(parents=True, exist_ok=True)
+    (root / "OneShot" / "No Watch" / "01 - Stray.webm").write_bytes(b"y" * 1_300_000)
+
+    rows = client.get("/api/library").json()["music"]
+    by_source = {row["source_id"]: row for row in rows}
+    assert by_source["TRK1"]["cover"] == "https://i.scdn.co/album1.jpg", (
+        "the track's own album art, not the playlist's"
+    )
+    assert by_source["TRK2"]["cover"] == "https://i.scdn.co/hits.jpg", (
+        "no recorded art: the watch's playlist cover is the last resort"
+    )
+    one_shot = [row for row in rows if row["watch_id"] == 0]
+    assert len(one_shot) == 1
+    assert one_shot[0]["cover"] == "", "a one-shot row carries no artwork"
 
 
 def test_unfinished_music_is_not_listed_as_owned(

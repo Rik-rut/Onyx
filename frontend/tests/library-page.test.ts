@@ -498,9 +498,9 @@ test('the My Media Music address opens the view already showing the collection',
   invalidate();
   globalThis.fetch = stub;
 
-  // The nav's My Media Music entry arrives as `/library?kind=music`, so the
-  // filter has to be chosen by the address: someone who clicked a Music
-  // link should not have to hunt for a pill to get what the link promised.
+  // A saved `/library?kind=music` bookmark arrives with the filter in the
+  // address, so the address has to choose the collection: someone opening
+  // the link should not have to hunt for a pill to get what it promised.
   navigate('/library?kind=music');
   const rendered = render(LibraryPage);
   await settle(() => isCached() && libraryCount() === 4, 24);

@@ -26,7 +26,7 @@ from typing import Any
 from ..config.settings import Config
 from ..core.models import DownloadState, MusicKind, MusicTrack
 from ..db import DB, normalize_title
-from ..importer.layout import audio_files, prune_empty_dirs, sanitize_name
+from ..importer.layout import audio_files, playlist_stem, prune_empty_dirs, sanitize_name
 from .errors import MusicSourceError
 from .export import write_playlist
 from .fetcher import Fetcher
@@ -146,19 +146,15 @@ class WatchService:
         """The root `track_dest` files under; the music root is inside it."""
         return Path(str(self.cfg.get("library_root")))
 
-    def _preexisting(self, track: MusicTrack) -> str | None:
+    def _preexisting(self, track: MusicTrack, folder: str) -> str | None:
         """A file the person already had for this track, before Onyx fetched it.
 
-        The extension is unknown until a stream arrives, so the album folder is
-        the lookup: the track number or the title identifies the file.  Finding
-        one means there is nothing to download *and* no permission to retire it
-        later â€” Onyx did not put that file there.
+        The extension is unknown until a stream arrives, so the playlist folder
+        is the lookup: the track number or the title identifies the file.
+        Finding one means there is nothing to download *and* no permission to
+        retire it later â€” Onyx did not put that file there.
         """
-        album_dir = (
-            self.music_root
-            / sanitize_name(track.artist or "Unknown Artist")
-            / sanitize_name(track.album or "Unknown Album")
-        )
+        album_dir = self.music_root / folder
         candidates = audio_files(album_dir)
         if not candidates:
             return None
@@ -201,7 +197,11 @@ class WatchService:
         # itself: the row is created so the interval can retry, and the first
         # sweep reports what the source did.
         try:
-            playlist = await self.reader.read(link.source.value, link.kind, link.ref)
+            # The watch's row needs the list's name and cover, not each row's
+            # album art: the first sweep reads the list again, with covers.
+            playlist = await self.reader.read(
+                link.source.value, link.kind, link.ref, covers=False
+            )
         except MusicSourceError as exc:
             playlist = None
             name = f"{link.source.value} {link.kind.value} {link.ref}"
@@ -276,6 +276,9 @@ class WatchService:
                 error="disabled: the watch is frozen until it is switched back on",
             )
         backfill = watch["last_checked_at"] is None
+        # The folder this watch files its tracks into: one name for the folder
+        # and the m3u's stem, so the two can never drift apart.
+        folder = playlist_stem(watch["name"], str(watch.get("kind", "playlist")))
         report = SweepReport(
             watch_id=watch_id,
             name=watch["name"],
@@ -349,10 +352,11 @@ class WatchService:
                     state=DownloadState.COMPLETED,
                     path=adopted,
                     order_index=index,
+                    cover=track.cover,
                 )
                 report.reused.append(track.title)
                 continue
-            owned = self._preexisting(track)
+            owned = self._preexisting(track, folder)
             if owned is not None:
                 # The person already had this recording. It counts as
                 # accounted for, and Onyx records it with no permission to
@@ -370,6 +374,7 @@ class WatchService:
                     path=owned,
                     order_index=index,
                     downloaded=False,
+                    cover=track.cover,
                 )
                 report.reused.append(track.title)
                 continue
@@ -381,6 +386,7 @@ class WatchService:
                 staging=self.staging_root,
                 library_root=Path(str(self.cfg.get("library_root"))),
                 backfill=backfill,
+                folder=folder,
             )
             for track, result in zip(new, results):
                 key = match_key(track.artist, track.title)
@@ -398,6 +404,7 @@ class WatchService:
                         state=DownloadState.COMPLETED,
                         path=filed,
                         order_index=positions.get(key, 0),
+                        cover=track.cover,
                     )
                     report.downloaded.append(track.title)
                     # Rewritten after every completed track, so a sweep that

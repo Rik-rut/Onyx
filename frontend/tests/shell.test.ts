@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { render } from '@testing-library/svelte';
 import AppShell from '../src/components/AppShell.svelte';
 import { currentPath, navigate, route, routeSettled, setLocation } from '../src/lib/router.svelte';
-import { invalidate, refresh } from '../src/lib/stores/library.svelte';
+import { refresh } from '../src/lib/stores/library.svelte';
 import { authSettled } from '../src/lib/stores/auth.svelte';
 import { acceptMessage, backendDown, refreshFromRest, retryDelayMs } from '../src/lib/stores/queue.svelte';
 import { setSidebarCollapsed, sidebarCollapsed } from '../src/lib/stores/ui.svelte';
@@ -75,10 +75,9 @@ test('Music is a Browse destination with its own route', async () => {
   const music = browse.querySelector('[data-testid="nav-music"]');
   expect(music.getAttribute('href')).toBe('/music');
   expect(music.textContent).toContain('Music');
-  // My Media shows Library / Monitored / Queue in this test: its Music
-  // entry is badged with downloaded tracks and there are none here, and a
-  // playlist is watched rather than tracked like an episode, so that never
-  // joins the group either.
+  // My Media is Library / Monitored / Queue only: downloaded music is
+  // Library content, not its own rail entry, and a playlist is watched
+  // rather than tracked like an episode, so it never joins the group either.
   const media = rendered.container.querySelector('[data-section="media"]');
   const watched = Array.from(media.querySelectorAll('[data-nav]')).map((node) =>
     node.getAttribute('data-nav'),
@@ -148,8 +147,8 @@ test('a dead backend raises the stale-data banner and grows the backoff', async 
   globalThis.fetch = defaultFetch;
 });
 
-test('the My Media Music entry wears a downloaded-tracks badge and opens the collection', async () => {
-  let tracks: Array<Record<string, unknown>> = [
+test('My Media carries no Music entry; the collection stays a Library filter', async () => {
+  const tracks: Array<Record<string, unknown>> = [
     {
       name: 'Aurora - Singles',
       title: 'Woken',
@@ -188,39 +187,25 @@ test('the My Media Music entry wears a downloaded-tracks badge and opens the col
   const rendered = render(AppShell);
   await shellReady();
 
-  // Tracks the music path filed are My Media content: the rail carries its
-  // own entry, badged with how many exist, and it opens the Library view
-  // filtered to music, which is where those tracks are listed.
+  // Downloaded music is Library content: even with tracks filed, the rail
+  // does not grow its own Music entry, and the Library view is where those
+  // tracks are listed.
   const media = rendered.container.querySelector('[data-section="media"]');
-  const entry = media.querySelector('[data-testid="nav-library-kind-music"]');
-  expect(entry?.getAttribute('data-nav')).toBe('/library?kind=music');
-  expect(entry.textContent).toContain('Music');
-  expect(entry.querySelector('[data-testid="nav-count-music"]')?.textContent?.trim()).toBe('1');
+  const watched = Array.from(media.querySelectorAll('[data-nav]')).map((node) =>
+    node.getAttribute('data-nav'),
+  );
+  expect(watched).toEqual(['/library', '/monitored', '/queue']);
+  expect(media.querySelector('[data-testid="nav-library-kind-music"]')).toBeNull();
 
-  // The router's signal is captured before the click: it fires when the
-  // route re-parses, so awaiting it afterwards would wait for a change
-  // that already happened.
+  // The old address still lands: a saved /library?kind=music bookmark opens
+  // the Library view with the music filter applied.
   const toCollection = routeSettled();
-  entry.click();
+  navigate('/library?kind=music');
   await toCollection;
   expect(currentPath()).toBe('/library');
   expect(route()?.params?.kind).toBe('music');
-  expect(rendered.container.querySelector('[data-testid="view-label"]')?.textContent).toBe('Music Library');
-  // Exactly one My Media entry lights up: the collection they are in, not
-  // the plain Library view that shares its route.
-  expect(entry.getAttribute('aria-current')).toBe('page');
-  expect(rendered.container.querySelector('[data-nav="/library"]')?.hasAttribute('aria-current')).toBe(false);
-
-  // With nothing downloaded the entry leaves the rail: a Music link that
-  // opens an empty collection is a dead end rather than a destination.
-  tracks = [];
-  invalidate();
-  await refresh();
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    if (media.querySelector('[data-testid="nav-library-kind-music"]') === null) break;
-    await null;
-  }
-  expect(media.querySelector('[data-testid="nav-library-kind-music"]')).toBeNull();
+  expect(rendered.container.querySelector('[data-testid="view-label"]')?.textContent).toBe('Library');
+  expect(rendered.container.querySelector('[data-nav="/library"]')?.hasAttribute('aria-current')).toBe(true);
 
   globalThis.fetch = defaultFetch;
 });

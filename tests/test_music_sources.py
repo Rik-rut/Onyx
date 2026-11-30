@@ -53,6 +53,33 @@ def embed_html(rows: list[dict], name: str = "Today's Top Hits", next_cursor: st
     return f'<html><script id="__NEXT_DATA__" type="application/json">{blob}</script></html>'
 
 
+def track_html(art: str) -> str:
+    """The shape of a track's embed page: the entity names a visualIdentity.
+
+    The image list is what carries the album cover — the largest of them, the
+    640px one, is the art the library row should show.
+    """
+    entity = {
+        "type": "track",
+        "name": "Track 1",
+        "uri": "spotify:track:TRK001",
+        "id": "TRK001",
+        "title": "Track 1",
+        "artists": [{"name": "Artist 1"}],
+        "duration": 181_000,
+        "isPlayable": True,
+        "visualIdentity": {
+            "image": [
+                {"url": "https://i.scdn.co/small.jpg", "maxWidth": 300, "maxHeight": 300},
+                {"url": art, "maxWidth": 640, "maxHeight": 640},
+            ]
+        },
+    }
+    payload = {"props": {"pageProps": {"state": {"data": {"entity": entity}}}}}
+    blob = json.dumps(payload)
+    return f'<html><script id="__NEXT_DATA__" type="application/json">{blob}</script></html>'
+
+
 def row(index: int, playable: bool = True, art: str = "") -> dict:
     """One Spotify track row: uri carries the id, subtitle is the artist line.
 
@@ -372,6 +399,22 @@ def test_a_link_onyx_cannot_read_is_none_rather_than_a_guess():
     assert parse_link("") is None
 
 
+def test_an_unreadable_track_link_is_a_refusal_with_a_reason_not_a_crash():
+    """A bare track URL is a link the embed reader cannot list: the page is a
+    player, not a track list.  ``resolve`` hands the reader's sentence back as
+    a named refusal so the route can say why, instead of raising into a bare
+    500 that tells a person nothing."""
+    music = MusicSources(
+        cfg(),
+        spotify=Boom("Spotify's page carried no track list"),
+        deezer=Calm(),
+        youtube=Silent(),
+    )
+    playlist, errors = asyncio.run(music.resolve("https://open.spotify.com/track/TRK001"))
+    assert playlist is None
+    assert errors == {"spotify": "Spotify's page carried no track list"}
+
+
 # ---------------------------------------------------------------------------
 # 3.4 failure isolation
 
@@ -385,7 +428,7 @@ class Boom:
     def _fail(self):
         raise MusicSourceError("spotify", self.message)
 
-    async def read(self, kind, ref):  # noqa: ANN001 - duck-typed client
+    async def read(self, kind, ref, covers: bool = True):  # noqa: ANN001 - duck-typed client
         self._fail()
 
     async def trending(self, limit: int = 0):
@@ -413,7 +456,7 @@ class Calm:
     async def search_cards(self, query, limit: int = 0):
         return [], []
 
-    async def read(self, kind, ref):
+    async def read(self, kind, ref, covers: bool = True):
         return None
 
 
@@ -429,7 +472,7 @@ class Silent:
     async def search_cards(self, query, limit: int = 0):
         return [], []
 
-    async def read(self, kind, ref):
+    async def read(self, kind, ref, covers: bool = True):
         return None
 
     async def _page(self, url: str) -> str:
@@ -526,6 +569,54 @@ def test_every_spotify_row_inherits_the_playlist_cover():
     assert all(track.cover for track in playlist.tracks)
 
 
+def test_spotify_rows_get_their_albums_covers_from_their_own_pages():
+    """A playlist spanning many albums: each row's own page is read for the
+    album's cover, so the grid shows the album a track belongs to, not the
+    list it was pasted from.  A page that refuses costs that row alone — it
+    falls back to the list's cover instead of failing the read.
+    """
+    with respx.mock:
+        respx.get(f"{EMBED}/playlist/XYZ").mock(
+            return_value=httpx.Response(200, text=embed_html([row(1), row(2)]))
+        )
+        respx.get(f"{EMBED}/track/TRK001").mock(
+            return_value=httpx.Response(200, text=track_html("https://i.scdn.co/album-1.jpg"))
+        )
+        respx.get(f"{EMBED}/track/TRK002").mock(
+            return_value=httpx.Response(403, text="denied")
+        )
+        playlist = asyncio.run(
+            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "XYZ")
+        )
+    assert playlist is not None
+    # The 640px image wins over the 300px one: the row shows the album, sharp.
+    assert playlist.tracks[0].cover == "https://i.scdn.co/album-1.jpg"
+    assert playlist.tracks[1].cover == "https://i.scdn.co/big.jpg", "a refusal: the list's cover"
+
+
+def test_a_read_without_covers_does_not_read_the_rows_own_pages():
+    """A rail that only needs a name and a list does not pay for 50 album covers."""
+    with respx.mock:
+        respx.get(f"{EMBED}/playlist/XYZ").mock(
+            return_value=httpx.Response(200, text=embed_html([row(1), row(2)]))
+        )
+        respx.get(f"{EMBED}/track/TRK001").mock(
+            return_value=httpx.Response(200, text=track_html("https://i.scdn.co/album-1.jpg"))
+        )
+        playlist = asyncio.run(
+            SpotifyClient(cfg(), http=httpx.AsyncClient()).read(
+                MusicKind.PLAYLIST, "XYZ", covers=False
+            )
+        )
+    assert playlist is not None
+    # No track page was read, so nothing inherited the album's art — the list
+    # cover filled both rows, exactly the pre-enrichment behaviour.
+    assert [track.cover for track in playlist.tracks] == [
+        "https://i.scdn.co/big.jpg",
+        "https://i.scdn.co/big.jpg",
+    ]
+
+
 def test_a_deezer_read_gives_every_row_its_own_album_art():
     """Deezer is the opposite case: its rows carry art, so nothing is inherited."""
     with respx.mock:
@@ -591,7 +682,7 @@ class Railed:
     def __init__(self, rails: dict[str, list[MusicTrack]]) -> None:
         self.rails = rails
 
-    async def read(self, kind, ref):  # noqa: ANN001 - duck-typed client
+    async def read(self, kind, ref, covers: bool = True):  # noqa: ANN001 - duck-typed client
         tracks = self.rails.get(ref)
         if tracks is None:
             return None
@@ -643,10 +734,10 @@ def test_one_rail_down_costs_only_its_own_rows():
     the source reports no error, because the source as a whole answered."""
 
     class PartiallyDown(Railed):
-        async def read(self, kind, ref):  # noqa: ANN001
+        async def read(self, kind, ref, covers: bool = True):  # noqa: ANN001
             if ref == SPOTIFY_RAILS[1][0]:
                 raise MusicSourceError("spotify", "rail down")
-            return await super().read(kind, ref)
+            return await super().read(kind, ref, covers=covers)
 
     music = MusicSources(
         cfg(),
@@ -662,7 +753,7 @@ def test_one_rail_down_costs_only_its_own_rows():
 
 def test_every_rail_down_is_the_source_failing():
     class AllDown:
-        async def read(self, kind, ref):  # noqa: ANN001
+        async def read(self, kind, ref, covers: bool = True):  # noqa: ANN001
             raise MusicSourceError("spotify", "connection reset")
 
     music = MusicSources(cfg(), spotify=AllDown(), deezer=Silent(), youtube=Silent())

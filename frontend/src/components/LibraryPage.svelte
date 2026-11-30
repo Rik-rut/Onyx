@@ -181,10 +181,10 @@
   ]);
   const searchQuery = $derived(route()?.params?.q ?? '');
 
-  // The My Media Music entry reaches this view as `/library?kind=music`, so
-  // the address chooses the collection. Only a *change* in the address is
-  // applied, which is what keeps a pill click on the plain Library address
-  // from being undone by the URL that did not change.
+  // A saved `/library?kind=music` bookmark reaches this view filtered to
+  // downloaded tracks, so the address chooses the collection. Only a
+  // *change* in the address is applied, which is what keeps a pill click on
+  // the plain Library address from being undone by the URL that did not change.
   const collectionKind = $derived(route()?.params?.kind ?? '');
   let appliedKind = '';
   $effect(() => {

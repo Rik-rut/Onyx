@@ -268,6 +268,70 @@ def test_a_pre_existing_database_gains_the_music_tables(tmp_path):
     reopened.close()
 
 
+def test_the_watch_track_cover_column_is_fresh_and_migrates(tmp_path):
+    """A first-ever database has the column in its schema, and a pre-cover
+    database gains it through `_migrate`, the way the `downloads` columns do.
+    A row recorded before the column existed reads as no artwork, and a new
+    row round-trips its cover."""
+    import sqlite3
+
+    path = tmp_path / "arr.db"
+    db = DB(path)
+    key = db.link_key("spotify", "playlist", "COVER1")
+    watch_id, created = db.add_music_watch(
+        link_key=key,
+        source="spotify",
+        kind="playlist",
+        ref="COVER1",
+        url="https://open.spotify.com/playlist/COVER1",
+        name="Cover Test",
+        cover="https://c/playlist.jpg",
+        interval_minutes=60,
+    )
+    assert created and watch_id > 0
+    db.add_music_watch_track(
+        watch_id,
+        match_key="artist|one",
+        source_id="TRK1",
+        artist="Artist",
+        album="Album",
+        title="One",
+        state=DownloadState.COMPLETED,
+        path="Artist/Album/01 - One.mp3",
+        order_index=1,
+        cover="https://c/album1.jpg",
+    )
+    assert db.music_watch_track(watch_id, "artist|one")["cover"] == "https://c/album1.jpg"
+    db.close()
+
+    # Simulate a pre-cover database by dropping the column out of a live one,
+    # then reopen: the migration adds it back, and the old row reads empty.
+    old = sqlite3.connect(str(path))
+    old.execute("ALTER TABLE music_watch_tracks DROP COLUMN cover")
+    old.commit()
+    old.close()
+
+    reopened = DB(path)
+    cols = {r["name"] for r in reopened._conn.execute("PRAGMA table_info(music_watch_tracks)")}
+    assert "cover" in cols, "the additive migration ran"
+    legacy = reopened.music_watch_track(watch_id, "artist|one")
+    assert legacy["cover"] in (None, ""), "a pre-cover row reads as no artwork"
+    reopened.add_music_watch_track(
+        watch_id,
+        match_key="artist|two",
+        source_id="TRK2",
+        artist="Artist",
+        album="Album",
+        title="Two",
+        state=DownloadState.COMPLETED,
+        path="Artist/Album/02 - Two.mp3",
+        order_index=2,
+        cover="https://c/album2.jpg",
+    )
+    assert reopened.music_watch_track(watch_id, "artist|two")["cover"] == "https://c/album2.jpg"
+    reopened.close()
+
+
 def test_the_watch_list_is_newest_first(tmp_path):
     """Task 11.5: a pasted playlist appears at the top of the list, not the bottom.
 

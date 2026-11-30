@@ -457,6 +457,10 @@ export interface MusicSearchRow {
   cover?: string;
   source: string;
   media_type: 'music';
+  /** The row's own identity, so a download names the recording it listed
+   * rather than asking the source to guess from the title. */
+  source_id?: string;
+  track_number?: number | null;
 }
 
 export function musicSearchRows(payload: MusicSearchPayload): MusicSearchRow[] {
@@ -473,6 +477,8 @@ export function musicSearchRows(payload: MusicSearchPayload): MusicSearchRow[] {
       cover: track.cover,
       source: track.source,
       media_type: 'music',
+      source_id: track.source_id,
+      track_number: track.track_number,
     });
   }
   for (const [kind, cards] of [['album', payload.albums ?? []], ['playlist', payload.playlists ?? []]] as const) {

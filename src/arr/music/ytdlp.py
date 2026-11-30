@@ -122,8 +122,13 @@ BOT_BLOCKED = ("sign in to confirm", "confirm you're not a bot", "age-restricted
 
 
 def _cookie_args(cfg: Config) -> list[str]:
-    """Cookies recover a signed-in session when YouTube bot-blocks Onyx."""
-    path = (cfg.get("music_cookies_file") or "").strip()
+    """Cookies recover a signed-in session when YouTube bot-blocks Onyx.
+
+    The key is ``cookies_file``: the one the config template and the README
+    document, and the one a person looks for when the bot-block message names
+    it.
+    """
+    path = (cfg.get("cookies_file") or "").strip()
     if path and Path(path).expanduser().is_file():
         return ["--cookies", str(Path(path).expanduser())]
     return []
@@ -142,7 +147,7 @@ async def fetch_audio(
     url: str,
     workdir: Path,
     *,
-    out_name: str = "%(track_id)s.%(ext)s",
+    out_name: str = "%(id)s.%(ext)s",
     to_mp3: bool = False,
     timeout: float = YTDLP_TIMEOUT,
     track_id: str = "",
@@ -153,13 +158,25 @@ async def fetch_audio(
     so the payload is whatever appears there rather than something Onyx has
     to name.  ``error`` names the cause when nothing came down.
 
-    ``track_id`` is the recording's own id (the output template names the
-    file after it).  When it is given, a clean exit that left no *new* file
-    reuses an earlier attempt's file instead of failing: yt-dlp exits zero
-    when the target already exists rather than re-downloading it, so a retry
-    of the same recording would otherwise read as "success, no file".
+    The output template names the file after the recording's own id (``%(id)s``)
+    — the same value passed as ``track_id`` — so every track in a batch writes
+    its own staging file and a concurrent fetch of another track cannot be
+    mistaken for this one's payload.  The old ``%(track_id)s`` template
+    rendered as ``NA.<ext>`` for YouTube Music streams, where that field is
+    not filled in, so a shared staging folder filled with one name and every
+    later track read as "already downloaded".  When ``track_id`` is given, a
+    clean exit that left no *new* file reuses an earlier attempt's file
+    instead of failing: yt-dlp exits zero when the target already exists
+    rather than re-downloading it, so a retry of the same recording would
+    otherwise read as "success, no file".
     """
     workdir.mkdir(parents=True, exist_ok=True)
+    # A leftover NA.* file from the old output template would otherwise be
+    # read as "the file is already there" and block the download: delete it
+    # before the fetch, so the fresh-file check only sees what this run wrote.
+    for stale in workdir.glob("NA.*"):
+        if stale.is_file():
+            stale.unlink()
     before = {p.name for p in workdir.iterdir()}
     args = [
         "--no-playlist",
@@ -189,7 +206,7 @@ async def fetch_audio(
         if any(marker in lowered for marker in BOT_BLOCKED):
             return (
                 False,
-                "YouTube refused the request as a bot; set music.cookies_file "
+                "YouTube refused the request as a bot; set cookies_file "
                 "to a Netscape cookies file from a signed-in session",
                 None,
             )
@@ -270,7 +287,7 @@ async def fetch_clip(
         if any(marker in lowered for marker in BOT_BLOCKED):
             return (
                 False,
-                "YouTube refused the request as a bot; set music.cookies_file "
+                "YouTube refused the request as a bot; set cookies_file "
                 "to a Netscape cookies file from a signed-in session",
                 None,
             )

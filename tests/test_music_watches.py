@@ -63,6 +63,7 @@ def mt(
     number: int | None = None,
     duration_seconds: int = 180,
     source_id: str | None = None,
+    cover: str = "",
 ) -> MusicTrack:
     return MusicTrack(
         source=MusicSource.SPOTIFY,
@@ -73,6 +74,7 @@ def mt(
         track_number=number if number is not None else index,
         duration_ms=duration_seconds * 1000,
         order=index,
+        cover=cover,
     )
 
 
@@ -95,7 +97,7 @@ class FakeSources:
         self.error = error
         self.reads = 0
 
-    async def read(self, source, kind, ref):
+    async def read(self, source, kind, ref, covers: bool = True):
         self.reads += 1
         if self.error:
             raise MusicSourceError(source, self.error)
@@ -118,8 +120,8 @@ class StubFetcher:
         self.seen: list[str] = []
         self.paces: list[bool] = []
 
-    async def fetch_batch(self, tracks, *, staging, library_root, backfill=False):
-        from arr.importer.layout import track_dest
+    async def fetch_batch(self, tracks, *, staging, library_root, backfill=False, folder=None):
+        from arr.importer.layout import playlist_track_dest, track_dest
 
         self.seen.extend(t.title for t in tracks)
         self.paces.append(backfill)
@@ -137,14 +139,19 @@ class StubFetcher:
                     )
                 )
                 continue
-            dest = track_dest(
-                library_root,
-                track.artist,
-                track.album,
-                track.track_number,
-                track.title,
-                ".mp3",
-            )
+            if folder:
+                dest = playlist_track_dest(
+                    library_root, folder, track.track_number, track.title, ".mp3"
+                )
+            else:
+                dest = track_dest(
+                    library_root,
+                    track.artist,
+                    track.album,
+                    track.track_number,
+                    track.title,
+                    ".mp3",
+                )
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(b"audio")
             out.append(
@@ -201,7 +208,7 @@ def test_adding_a_watch_files_every_track_the_playlist_lists_at_once(tmp_path: P
     assert watch["source"] == "spotify" and watch["kind"] == "playlist"
     assert watch["interval_minutes"] == 15 and watch["cover"] == "https://c/1.jpg"
     assert watch["last_checked_at"] is not None, "the first check is immediate"
-    assert (music_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3").is_file()
+    assert (music_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3").is_file()
     assert len(db.music_watch_tracks(watch["id"])) == 2
 
 
@@ -233,6 +240,19 @@ def test_the_default_interval_comes_from_config(tmp_path: Path):
 
 # ---------------------------------------------------------------------------
 # 5.3 the incremental sweep
+
+
+def test_a_sweep_records_the_track_s_own_artwork(tmp_path: Path):
+    """The sweep stores each track's album cover, so the library can render it
+    instead of the watch's playlist cover; a track the source gives no art for
+    records nothing, and nothing is invented."""
+    service, db = build(
+        tmp_path, [mt(1, cover="https://c/album1.jpg"), mt(2, cover="")]
+    )
+    watch, _ = asyncio.run(service.add(PLAYLIST_URL))
+    rows = {row["title"]: row for row in db.music_watch_tracks(watch["id"])}
+    assert rows["Track 1"]["cover"] == "https://c/album1.jpg", "the track's own art is recorded"
+    assert rows["Track 2"]["cover"] == "", "no art supplied means nothing is invented"
 
 
 def test_only_a_track_new_to_the_playlist_is_downloaded(tmp_path: Path):
@@ -315,7 +335,7 @@ def test_moving_a_downloaded_file_does_not_fetch_it_again(tmp_path: Path):
     fetcher = StubFetcher()
     service = WatchService(cfg(tmp_path), DB(tmp_path / "arr.db"), sources=sources, fetcher=fetcher)
     asyncio.run(service.add(PLAYLIST_URL))
-    filed = music_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3"
+    filed = music_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3"
     filed.replace(tmp_path / "somewhere else.mp3")
 
     asyncio.run(service.sweep(1))
@@ -342,7 +362,7 @@ def test_a_disabled_watch_downloads_nothing_prunes_nothing_and_stays_unchecked(t
     assert report.error.startswith("disabled"), report.error
     assert fetcher.seen == [] and report.pruned == []
     assert service.db.music_watch(watch["id"])["last_checked_at"] == before, "frozen, not skipped"
-    assert (music_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3").is_file()
+    assert (music_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3").is_file()
 
 
 def test_re_enabling_a_watch_re_syncs_it_and_keeps_its_interval(tmp_path: Path):
@@ -376,7 +396,7 @@ def test_a_partial_read_downloads_what_it_saw_and_removes_nothing(tmp_path: Path
     report = asyncio.run(service.sweep(1))
     assert report.complete is False
     assert report.pruned == [], "absent from a partial read means nothing"
-    assert (music_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3").is_file()
+    assert (music_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3").is_file()
     assert len(service.db.music_watch_tracks(1)) == 3
 
 
@@ -401,26 +421,31 @@ def test_a_pruned_track_moves_to_the_music_trash_and_leaves_the_watch(tmp_path: 
 
     report = asyncio.run(service.sweep(1))
     assert report.pruned == ["Track 1"]
-    filed = music_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3"
-    trashed = trash_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3"
+    filed = music_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3"
+    trashed = trash_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3"
     assert not filed.exists(), "the library no longer holds it"
     assert trashed.is_file(), "and it is recoverable, not deleted"
     pruned_row = service.db.music_watch_track(1, match_key("Artist One", "Track 1"))
     assert pruned_row is None, "the watch's list shrank"
     listed = read_playlist(
-        music_root(tmp_path) / playlist_file_name("Today's Top Hits")
+        music_root(tmp_path) / "Todays Top Hits" / playlist_file_name("Today's Top Hits")
     )
-    assert [e.path for e in listed] == ["Artist One/Album One/02 - Track 2.mp3"]
+    assert [e.path for e in listed] == ["02 - Track 2.mp3"]
 
 
-def test_an_emptied_album_folder_is_pruned_but_the_music_root_is_not(tmp_path: Path):
+def test_an_emptied_playlist_folder_keeps_its_file_but_the_tracks_are_gone(tmp_path: Path):
     sources = FakeSources([mt(1)])
     service = service_with(tmp_path, sources, StubFetcher())
     asyncio.run(service.add(PLAYLIST_URL))
     sources.tracks = []
     asyncio.run(service.sweep(1))
     assert music_root(tmp_path).is_dir(), "the folder the server scans never goes"
-    assert not (music_root(tmp_path) / "Artist One").exists(), "the emptied album folder does"
+    assert not (music_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3").exists()
+    # The folder itself survives: the watch's exported file lives in it, and
+    # an emptied playlist is a file the server should still be able to open.
+    assert (
+        music_root(tmp_path) / "Todays Top Hits" / "Todays Top Hits.m3u"
+    ).is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -429,9 +454,9 @@ def test_an_emptied_album_folder_is_pruned_but_the_music_root_is_not(tmp_path: P
 
 def test_a_track_the_user_already_owned_survives_leaving_the_playlist(tmp_path: Path):
     """Onyx pulled the song in; the person had owned it a minute before."""
-    album = music_root(tmp_path) / "Artist One" / "Album One"
-    album.mkdir(parents=True)
-    owned = album / "01 - Track 1.flac"
+    folder = music_root(tmp_path) / "Todays Top Hits"
+    folder.mkdir(parents=True)
+    owned = folder / "01 - Track 1.flac"
     owned.write_bytes(b"the person's own copy")
 
     sources = FakeSources([mt(1)])
@@ -482,14 +507,16 @@ def test_one_watch_dropping_a_shared_track_keeps_the_file(tmp_path: Path):
     service.sources = first_sources
     report = asyncio.run(service.sweep(1))
     assert report.pruned == ["Track 1"], "the watch's list shrinks"
-    filed = music_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3"
+    filed = music_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3"
     assert filed.is_file(), "the other watch still wants it, so the file stays"
     assert not any(trash_root(tmp_path).rglob("*.mp3")) if trash_root(tmp_path).exists() else True
     assert second["name"] == "Chill Hits"
     listed = read_playlist(
-        music_root(tmp_path) / playlist_file_name("Chill Hits")
+        music_root(tmp_path) / "Chill Hits" / playlist_file_name("Chill Hits")
     )
-    assert [e.path for e in listed] == ["Artist One/Album One/01 - Track 1.mp3"]
+    # The file lives in the first watch's folder: the second watch's m3u
+    # lists it with a relative hop.
+    assert [e.path for e in listed] == ["../Todays Top Hits/01 - Track 1.mp3"]
 
 
 # ---------------------------------------------------------------------------
@@ -502,7 +529,7 @@ def test_a_trashed_file_inside_the_window_is_still_recoverable(tmp_path: Path):
     asyncio.run(service.add(PLAYLIST_URL))
     sources.tracks = []
     asyncio.run(service.sweep(1))
-    trashed = trash_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3"
+    trashed = trash_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3"
     assert trashed.is_file()
     now = time.time()
     assert service.purge_trash(now=now - 3 * 86_400) == 0, "three days in: still there"
@@ -515,7 +542,7 @@ def test_a_trashed_file_past_the_window_is_deleted(tmp_path: Path):
     asyncio.run(service.add(PLAYLIST_URL))
     sources.tracks = []
     asyncio.run(service.sweep(1))
-    trashed = trash_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3"
+    trashed = trash_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3"
     old = time.time() - 20 * 86_400
     os.utime(trashed, (old, old))
     assert service.purge_trash(now=time.time()) == 1
@@ -529,7 +556,7 @@ def test_retention_does_not_depend_on_any_watch_being_enabled(tmp_path: Path):
     sources.tracks = []
     asyncio.run(service.sweep(1))
     service.set_enabled(1, False)
-    trashed = trash_root(tmp_path) / "Artist One" / "Album One" / "01 - Track 1.mp3"
+    trashed = trash_root(tmp_path) / "Todays Top Hits" / "01 - Track 1.mp3"
     old = time.time() - 30 * 86_400
     os.utime(trashed, (old, old))
     assert service.purge_trash(now=time.time()) == 1, "a switched-off watch holds nothing hostage"

@@ -56,7 +56,9 @@ class ScriptedSources:
         self.tracks = list(tracks if tracks is not None else [])
         self.reads = 0
 
-    async def read(self, source: str, kind: MusicKind, ref: str) -> MusicPlaylist:
+    async def read(
+        self, source: str, kind: MusicKind, ref: str, covers: bool = True
+    ) -> MusicPlaylist:
         self.reads += 1
         return MusicPlaylist(
             source=MusicSource(source),
@@ -130,10 +132,9 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
     watch, created = asyncio.run(service.add(MIX_URL))
     assert created is True
     music_root = service.music_root
-    first = music_root / "Artist One" / "Album One" / "01 - Track 1.m4a"
-    second = music_root / "Artist One" / "Album One" / "02 - Track 2.m4a"
-    # Files land in the artist/album layout, not in staging.
-    # Files land in the artist/album layout, not in staging.
+    # A watch files its tracks flat in the folder the playlist is named for.
+    first = music_root / "Weekly Mix" / "01 - Track 1.m4a"
+    second = music_root / "Weekly Mix" / "02 - Track 2.m4a"
     assert first.is_file() and second.is_file()
     assert not service.staging_root.exists() or not list(service.staging_root.glob("*.m4a"))
     # Stored state, not a folder scan, is what says a track is on disk.
@@ -142,9 +143,10 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
     assert {row["state"] for row in rows} <= DONE_STATES
     # Onyx filed these files itself, so it may retire them later.
     assert all(row["downloaded"] == 1 for row in rows)
-    assert all(str(row["path"]).startswith("Artist One/Album One/") for row in rows)
+    assert all(str(row["path"]).startswith("Weekly Mix/") for row in rows)
 
-    exported = music_root / playlist_file_name(watch["name"], watch["kind"])
+    # The m3u sits inside the same folder, so its entries are siblings.
+    exported = music_root / "Weekly Mix" / playlist_file_name(watch["name"], watch["kind"])
     assert exported.is_file()
     raw = exported.read_bytes()
     # The media-server contract: UTF-8 without BOM, LF endings, relative paths.
@@ -156,7 +158,7 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
         "Artist One - Track 2",
     ]
     assert [entry.duration_seconds for entry in entries] == [180, 180]
-    assert entries[0].path == "Artist One/Album One/01 - Track 1.m4a"
+    assert entries[0].path == "01 - Track 1.m4a"
 
     # The playlist grew: only the new track is fetched, and the file follows.
     sources.tracks = [mt(1), mt(2), mt(3)]
@@ -177,9 +179,7 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
     dropped = asyncio.run(service.sweep(int(watch["id"])))
     assert dropped.pruned == ["Track 2"]
     assert not second.exists()
-    assert (
-        service.trash_root / "Artist One" / "Album One" / "02 - Track 2.m4a"
-    ).is_file()
+    assert (service.trash_root / "Weekly Mix" / "02 - Track 2.m4a").is_file()
     entries = read_playlist(exported)
     assert [entry.title for entry in entries] == [
         "Artist One - Track 1",
@@ -187,5 +187,5 @@ def test_a_watch_files_its_list_then_retires_what_left(tmp_path: Path) -> None:
     ]
     assert "Track 2" not in exported.read_text(encoding="utf-8")
     # The remaining files were never touched by the prune.
-    third = music_root / "Artist One" / "Album One" / "03 - Track 3.m4a"
+    third = music_root / "Weekly Mix" / "03 - Track 3.m4a"
     assert first.is_file() and third.is_file()

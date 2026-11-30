@@ -31,10 +31,6 @@
       if (current.params.category === 'anime') return 'Trending Anime';
       return 'Trending Movies';
     }
-    // The My Media Music entry reaches the Library view filtered to
-    // downloaded tracks, so naming that chip 'Music Library' is what keeps
-    // it from reading 'Library' over a collection a person chose on purpose.
-    if (current.view === 'library' && current.params.kind === 'music') return 'Music Library';
     return labels[current.view] ?? 'Discover';
   });
   const live = $derived(wsConnected());

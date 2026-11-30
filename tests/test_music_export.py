@@ -103,6 +103,9 @@ def test_the_exported_file_carries_durations_titles_and_relative_paths(tmp_path:
     rows = [track(1, order=1, music_root=root), track(2, order=2, music_root=root)]
     written = write_playlist(root, "Charts", rows)
     assert written is not None and written.is_file()
+    # The file sits inside the folder the tracks are filed in, so its entries
+    # are siblings of the file itself.
+    assert written.parent.name == "Charts"
     assert written.name == "Charts.m3u"
     text = written.read_text(encoding="utf-8")
     assert text.splitlines()[0] == "#EXTM3U"
@@ -126,10 +129,13 @@ def test_entries_resolve_from_a_different_mount_root(tmp_path: Path):
     mirror.mkdir(parents=True)
     (mirror / "Kali Zaythet").mkdir(parents=True)
     (root / "Kali Zaythet" / "Re Rewind").replace(mirror / "Kali Zaythet" / "Re Rewind")
+    (mirror / "Charts").mkdir()
 
+    # The entry resolves from the m3u's own folder, not from the music root.
     entries = read_playlist(written)
     assert len(entries) == 1
-    assert (mirror / entries[0].path).is_file(), "the entry resolves under a foreign root"
+    base = mirror / "Charts"
+    assert (base / entries[0].path).is_file(), "the entry resolves under a foreign root"
     assert entries[0].duration_seconds == 181
     assert entries[0].title == "Kali Zaythet - Say You Love Me"
 
@@ -156,10 +162,13 @@ def test_out_of_order_completions_still_produce_ordered_entries(tmp_path: Path):
     ]
     written = write_playlist(root, "Charts", rows)
     entries = read_playlist(written)
+    # The files sit outside the m3u's own folder in this fixture, so the
+    # entries carry a relative hop; inside a real playlist folder they are
+    # bare siblings.
     assert [e.path for e in entries] == [
-        "Kali Zaythet/Re Rewind/01 - Say You Love Me.mp3",
-        "Kali Zaythet/Re Rewind/02 - Say You Love Me.mp3",
-        "Kali Zaythet/Re Rewind/03 - Say You Love Me.mp3",
+        "../Kali Zaythet/Re Rewind/01 - Say You Love Me.mp3",
+        "../Kali Zaythet/Re Rewind/02 - Say You Love Me.mp3",
+        "../Kali Zaythet/Re Rewind/03 - Say You Love Me.mp3",
     ]
 
 
@@ -202,7 +211,7 @@ def test_a_prune_rewrites_the_file_in_the_same_operation(tmp_path: Path):
     (root / rows[0]["path"]).unlink()
     written = write_playlist(root, "Charts", rows)
     entries = read_playlist(written)
-    assert [e.path for e in entries] == ["Kali Zaythet/Re Rewind/02 - Say You Love Me.mp3"]
+    assert [e.path for e in entries] == ["../Kali Zaythet/Re Rewind/02 - Say You Love Me.mp3"]
 
 
 # ---------------------------------------------------------------------------
@@ -214,7 +223,7 @@ def test_a_disabled_watch_does_not_rewrite_its_file(tmp_path: Path):
     service, database, library = service_with(tmp_path)
     filed_row(tmp_path, database, library)
     assert service.write_playlist(1) is not None
-    exported = library / "music" / playlist_file_name("Charts")
+    exported = library / "music" / "Charts" / playlist_file_name("Charts")
     assert exported.is_file()
     exported.unlink()
 
@@ -274,7 +283,7 @@ def test_the_file_is_utf8_without_a_bom_and_with_lf_endings(tmp_path: Path):
 
 def test_a_server_exported_m3u8_is_read_as_the_same_playlist(tmp_path: Path):
     root = tmp_path / "library" / "music"
-    target = root / "Charts.m3u8"
+    target = root / "Charts" / "Charts.m3u8"
     target.parent.mkdir(parents=True)
     target.write_text(
         "#EXTM3U\r\n"
@@ -300,5 +309,7 @@ def test_find_playlist_file_reports_nothing_when_there_is_no_file(tmp_path: Path
     root = tmp_path / "library" / "music"
     root.mkdir(parents=True)
     assert find_playlist_file(root, "Charts") is None
-    (root / "Charts.m3u").write_text("#EXTM3U\n", encoding="utf-8")
-    assert find_playlist_file(root, "Charts") == root / "Charts.m3u"
+    target = root / "Charts" / "Charts.m3u"
+    target.parent.mkdir(parents=True)
+    target.write_text("#EXTM3U\n", encoding="utf-8")
+    assert find_playlist_file(root, "Charts") == target

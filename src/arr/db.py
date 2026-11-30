@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS music_watch_tracks (
     downloaded INTEGER NOT NULL DEFAULT 1,
     order_index INTEGER NOT NULL DEFAULT 0,
     reason TEXT,
+    cover TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     PRIMARY KEY (watch_id, match_key)
@@ -158,6 +159,7 @@ CREATE TABLE IF NOT EXISTS music_watch_tracks (
     downloaded INTEGER NOT NULL DEFAULT 1,
     order_index INTEGER NOT NULL DEFAULT 0,
     reason TEXT,
+    cover TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     PRIMARY KEY (watch_id, match_key)
@@ -206,6 +208,14 @@ class DB:
             # up here, not in SCHEMA, which only runs on a first-ever database.
             self._conn.execute(MUSIC_WATCHES_SCHEMA)
             self._conn.execute(MUSIC_WATCH_TRACKS_SCHEMA)
+            # The per-track artwork column postdates the first music watches:
+            # existing rows read as an empty cover and fall back to the
+            # watch's playlist cover, which is exactly the pre-column behavior.
+            track_cols = {
+                r["name"] for r in self._conn.execute("PRAGMA table_info(music_watch_tracks)")
+            }
+            if "cover" not in track_cols:
+                self._conn.execute("ALTER TABLE music_watch_tracks ADD COLUMN cover TEXT")
             self._conn.commit()
         except sqlite3.OperationalError:
             pass
@@ -592,19 +602,22 @@ class DB:
         order_index: int = 0,
         reason: str = "",
         downloaded: bool = True,
+        cover: str = "",
     ) -> None:
         """Record one track of one watch.
 
         ``downloaded`` is the permission to retire the file later: a track the
         person already owned is accounted for by the watch without Onyx ever
-        being allowed to move it.
+        being allowed to move it.  ``cover`` is the track's own artwork — the
+        album cover the source supplied — so the library can render it
+        instead of the watch's playlist cover.
         """
         self._conn.execute(
             "INSERT OR REPLACE INTO music_watch_tracks "
             "(watch_id, match_key, source_id, artist, album, title, track_number, "
-            "duration_ms, state, path, downloaded, order_index, reason, "
+            "duration_ms, state, path, downloaded, order_index, reason, cover, "
             "created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 watch_id,
                 match_key,
@@ -619,6 +632,7 @@ class DB:
                 1 if downloaded else 0,
                 order_index,
                 reason,
+                cover,
                 time.time(),
                 time.time(),
             ),

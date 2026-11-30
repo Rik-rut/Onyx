@@ -19,7 +19,7 @@ import { findShow, invalidate, refresh } from '../src/lib/stores/library.svelte'
 import { recentSearches } from '../src/lib/stores/ui.svelte';
 
 declare const globalThis: {
-  fetch: (path: string) => {
+  fetch: (path: string, options?: { body?: string }) => {
     ok: boolean;
     status: number;
     statusText: string;
@@ -44,6 +44,7 @@ const musicPayload = {
       artist: 'Duney Soh',
       title: 'Dune',
       album: 'Singles',
+      track_number: 1,
       duration_ms: 210_000,
       cover: '',
       order: 1,
@@ -467,5 +468,51 @@ test('a TV-only title stays out of Movies and in TV Shows', async () => {
   const musicSection = rendered.container.querySelector('[data-testid="rows-music"]');
   expect(musicSection?.textContent ?? '').toContain('Naruto Main Theme');
   expect((tvSection?.textContent ?? '')).not.toContain('Main Theme');
+  globalThis.fetch = realFetch;
+});
+
+test('a music download posts the row\'s own identity, not just its title', async () => {
+  // The bug this proves fixed: the row named a recording the source already
+  // knew (source_id), and the download asked for the title alone, so the
+  // backend re-guessed and fetched a different file than the row showed.
+  tvDown = false;
+  musicDown = false;
+  let trackBody: string | null = null;
+  globalThis.fetch = (path: string, options?: { body?: string }) => {
+    const parts = path.split('?');
+    const bare = parts[0];
+    const respond = (body: unknown) => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => JSON.stringify(body),
+    });
+    if (bare === '/api/search/movies') return respond(movieResults);
+    if (bare === '/api/search/tv') return respond(tvResults);
+    if (bare === '/api/search/music') return respond(musicPayload);
+    if (bare === '/api/library') return respond(libraryPayload);
+    if (bare === '/api/music/track') {
+      trackBody = options?.body ?? null;
+      return respond({ status: 'downloaded', path: 'Duney Soh/Singles/01 - Dune.m4a', source_id: 'TRK1' });
+    }
+    throw new Error(`unmocked ${bare}`);
+  };
+  setLocation('/search', 'q=dune');
+  const rendered = render(SearchPage);
+  await lastAttempt();
+  await flush();
+  expect(music()).toHaveLength(1);
+
+  rendered.container.querySelector('[data-testid="music-download"]').click();
+  for (let attempt = 0; attempt < 12 && trackBody === null; attempt += 1) {
+    await flush();
+  }
+  expect(trackBody).not.toBeNull();
+  const payload = JSON.parse(trackBody as string);
+  expect(payload.source_id).toBe('TRK1');
+  expect(payload.album).toBe('Singles');
+  expect(payload.track_number).toBe(1);
+  expect(payload.title).toBe('Dune');
+  expect(payload.source).toBe('deezer');
   globalThis.fetch = realFetch;
 });

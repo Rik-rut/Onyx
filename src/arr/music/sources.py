@@ -182,7 +182,7 @@ def _cover(value: Any) -> str:
             if isinstance(item, str):
                 sized.append((0, item))
             elif isinstance(item, dict) and isinstance(item.get("url"), str):
-                sized.append((int(item.get("width") or 0), item["url"]))
+                sized.append((int(item.get("width") or item.get("maxWidth") or 0), item["url"]))
         return max(sized)[1] if sized else ""
     return ""
 
@@ -276,6 +276,28 @@ def _walk_for_entity(payload: Any) -> dict[str, Any]:
                 isinstance(node.get(key), list)
                 for key in ("trackList", "tracks", "topTracks", "items")
             ):
+                return node
+            stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend(v for v in node if isinstance(v, (dict, list)))
+    return {}
+
+
+def _walk_for_visual(payload: Any) -> dict[str, Any]:
+    """Find the object carrying a ``visualIdentity``, wherever the page hangs it.
+
+    A track's embed page hangs its entity in the same place as a playlist's,
+    but the entity names no track list, so :func:`_walk_for_entity` finds
+    nothing on it.  The cover is what Onyx wants from the page, so the walker
+    asks for the node that carries it.
+    """
+    stack = [payload]
+    seen = 0
+    while stack and seen < 4000:
+        node = stack.pop()
+        seen += 1
+        if isinstance(node, dict):
+            if isinstance(node.get("visualIdentity"), dict):
                 return node
             stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
         elif isinstance(node, list):
@@ -388,13 +410,57 @@ class SpotifyClient:
             raise MusicSourceError("spotify", f"Spotify answered HTTP {status}")
         return getattr(response, "text", "") or ""
 
-    async def read(self, kind: MusicKind, ref: str) -> MusicPlaylist | None:
+    async def _track_cover(self, track_id: str) -> str:
+        """The album cover from one track's embed page, ``""`` when it has none.
+
+        A playlist page names its tracks without their art, and the library
+        wants the album a track belongs to, not the list it was pasted from,
+        so each row's own page is the door.  Any failure — a shell page, a
+        refused request, a network blip — leaves the row without art and the
+        caller's fallback does the rest.
+        """
+        try:
+            payload = _next_data(await self._page(f"{EMBED_BASE}/track/{track_id}"))
+        except MusicSourceError:
+            return ""
+        entity = _walk_for_visual(payload)
+        if not entity:
+            return ""
+        visual = entity.get("visualIdentity")
+        if not isinstance(visual, dict):
+            return ""
+        return _cover(visual.get("image"))
+
+    async def _fill_track_covers(self, tracks: list[MusicTrack]) -> None:
+        """Give every artless row its album's cover, eight pages at a time.
+
+        Eight at a time: the embed page is a browser's door, and a flood of
+        parallel requests is what makes a site start refusing them.
+        """
+        gate = asyncio.Semaphore(8)
+
+        async def one(track: MusicTrack) -> None:
+            if track.cover:
+                return
+            async with gate:
+                track.cover = await self._track_cover(track.source_id)
+
+        await asyncio.gather(*(one(t) for t in tracks))
+
+    async def read(
+        self, kind: MusicKind, ref: str, covers: bool = True
+    ) -> MusicPlaylist | None:
         """Read one playlist / album / artist, paging while a cursor advances.
 
         Paging is real when the page offers a cursor.  When it hands over a
         full fifty-track tranche and no way forward the read is marked
         ``complete=False`` — Onyx downloads what it saw, and a later sweep
         declines to prune because "absent" meant nothing.
+
+        ``covers`` switches the per-track enrichment on and off: a read the
+        person is about to download (a sweep, a pasted link) pays for each
+        row's album cover, while a rail that only needs a name and a list
+        does not.
         """
         url = f"{EMBED_BASE}/{kind.value}/{ref}"
         name = subtitle = cover = ""
@@ -436,8 +502,12 @@ class SpotifyClient:
             url = cursor
         if not tracks:
             return None
-        # The embed page gives no per-track artwork, so each row inherits the
-        # list's own cover instead of rendering as a rail of initials.
+        # The list page names its tracks without their art, so each row's own
+        # embed page is read for it: the album the track belongs to.  A page
+        # that will not answer costs that row alone — it then inherits the
+        # list's own cover rather than rendering as a rail of initials.
+        if covers:
+            await self._fill_track_covers(tracks)
         _fill_covers(tracks, cover)
         return MusicPlaylist(
             source=MusicSource.SPOTIFY,
@@ -579,8 +649,14 @@ class DeezerClient:
             complete=False,
         )
 
-    async def read(self, kind: MusicKind, ref: str) -> MusicPlaylist | None:
-        """Read a Deezer playlist, album or artist (an artist fans out to its albums)."""
+    async def read(
+        self, kind: MusicKind, ref: str, covers: bool = True
+    ) -> MusicPlaylist | None:
+        """Read a Deezer playlist, album or artist (an artist fans out to its albums).
+
+        ``covers`` is accepted for the shared reader shape: Deezer's rows carry
+        their own art, so there is nothing to enrich.
+        """
         if kind is MusicKind.ARTIST:
             return await self._artist(ref)
         if kind is MusicKind.TRACK:
@@ -711,8 +787,14 @@ class YouTubeClient:
                 )
         return albums, playlists
 
-    async def read(self, kind: MusicKind, ref: str) -> MusicPlaylist | None:
-        """Read a playlist / artist / track off YouTube Music with a flat playlist read."""
+    async def read(
+        self, kind: MusicKind, ref: str, covers: bool = True
+    ) -> MusicPlaylist | None:
+        """Read a playlist / artist / track off YouTube Music with a flat playlist read.
+
+        ``covers`` is accepted for the shared reader shape: the flat entries
+        carry their own thumbnails, so there is nothing to enrich.
+        """
         cap = 200
         if kind is MusicKind.PLAYLIST:
             target = f"https://music.youtube.com/playlist?list={ref}"
@@ -857,15 +939,15 @@ class MusicSources:
     async def _rails(self, limit: int) -> list[MusicTrack]:
         """Spotify's editorial rails stand in for a trending chart it will not offer keylessly.
 
-        The rows interleave one at a time across the rails, deduplicated, so a
-        rail's inherited cover (the list each track belongs to) varies row to
-        row: the embed page gives no per-track art, and a chart of thirty
-        identical covers reads as broken rather than as one playlist.
+        The rows interleave one at a time across the rails, deduplicated.  The
+        embed page gives no per-track art, so every row of a rail inherits that
+        rail's playlist cover — a chart of thirty identical covers from one
+        list reads as broken, so the interleave is what keeps the chart varied.
         """
         client = self._client("spotify")
         outcomes = await asyncio.gather(
             *(
-                client.read(MusicKind.PLAYLIST, playlist_id)
+                client.read(MusicKind.PLAYLIST, playlist_id, covers=False)
                 for playlist_id, _label in SPOTIFY_RAILS
             ),
             return_exceptions=True,
@@ -897,7 +979,9 @@ class MusicSources:
             depth += 1
         return out
 
-    async def read(self, source: str, kind: MusicKind, ref: str) -> MusicPlaylist | None:
+    async def read(
+        self, source: str, kind: MusicKind, ref: str, covers: bool = True
+    ) -> MusicPlaylist | None:
         """Read one playlist / album / artist / track, by source, kind and id.
 
         The single door the watch sweeper, the download endpoint and the
@@ -908,7 +992,7 @@ class MusicSources:
         if source not in SOURCE_LABELS:
             raise MusicSourceError(source, "Onyx has no music reader for this source")
         try:
-            return await self._client(source).read(kind, ref)
+            return await self._client(source).read(kind, ref, covers=covers)
         except MusicSourceError:
             raise
         except DependencyUnavailable:
@@ -969,7 +1053,9 @@ class MusicSources:
         errors: dict[str, str] = {}
         for playlist_id, label in SPOTIFY_RAILS[:cap]:
             try:
-                playlist = await self._client("spotify").read(MusicKind.PLAYLIST, playlist_id)
+                playlist = await self._client("spotify").read(
+                    MusicKind.PLAYLIST, playlist_id, covers=False
+                )
             except MusicSourceError as exc:
                 errors.setdefault("spotify", _text(exc.message) or "offline")
                 continue
@@ -991,7 +1077,13 @@ class MusicSources:
         link = parse_link(url)
         if link is None:
             return None, {}
-        return await self.read(link.source.value, link.kind, link.ref), {}
+        try:
+            return await self.read(link.source.value, link.kind, link.ref), {}
+        except MusicSourceError as exc:
+            # A link the reader cannot open (a bare track URL, a region-locked
+            # list) is a refusal with a reason, not a crash: the caller turns
+            # it into a named HTTP error instead of a bare 500.
+            return None, {link.source.value: _text(exc.message) or str(exc)}
 
     async def status(self) -> dict[str, dict[str, str]]:
         """Probe each source once, for the Settings page.
@@ -1003,7 +1095,10 @@ class MusicSources:
             off = {"status": "disabled", "detail": "music is switched off"}
             return {name: dict(off) for name in SOURCE_NAMES}
         probes = {
-            "spotify": self._client("spotify").read(MusicKind.PLAYLIST, SPOTIFY_RAILS[0][0]),
+            # A probe wants a yes/no from the site, not each row's album cover.
+            "spotify": self._client("spotify").read(
+                MusicKind.PLAYLIST, SPOTIFY_RAILS[0][0], covers=False
+            ),
             "deezer": self._client("deezer").trending(1),
             "youtube_music": self._client("youtube_music").trending(1),
         }

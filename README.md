@@ -119,8 +119,9 @@ downloads/
                                      <Title> (<Year>).en.srt
   tv-shows/<Show> (<Year>)/Season NN/<Show> - S01E01 - <Episode Title>.<ext>
                                                        <...>.en.srt
+  music/<Playlist Name>/NN - <Title>.<ext>
+  music/<Playlist Name>/<Playlist Name>.m3u
   music/<Artist>/<Album>/NN - <Title>.<ext>
-  music/<Playlist Name>.m3u
 ```
 
 Files in `.incomplete/` subfolders are never treated as library. If two files
@@ -152,14 +153,17 @@ accounts. It works on a default install out of the box.
   `music_duration_tolerance_seconds` is rejected so a track is recorded as
   failed instead of filed as the wrong recording. Deezer and Spotify never
   have to supply audio.
-- **Filing** — `<Artist>/<Album>/NN - <Title>.<ext>` under the music root, with
-  Windows-safe names and a zero-padded track number, so any media server sorts
-  the album correctly.
+- **Filing** — a playlist (watched or pasted) files its tracks flat in a
+  folder named after the playlist, `music/<Playlist Name>/NN - <Title>.<ext>`,
+  with the playlist's `.m3u` inside that same folder; a single track with no
+  playlist of its own keeps the `music/<Artist>/<Album>/NN - <Title>.<ext>`
+  tree. Windows-safe names and a zero-padded track number, so any media
+  server sorts the list correctly.
 - **Visibility** — a finished track is listed where it was started and where
   it lives: the Library view shows it behind a `Music` filter, the Queue view
-  keeps it in its own labelled group fed by the watch, and the sidebar's
-  My Media `Music` entry opens that collection. Nothing about it pretends
-  to be a torrent.
+  keeps it in its own labelled group fed by the watch, and a saved
+  `/library?kind=music` bookmark opens that collection. Nothing about it
+  pretends to be a torrent.
 - **Preview** — a row can be heard before it is bought: 30 seconds of the
   same duration-matched candidate the download would have used, from a clip
   cache that is never imported and never counted as owned.
@@ -172,9 +176,9 @@ accounts. It works on a default install out of the box.
 
 A finished track has two homes, and neither is a folder a person has to open:
 
-- **Library view** — `/library` lists tracks behind a `Music` filter, and the
-  sidebar's My Media `Music` entry opens the same view already filtered
-  (`/library?kind=music`). Rows are read from the watch's own account of its
+- **Library view** — `/library` lists tracks behind a `Music` filter, and a
+  saved `/library?kind=music` bookmark opens the same view already filtered.
+  Rows are read from the watch's own account of its
   list rather than by re-walking the music folder, so the view agrees with
   the watch: artist, album, the position the track holds in the list it came
   from, and the watch that produced it. A track that has not finished, and a
@@ -185,10 +189,12 @@ A finished track has two homes, and neither is a folder a person has to open:
   once acquired, its destination under the music root. The group needs no
   daemon: with Transmission stopped it is still there, and the torrent list
   above it is unchanged by its presence.
-- **Artwork** — a row carries cover art when its source has any, and a track
-  whose own source supplies none inherits the art of the album or playlist
-  it came from. Only a row with no art at any level falls back to initials,
-  so a grid is never a field of broken images.
+- **Artwork** — a row carries cover art when its source has any. A Spotify
+  track's album cover is read from the track's own embed page, so a playlist
+  spanning many albums shows each album's art rather than the playlist's; a
+  track whose source supplies no art at all inherits the art of the album or
+  playlist it came from. Only a row with no art at any level falls back to
+  initials, so a grid is never a field of broken images.
 
 A track has no infohash, so the Queue's pause, resume, priority and
 confirmed-removal controls are offered on torrent rows only, and a music
@@ -251,8 +257,10 @@ Paste a playlist URL, choose a check interval, and Onyx keeps it in sync:
 Onyx writes files and lets your music server's own scanner do the rest — no
 server API, no credentials, and the server does not have to be running.
 
-- One `<Playlist Name>.m3u` per watched or downloaded playlist, written at
-  the **music root** (`downloads/music/`), which is the folder you point the
+- One `<Playlist Name>.m3u` per watched playlist, written **inside the
+  folder the playlist's tracks are filed in**
+  (`downloads/music/<Playlist Name>/<Playlist Name>.m3u`), under the
+  **music root** (`downloads/music/`), which is the folder you point the
   music server at. Movie and TV folders sit outside that root, so they are
   never indexed as music.
 - Entries are `#EXTM3U` / `#EXTINF:<seconds>,<Artist> - <Title>` followed by

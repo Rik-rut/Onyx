@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from arr.config.settings import Config
 from arr.core.models import DownloadState, MusicPlaylist, MusicSource, MusicTrack
 from arr.db import DB
+from arr.importer.layout import playlist_stem
 from arr.log import get_logger
 from arr.music import ytdlp
 from arr.music.errors import MusicError
@@ -369,11 +370,14 @@ async def download_playlist(request: Request, body: PlaylistDownloadRequest) -> 
         )
     service = watch_service(cfg)
     try:
+        # The same collection layout a watch uses: the playlist's own folder,
+        # tracks flat inside it, no artist/album subfolders.
         results = await service.acquirer.fetch_batch(
             playlist.tracks,
             staging=service.staging_root,
             library_root=service.library_root,
             backfill=True,
+            folder=playlist_stem(playlist.name, link.kind.value),
         )
     finally:
         service.db.close()

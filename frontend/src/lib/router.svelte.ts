@@ -24,8 +24,9 @@ export interface Match {
 }
 
 // Query parameters the SPA understands; anything else is dropped. `kind`
-// selects which collection a Library view is showing, which is how the My
-// Media Music entry reaches the same view filtered to downloaded tracks.
+// selects which collection a Library view is showing, so a saved
+// /library?kind=music bookmark reaches the view already filtered to
+// downloaded tracks.
 const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre', 'sort', 'kind'];
 
 const STATIC_VIEWS: ReadonlyArray<[string, RouteView]> = [

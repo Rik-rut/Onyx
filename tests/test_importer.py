@@ -530,6 +530,28 @@ def test_track_dest_pads_track_numbers_past_nine(tmp_path):
     assert track_dest(library, "A", "B", None, "T", ".mp3").name == "01 - T.mp3"
 
 
+def test_playlist_track_dest_files_flat_in_the_playlist_folder(tmp_path):
+    """A watched playlist: `<Playlist Name>/NN - <Title>.<ext>`, no artist/album inside."""
+    from arr.importer.layout import playlist_stem, playlist_track_dest
+
+    library = tmp_path / "library"
+    dest = playlist_track_dest(library, "Official NBA 2K27 Soundtrack", 3, "Title", ".m4a")
+    assert dest.as_posix().endswith(
+        "library/music/Official NBA 2K27 Soundtrack/03 - Title.m4a"
+    )
+    # The folder and the m3u's stem are one name, so they cannot drift apart.
+    assert dest.parent.name == playlist_stem("Official NBA 2K27 Soundtrack")
+
+
+def test_playlist_stem_drops_apostrophes_and_falls_back_to_the_kind(tmp_path):
+    """The m3u stem: apostrophes gone, and an unnamed watch still gets a folder."""
+    from arr.importer.layout import playlist_stem
+
+    assert playlist_stem("Today's Top Hits") == "Todays Top Hits"
+    assert playlist_stem("Today’s Top Hits") == "Todays Top Hits"
+    assert playlist_stem("", "album") == "album"
+
+
 # ------------------- music: external binary resolution -------------------
 
 

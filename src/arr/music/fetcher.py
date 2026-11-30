@@ -21,7 +21,7 @@ from pathlib import Path
 
 from ..config.settings import Config
 from ..core.models import MusicTrack
-from ..importer.layout import import_file, require_ffmpeg, track_dest
+from ..importer.layout import import_file, playlist_track_dest, require_ffmpeg, track_dest
 from . import ytdlp
 from .errors import DependencyUnavailable, TrackUnavailable
 
@@ -174,12 +174,16 @@ class Fetcher:
         *,
         staging: Path,
         library_root: Path,
+        folder: str | None = None,
     ) -> Fetched:
         """Fetch one wanted track, or say why it is still waiting.
 
-        Nothing here raises for a single track: a failure is a ``Fetched`` with
-        a reason, because a playlist of forty tracks is not forty chances to
-        abort thirty-nine of them.
+        ``folder`` names the collection the track is filed for: a watched
+        playlist files its tracks flat in that folder, while a track with no
+        collection of its own keeps the artist/album tree.  Nothing here
+        raises for a single track: a failure is a ``Fetched`` with a reason,
+        because a playlist of forty tracks is not forty chances to abort
+        thirty-nine of them.
         """
         if _format_needs_ffmpeg(self.cfg):
             # Probe it the way ffprobe is probed: a missing ffmpeg is worth
@@ -218,14 +222,19 @@ class Fetcher:
             return Fetched(
                 reason=error or "the audio could not be fetched", source_id=chosen.source_id
             )
-        destination = track_dest(
-            library_root,
-            wanted.artist,
-            wanted.album,
-            wanted.track_number,
-            wanted.title,
-            payload.suffix,
-        )
+        if folder:
+            destination = playlist_track_dest(
+                library_root, folder, wanted.track_number, wanted.title, payload.suffix
+            )
+        else:
+            destination = track_dest(
+                library_root,
+                wanted.artist,
+                wanted.album,
+                wanted.track_number,
+                wanted.title,
+                payload.suffix,
+            )
         final = import_file(payload, destination, mode=str(self.cfg.get("import_mode") or "move"))
         return Fetched(
             ok=True,
@@ -300,6 +309,7 @@ class Fetcher:
         staging: Path,
         library_root: Path,
         backfill: bool = False,
+        folder: str | None = None,
     ) -> list[Fetched]:
         """Fetch a batch at one of two paces, and never let one track stop another.
 
@@ -308,7 +318,7 @@ class Fetcher:
         so it gets ``music_backfill_delay_seconds`` between starts and at most
         ``music_backfill_concurrency`` in flight.  Later sweeps found two new
         tracks, not two hundred, so they use the ordinary ``music_delay_seconds``
-        one at a time.
+        one at a time.  ``folder`` is where the collection files its tracks.
         """
         if not tracks:
             return []
@@ -332,7 +342,10 @@ class Fetcher:
                 self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
                 try:
                     results[index] = await self.fetch_one(
-                        track, staging=staging, library_root=library_root
+                        track,
+                        staging=staging,
+                        library_root=library_root,
+                        folder=folder,
                     )
                 except Exception as exc:  # a track cannot abort its siblings
                     results[index] = Fetched(reason=f"{type(exc).__name__}: {exc}")

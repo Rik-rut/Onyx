@@ -209,13 +209,16 @@ def _track(cfg: Any, title: str, year: int | None) -> dict[str, Any]:
 def _track_identity(relative: str) -> tuple[str, str, int, str]:
     """``(artist, album, number, title)`` out of a music-root-relative path.
 
-    The layout is the record for a track no watch accounts for:
-    ``<Artist>/<Album>/NN - <Title>.<ext>`` is what ``track_dest`` files, so a
-    one-shot download still names its performer, its album and its position in
-    the list it came from.  A file without the ``NN - `` prefix (a person's own
-    file, or one the source could not number) carries no position rather than a
-    guessed one, and deeper nesting is folded into the album line instead of
-    losing the track.
+    The layout is the record for a track no watch accounts for.  One-shot
+    downloads file as ``<Artist>/<Album>/NN - <Title>.<ext>`` (what
+    ``track_dest`` files), so a one-shot still names its performer, its album
+    and its position in the list it came from.  A watched playlist files its
+    tracks flat as ``<Playlist Name>/NN - <Title>.<ext>``, where the top folder
+    parses as the artist line and the album line stays empty — the playlist's
+    name is the honest "album" for its tracks.  A file without the ``NN - ``
+    prefix (a person's own file, or one the source could not number) carries no
+    position rather than a guessed one, and deeper nesting is folded into the
+    album line instead of losing the track.
     """
     parts = [part for part in str(relative).replace("\\", "/").split("/") if part]
     if not parts:
@@ -277,7 +280,11 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
                             "file_count": 1,
                             "size_mb": size_mb,
                             "primary_ext": payload.suffix.lstrip(".").lower(),
-                            "cover": cover,
+                            # The track's own artwork first — the album cover the
+                            # source supplied — with the watch's playlist cover
+                            # only as a last resort, so a row shows the art of
+                            # the album it sat on, not the list that filed it.
+                            "cover": str(track.get("cover") or "") or cover,
                             "watch_id": int(watch["id"]),
                             "watch_name": str(watch.get("name") or ""),
                             "source": str(watch.get("source") or ""),

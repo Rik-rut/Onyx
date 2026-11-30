@@ -1,7 +1,8 @@
 """The exported playlist file: what a media server actually scans.
 
-Onyx writes one `.m3u` per watch into the music root, listing the tracks that
-are on disk *right now*, in the source playlist's own order.  That file is the
+Onyx writes one `.m3u` per watch into the folder the playlist's tracks are
+filed in, listing the tracks that are on disk *right now*, in the source
+playlist's own order.  That file is the
 whole media-server contract: the server scans the music folder, imports the
 playlist, and shows it.  Because the server's import is read-only, Onyx rewrites
 the file rather than trying to keep it in sync — a listener's edits made inside
@@ -14,12 +15,13 @@ from a different mount root still resolves.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..importer.layout import sanitize_name
+from ..importer.layout import playlist_stem
 
 __all__ = [
     "playlist_file_name",
@@ -45,26 +47,22 @@ class PlaylistEntry:
 def playlist_file_name(name: str, kind: str = "playlist") -> str:
     """`<Playlist Name>.m3u`, with the name made filesystem-safe.
 
-    Apostrophes are dropped here rather than inside :func:`sanitize_name`,
-    which also names movies and TV shows, where ``Don't Look Back`` should
-    keep its apostrophe.  A watch with no name at all falls back to the kind
-    it came from, so it still has exactly one file.
+    The stem comes from :func:`playlist_stem`, which also names the folder the
+    file lives in, so the two can never drift apart.
     """
-    safe = sanitize_name(str(name or "").replace("'", "").replace("’", ""))
-    if not safe or safe == "Unknown":  # sanitize_name's own "nothing left" marker
-        safe = sanitize_name(kind)
-    return f"{safe}.m3u"
+    return f"{playlist_stem(name, kind)}.m3u"
 
 
 def find_playlist_file(music_root: Path, name: str, kind: str = "playlist") -> Path | None:
     """The exported file for a playlist name, either extension.
 
-    A server (or a person) may hand back a `.m3u8`; reading only the extension
+    The file sits inside the folder the playlist's tracks are filed in.  A
+    server (or a person) may hand back a `.m3u8`; reading only the extension
     Onyx wrote would make a watch look like it lost its file.
     """
-    stem = playlist_file_name(name, kind)[: -len(".m3u")]
+    stem = playlist_stem(name, kind)
     for suffix in PLAYLIST_EXTS:
-        candidate = music_root / f"{stem}{suffix}"
+        candidate = music_root / stem / f"{stem}{suffix}"
         if candidate.is_file():
             return candidate
     return None
@@ -85,15 +83,20 @@ def write_playlist(
     tracks: Sequence[Any],
     kind: str = "playlist",
 ) -> Path | None:
-    """Rewrite `<Playlist Name>.m3u` against the filesystem.
+    """Rewrite the playlist's exported file against the filesystem.
 
-    Only files that exist right now are listed, so a half-downloaded playlist
-    yields a valid file rather than one full of entries the server cannot open.
-    Order comes from the source playlist (``order_index``), never from the
-    order downloads happened to finish in — a playlist that fills in out of
-    order still plays in order.
+    The file sits inside the folder the tracks are filed in, so its entries
+    are siblings of the file itself: the shortest possible paths, and the
+    server resolves them from the file's own location.  A track shared from
+    another watch's folder is listed with a relative hop.  Only files that
+    exist right now are listed, so a half-downloaded playlist yields a valid
+    file rather than one full of entries the server cannot open.  Order
+    comes from the source playlist (``order_index``), never from the order
+    downloads happened to finish in — a playlist that fills in out of order
+    still plays in order.
     """
     root = Path(music_root)
+    folder = root / playlist_stem(name, kind)
     ordered = sorted(
         tracks,
         key=lambda t: int(_field(t, "order_index", _field(t, "order", 0)) or 0),
@@ -114,16 +117,19 @@ def write_playlist(
         if not absolute.is_file():
             continue
         try:
-            relative = absolute.relative_to(root)
-        except ValueError:  # the file is outside the music root: nothing to list
-            continue
+            relative = absolute.relative_to(folder)
+        except ValueError:
+            # A track shared from another watch's folder: the m3u lists it
+            # with a relative hop, so it resolves from the file's own
+            # location.
+            relative = Path(os.path.relpath(absolute, folder))
         duration = int(_field(track, "duration_ms", 0) or 0) // 1000
         artist = _field(track, "artist", "") or ""
         title = _field(track, "title", "") or ""
         lines.append(f"#EXTINF:{duration},{artist} - {title}".rstrip())
         lines.append(relative.as_posix())  # posix, so the file resolves anywhere
         listed += 1
-    target = root / playlist_file_name(name, kind)
+    target = folder / playlist_file_name(name, kind)
     # A watch created before its first track still gets a file: the server should
     # see an empty playlist rather than a folder that has no playlist at all.
     target.parent.mkdir(parents=True, exist_ok=True)

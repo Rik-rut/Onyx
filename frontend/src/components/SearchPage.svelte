@@ -43,15 +43,19 @@
   );
 
   // Downloading a music row is the music path (yt-dlp), not the queue: the
-  // row carries its own source id, so the backend needs no release name.
+  // row carries its own source id, so the backend names the exact recording
+  // the row listed instead of guessing from the title.
   async function downloadMusic(row: MusicSearchRow): Promise<void> {
     if (row.kind !== 'track') return;
     try {
       await api.musicTrack({
         artist: row.artist ?? '',
         title: row.title,
+        album: row.album,
         duration_ms: row.duration_ms ?? 0,
+        track_number: row.track_number,
         source: row.source,
+        source_id: row.source_id,
       });
     } catch (failure) {
       void failure;
