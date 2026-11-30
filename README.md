@@ -220,6 +220,34 @@ A track has no infohash, so the Queue's pause, resume, priority and
 confirmed-removal controls are offered on torrent rows only, and a music
 row links to the watch that fetched it instead of acting on its own.
 
+### Browsing the Music Library
+
+The `Music` filter is folder-first: it mirrors the directories under
+`downloads/music/` instead of showing one flat grid of tiles. Opening the
+filter shows a grid of folder groups — playlists, albums and artists — each
+with a cover, a name and a song count. Opening a group shows its songs and
+any nested folders, with a breadcrumb trail back to the root. Audio filed
+directly in the music root has no group, so it appears as its own row.
+The current folder lives in the address (`/library?kind=music&folder=<path>`),
+so reloading, deep links and Back/Forward keep the same place; the Library's
+search box filters the current folders and rows through the same address.
+
+An opened collection is a **list**, not a tile grid: a header with the
+collection's cover, name, kind and track count, followed by one row per song
+in playlist order. Columns are **#** (source position), **Title** (with the
+artist), **Album**, **Added**, **Time** (duration) and actions. "Added" is the
+date Onyx recorded the track for a collection membership; a loose file with
+no membership uses the file's own modification time, and a row with neither
+shows `—`. Each row keeps its **Hear it** preview and download action, now
+alongside a confirmed delete.
+
+Cover art is resolved locally and never needs a remote request at display
+time: a song's own embedded picture is served by
+`GET /api/library/music/cover?path=<relative>`, then a stored source URL is
+used, and only a row with neither falls back to initials. A folder shows its
+first member's embedded picture before its stored collection cover, then
+initials. Other songs' artwork is never borrowed to fill a blank card.
+
 ### Hearing a track before downloading it
 
 A track row offers a player beside its download button:
@@ -311,6 +339,44 @@ server API, no credentials, and the server does not have to be running.
 - Onyx owns the file: playlists imported into the media server are read-only
   there, so edits made in the media server's own UI are overwritten by the
   next rewrite. This is surfaced in the watch's own view.
+
+### Deleting music from the Library
+
+Every delete is confirmed in the UI first, and both surfaces — one song row
+and a whole collection — share the same server-side rules:
+
+- **Collected songs must name their collection.** A song listed by a watch or
+  a one-shot collection is deleted with its `watch_id` (optionally a
+  `match_key` to pick a row inside that collection); a path-only request is
+  refused because it cannot say which membership to drop. A loose file in the
+  music root has no membership and may be deleted with its path alone.
+- **Shared files are kept.** Before anything moves, Onyx checks every
+  collection that lists the path, including **manual collections and disabled
+  real watches**. If any other collection still wants it, the audio stays on
+  disk and that collection's exported `.m3u` keeps resolving. The same check
+  applies to a whole-collection delete. Only folders the Library identifies
+  as collections offer that action; a plain directory containing watched
+  songs does not.
+- **Deletions stick.** The membership being deleted gets a durable tombstone
+  rather than being simply erased: the next playlist sweep still sees the row
+  and skips that source track, so a song deleted from a monitored playlist is
+  not fetched again. A deleted membership also disappears from the Library,
+  and affected `.m3u` exports are rewritten.
+- **Your own files stay put.** A file Onyx did not download (`downloaded=0`)
+  leaves the collection's list but is never moved from disk.
+- **Removals are recoverable.** Audio Onyx downloaded is **moved** — not
+  deleted — into `downloads/.trash/music/`, together with its `.lrc` sidecar,
+  under the same `music_trash_days` retention window used by pruning. Deleting
+  a whole collection also moves its exported `<Playlist Name>.m3u` to trash,
+  stops monitoring and forgets the watch. That is deliberately different from
+  the existing **unmonitor** action, which keeps both the files and the
+  collection record. A folder stays in place if it still holds files.
+- **The answer says what happened.** Each call returns `deleted`, `trashed`,
+  `kept_shared`, `left_on_disk` and a human-readable `reason`, so the UI can
+  report a shared or adopted file accurately.
+
+Deleting changes no settings and needs no credentials: no Navidrome account,
+no Transmission daemon and no new configuration key are involved.
 
 ### Music HTTP API
 
@@ -445,6 +511,54 @@ Rollback is deliberately per file, not library-wide: a collision or tagging
 failure leaves that file's old bytes at its old path and reports the reason,
 but repairs that already succeeded are not undone, and reverting application
 code later does not rename files back.
+
+**Library tree, covers and deletion** — the Music filter reads its folders
+from the tree endpoint; the empty `folder` is the music root:
+
+```
+GET /api/library/music?folder=<Playlist Name>
+```
+
+```json
+{
+  "folder": "Playlist Name",
+  "breadcrumb": [{"name": "Music", "path": ""}, {"name": "Playlist Name", "path": "Playlist Name"}],
+  "folders": [],
+  "songs": [
+    {
+      "title": "Track 1",
+      "artist": "Artist One",
+      "album": "",
+      "path": "Playlist Name/Artist One - Track 1.mp3",
+      "cover": "/api/library/music/cover?path=Playlist%20Name%2FArtist%20One%20-%20Track%201.mp3",
+      "duration_ms": 180000,
+      "added_at": 1764585600,
+      "watch_id": 1,
+      "media_type": "music"
+    }
+  ]
+}
+```
+
+`folders` carries a `name`, `path`, `cover`, `song_count`, `kind` and owning
+`watch_id` (`0` for a plain directory); `songs` carries the row fields above.
+An unknown or non-directory `folder` answers HTTP 404. The cover endpoint
+reads a picture embedded in a file **under the music root only** — `path` is
+validated so nothing outside that root can be read — and answers HTTP 404 when
+the file or its embedded picture is absent. Deletion always requires
+`confirm: true` (otherwise HTTP 422):
+
+```
+POST /api/library/music/song/delete
+{"path": "Playlist Name/Artist One - Track 1.mp3", "watch_id": 1, "confirm": true}
+
+POST /api/library/music/collection/delete
+{"watch_id": 1, "confirm": true}
+```
+
+Both return the shared `{deleted, trashed, kept_shared, left_on_disk, reason}`
+shape described above; `match_key` may be sent with a song to narrow the row
+within a collection.
 
 ### Music settings
 
