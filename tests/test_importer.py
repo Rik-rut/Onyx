@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+
+from arr.config.settings import DEFAULTS, Config
 from arr.core.models import Series
 from arr.importer.layout import (
     episode_dest,
@@ -422,4 +425,182 @@ def test_cleanup_duplicate_folders_leaves_single_folders_alone(tmp_path):
 
     assert removed == 0
     assert lone.exists() and extras.exists()
+
+
+# ------------------- music: audio-aware scanning and layout -------------------
+
+
+def test_audio_only_album_folder_survives_pruning(tmp_path):
+    """2.1: an album folder holding only audio files scans as populated, so the
+    audio-aware library scanner never prunes it as an empty directory."""
+    from arr.importer.layout import AUDIO_EXTS, MEDIA_EXTS, audio_files, prune_empty_dirs
+
+    library = tmp_path / "downloads"
+    album = library / "music" / "Weird Al Yankovic" / "Live"
+    album.mkdir(parents=True)
+    (album / "01 - Weird Widths of a Polka.mp3").write_bytes(b"\x00" * 64)
+    (album / "folder.jpg").write_bytes(b"\x00" * 8)  # cover art is junk-named
+
+    assert set(p.suffix for p in audio_files(album)) == {".mp3"}
+    assert ".mp3" in AUDIO_EXTS and ".mp3" not in MEDIA_EXTS
+    assert prune_empty_dirs(album, library) == 0
+    assert album.is_dir() and (album / "01 - Weird Widths of a Polka.mp3").exists()
+
+
+def test_ytdlp_native_containers_are_audio(tmp_path):
+    """2.1: with no format requested, yt-dlp files YouTube audio as webm/mka,
+    so the scanner must treat those as audio — otherwise a filed track is
+    invisible to the library and the preexisting-file check refetches it."""
+    from arr.importer.layout import AUDIO_EXTS, audio_files
+
+    album = tmp_path / "music" / "ADÉLA" / "PRIMA"
+    album.mkdir(parents=True)
+    (album / "01 - Nicole Kidman.webm").write_bytes(b"\x00" * 64)
+    (album / "02 - Zlatý prsten.mka").write_bytes(b"\x00" * 64)
+    (album / "03 - Jediný.mp3").write_bytes(b"\x00" * 64)
+
+    found = {p.name for p in audio_files(album)}
+    assert found == {"01 - Nicole Kidman.webm", "02 - Zlatý prsten.mka", "03 - Jediný.mp3"}
+    assert ".webm" in AUDIO_EXTS and ".mka" in AUDIO_EXTS
+
+
+def test_pruned_music_folder_empties_up_to_the_music_root(tmp_path):
+    """2.1: with the audio gone, the album and artist folders collapse but the
+    music root itself survives (it is a library media root)."""
+    from arr.importer.layout import prune_boundary
+
+    library = tmp_path / "downloads"
+    album = library / "music" / "Artist" / "Album"
+    album.mkdir(parents=True)
+
+    assert prune_boundary(album / "01 - Track.mp3", library) == library / "music"
+
+
+def test_stray_mp3_in_a_tv_folder_is_not_chosen_as_an_episode(tmp_path):
+    """2.1: audio extensions stay out of MEDIA_EXTS, so find_episode_file() cannot
+    pick a `.mp3` named like an episode out of a TV folder."""
+    from arr.importer.layout import find_episode_file
+
+    show = tmp_path / "tv-shows" / "Chappell Show (2024)" / "Season 01"
+    show.mkdir(parents=True)
+    (show / "Chappell Show - S01E01 - Cold.mp3").write_bytes(b"\x00" * 32)
+    (show / "Chappell Show - S01E01 - Cold.mkv").write_bytes(b"\x00" * 64)
+
+    chosen = find_episode_file(show, 1, 1)
+    assert chosen is not None and chosen.suffix == ".mkv"
+
+
+def test_track_dest_files_by_artist_album_with_padded_track_number(tmp_path):
+    """2.3: `<Artist>/<Album>/NN - <Title>.<ext>` through sanitize_name()."""
+    from arr.importer.layout import track_dest
+
+    library = tmp_path / "library"
+    dest = track_dest(
+        library,
+        "Drake",
+        "Dreaming: Chapter 1",
+        3,
+        "Come Over (Live)",
+        ".m4a",
+    )
+    assert dest.as_posix().endswith(
+        "library/music/Drake/Dreaming - Chapter 1/03 - Come Over (Live).m4a"
+    )
+    assert dest.parent.name == "Dreaming - Chapter 1"  # colon becomes " - "
+    assert dest.name.startswith("03 - ")  # zero-padded track number
+
+
+def test_track_dest_prefixes_windows_reserved_names(tmp_path):
+    """2.3: track/album names that Windows reserves are prefixed, not lost."""
+    from arr.importer.layout import track_dest
+
+    library = tmp_path / "library"
+    dest = track_dest(library, "CON", "NUL", 12, "AUX", ".mp3")
+    assert dest.parent.parent.name == "_CON"
+    assert dest.parent.name == "_NUL"
+    assert dest.name == "12 - _AUX.mp3"
+
+
+def test_track_dest_pads_track_numbers_past_nine(tmp_path):
+    from arr.importer.layout import track_dest
+
+    library = tmp_path / "library"
+    dest = track_dest(library, "Artist", "Album", 12, "Track", ".flac")
+    assert dest.name == "12 - Track.flac"
+    assert track_dest(library, "A", "B", None, "T", ".mp3").name == "01 - T.mp3"
+
+
+def test_playlist_track_dest_files_flat_in_the_playlist_folder(tmp_path):
+    """A collection track: `<Playlist>/<Artist> - <Title>.<ext>`, flat in that folder."""
+    from arr.importer.layout import playlist_stem, playlist_track_dest
+
+    library = tmp_path / "library"
+    dest = playlist_track_dest(
+        library, "Official NBA 2K27 Soundtrack", "The Artist", "Title", ".m4a"
+    )
+    assert dest.as_posix().endswith(
+        "library/music/Official NBA 2K27 Soundtrack/The Artist - Title.m4a"
+    )
+    # The folder and the m3u's stem are one name, so they cannot drift apart.
+    assert dest.parent.name == playlist_stem("Official NBA 2K27 Soundtrack")
+
+
+def test_playlist_stem_drops_apostrophes_and_falls_back_to_the_kind(tmp_path):
+    """The m3u stem: apostrophes gone, and an unnamed watch still gets a folder."""
+    from arr.importer.layout import playlist_stem
+
+    assert playlist_stem("Today's Top Hits") == "Todays Top Hits"
+    assert playlist_stem("Today’s Top Hits") == "Todays Top Hits"
+    assert playlist_stem("", "album") == "album"
+
+
+# ------------------- music: external binary resolution -------------------
+
+
+def test_find_yt_dlp_honours_the_configured_override(tmp_path, monkeypatch):
+    """1.2: a `yt_dlp_binary` override resolves the binary (test-stubbed resolver)."""
+    from arr.importer.layout import _find_yt_dlp, require_yt_dlp
+
+    fake = tmp_path / "yt-dlp.exe"
+    fake.write_text("# stub")
+    monkeypatch.setattr("shutil.which", lambda name, *a, **k: None)
+    cfg = Config(values=dict(DEFAULTS, yt_dlp_binary=str(fake)))
+
+    assert _find_yt_dlp(cfg) == str(fake.resolve())
+    assert require_yt_dlp(cfg) == str(fake.resolve())
+
+
+def test_find_yt_dlp_falls_back_to_path(tmp_path, monkeypatch):
+    """1.2: no override means PATH, mirroring how ffprobe/transmission are found."""
+    from arr.importer.layout import _find_yt_dlp
+
+    monkeypatch.setattr("shutil.which", lambda name, *a, **k: "C:/tools/yt-dlp.exe")
+    assert _find_yt_dlp(Config(values=dict(DEFAULTS))) == "C:/tools/yt-dlp.exe"
+
+
+def test_require_yt_dlp_raises_actionable_error(tmp_path, monkeypatch):
+    """1.2: a missing binary reports the binary and how to provide it."""
+    from arr.importer.layout import require_yt_dlp
+    from arr.music.errors import DependencyUnavailable
+
+    monkeypatch.setattr("arr.importer.layout._find_yt_dlp", lambda cfg=None: None)
+    with pytest.raises(DependencyUnavailable) as exc:
+        require_yt_dlp(Config(values=dict(DEFAULTS)))
+
+    assert exc.value.binary == "yt-dlp"
+    assert "yt-dlp" in str(exc.value)
+    assert "yt_dlp_binary" in exc.value.hint
+
+
+def test_require_ffmpeg_raises_actionable_error(tmp_path, monkeypatch):
+    """4.2: the "320" format probes ffmpeg the way ffprobe is probed."""
+    from arr.importer.layout import require_ffmpeg
+    from arr.music.errors import DependencyUnavailable
+
+    monkeypatch.setattr("arr.importer.layout._find_ffmpeg", lambda: None)
+    with pytest.raises(DependencyUnavailable) as exc:
+        require_ffmpeg(Config(values=dict(DEFAULTS)))
+    assert exc.value.binary == "ffmpeg"
+    assert "ffmpeg" in exc.value.hint
+
 

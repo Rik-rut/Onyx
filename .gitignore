@@ -22,6 +22,9 @@ docs/
 # Environment variables
 .env
 
+# Superpowers brainstorming / SDD scratch
+.superpowers/
+
 # Graphify
 .graphify/
 *graphify-out/

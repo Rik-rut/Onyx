@@ -32,6 +32,10 @@ class UpdateConfigRequest(BaseModel):
     subtitles_forced_only: bool | None = None
     max_download_speed_kbps: int | None = None
     max_upload_speed_kbps: int | None = None
+    music_format: str | None = None
+    music_trash_days: int | None = None
+    music_write_m3u: bool | None = None
+    cookies_file: str | None = None
 
 
 @router.put("")
@@ -49,6 +53,19 @@ async def update_config(request: Request, body: UpdateConfigRequest) -> dict[str
         "remove_on_import",
     ):
         raise HTTPException(status_code=400, detail="Invalid seeding_policy")
+
+    # The music format is a bandwidth/quality dial, never an archive: a
+    # lossless request is refused rather than silently stored.
+    if "music_format" in updates and updates["music_format"] not in ("best", "320"):
+        raise HTTPException(
+            status_code=400,
+            detail='Invalid music_format: only "best" or "320" are supported',
+        )
+
+    if "music_trash_days" in updates and int(updates["music_trash_days"]) < 0:
+        raise HTTPException(
+            status_code=400, detail="Invalid music_trash_days: must be >= 0"
+        )
 
     for k, v in updates.items():
         if v is not None:

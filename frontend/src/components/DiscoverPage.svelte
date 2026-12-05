@@ -3,6 +3,7 @@
 <script lang="ts">
   import MediaRail from './MediaRail.svelte';
   import PosterCard from './PosterCard.svelte';
+  import TrendingSongsRail from './TrendingSongsRail.svelte';
   import { libraryBadgeLabel, libraryBadgeTone } from '../lib/api';
   import { navigate, pathFor } from '../lib/router.svelte';
   import {
@@ -10,8 +11,12 @@
     errorText,
     failures,
     isLoading,
+    isMusicRetrying,
+    musicError,
     payload,
+    retryMusic,
     retryNow,
+    trendingMusic,
     trendingTotal,
   } from '../lib/stores/discover.svelte';
 
@@ -153,6 +158,12 @@
         total={trendingTotal('anime')}
       />
     {/if}
+    <TrendingSongsRail
+      tracks={trendingMusic()}
+      error={musicError()}
+      retrying={isMusicRetrying()}
+      onRetry={retryMusic}
+    />
   {:else if failCount > 0}
     <div
       class="rounded-2xl p-6 bg-onyx-surface border border-amber-700/40 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"

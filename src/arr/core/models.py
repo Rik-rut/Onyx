@@ -10,6 +10,10 @@ from pydantic import BaseModel, Field
 class MediaType(StrEnum):
     MOVIE = "movie"
     TV = "tv"
+    # Music has no seasons, episodes or posters, so it cannot be folded onto
+    # `tv` the way anime is; every torrent adapter rejects it (music is fetched
+    # with yt-dlp, never downloaded as a torrent).
+    MUSIC = "music"
 
 
 class DownloadScope(StrEnum):
@@ -170,6 +174,68 @@ class SeedingPolicy(BaseModel):
     mode: SeedingPolicyMode = SeedingPolicyMode.RATIO
     seed_ratio: float = 1.0
     seed_time_hours: float = 24.0
+
+
+class MusicSource(StrEnum):
+    SPOTIFY = "spotify"
+    DEEZER = "deezer"
+    YOUTUBE_MUSIC = "youtube_music"
+
+
+class MusicKind(StrEnum):
+    TRACK = "track"
+    ALBUM = "album"
+    PLAYLIST = "playlist"
+    # An artist link fans out to their discography's albums, so "artist" is a
+    # thing Onyx reads, not a search filter.
+    ARTIST = "artist"
+
+
+class MusicTrack(BaseModel):
+    """One wanted track: catalogue metadata plus the identity used for matching.
+
+    The metadata service (Spotify/Deezer) never supplies the audio; the audio
+    comes from a duration-matched YouTube Music stream, so both the source
+    identifier and a normalized `(artist, title, duration)` triple are kept
+    (Spotify re-issues track ids for the same recording across re-releases).
+    """
+
+    source: MusicSource = MusicSource.DEEZER
+    source_id: str = ""
+    artist: str = ""
+    artist_id: str = ""
+    title: str = ""
+    album: str = ""
+    album_id: str = ""
+    track_number: int | None = None
+    duration_ms: int = 0
+    cover: str = ""
+    url: str = ""
+    # Position in the source playlist; the exported playlist file follows this
+    # order rather than the order downloads happened to finish in.
+    order: int = 0
+
+
+class MusicPlaylist(BaseModel):
+    """A playlist/album read from a keyless source.
+
+    `complete` is part of the read contract: a sweep may download what it saw
+    on a partial read but MUST NOT prune, because "absent from the playlist"
+    only means anything against a track list read to the end.
+    """
+
+    source: MusicSource = MusicSource.SPOTIFY
+    playlist_id: str = ""
+    name: str = ""
+    cover: str = ""
+    url: str = ""
+    kind: MusicKind = MusicKind.PLAYLIST
+    tracks: list[MusicTrack] = Field(default_factory=list)
+    complete: bool = True
+    # The track count the source itself reports (a card's ``nb_tracks``), or
+    # the length of a full read.  Stays 0 when neither exists, so a card never
+    # claims "0 tracks" it does not know: the view hides a zero count.
+    track_count: int = 0
 
 
 @runtime_checkable

@@ -10,17 +10,19 @@ declare const globalThis: {
 };
 
 import { api, ApiError, BADGE_LABELS, bestRelease, filterReleases, formatBytes, formatEta, formatSpeed, isDuplicateDownload, libraryBadgeLabel, releaseResolutionChip, sortReleases } from '../src/lib/api';
+import type { MusicDeletionPayload, MusicLibraryFolder, MusicLibraryPayload } from '../src/lib/api';
 
 const realFetch = globalThis.fetch;
 
 type Served = { status: number; body?: unknown; text?: string };
 
-function installMock(routes: Record<string, Served>, calls: string[]): void {
-  const mock = (path: string) => {
+function installMock(routes: Record<string, Served>, calls: string[], bodies?: unknown[]): void {
+  const mock = (path: string, options?: Record<string, unknown>) => {
     const [bare] = path.split('?');
     const served = routes[bare];
     if (!served) throw new Error(`unmocked path ${bare}`);
     calls.push(path);
+    if (bodies && options?.body !== undefined) bodies.push(JSON.parse(String(options.body)));
     const payload = served.text ?? (served.body === undefined ? '' : JSON.stringify(served.body));
     return {
       ok: served.status < 400,
@@ -46,6 +48,8 @@ test('discovery payloads are typed', async () => {
           trending_movies: [{ title: 'Heat', year: 2025, imdb_id: 'tt1', poster_url: null, rating: 7.1, library_status: 'available' }],
           trending_tv: [],
           top_rated_movies: [],
+          trending_music: [{ source: 'deezer', source_id: 'T1', artist: 'Aurora', album: 'Singles', title: 'Woken', duration_ms: 210_000 }],
+          music_error: '',
         },
       },
     },
@@ -54,9 +58,212 @@ test('discovery payloads are typed', async () => {
   const payload = await api.discover();
   expect(payload.trending_movies[0].imdb_id).toBe('tt1');
   expect(payload.trending_movies[0].library_status).toBe('available');
+  expect(payload.trending_music[0].title).toBe('Woken');
+  expect(payload.music_error).toBe('');
   expect(libraryBadgeLabel(payload.trending_movies[0].library_status)).toBe(BADGE_LABELS.available);
   expect(libraryBadgeLabel('unexpected')).toBe(null);
   expect(calls).toEqual(['/api/discover']);
+  restore();
+});
+
+test('music charts carry kind, genre, limit and typed buckets', async () => {
+  const calls: string[] = [];
+  installMock(
+    {
+      '/api/music/charts': {
+        status: 200,
+        body: {
+          kind: 'playlists',
+          genre: '132',
+          items: [{ source: 'deezer', playlist_id: 'P1', name: 'Pop Now', kind: 'playlist', url: 'https://deezer.page/playlist/1', tracks: [], complete: true }],
+          tracks: [],
+          albums: [],
+          playlists: [{ source: 'deezer', playlist_id: 'P1', name: 'Pop Now', kind: 'playlist', url: 'https://deezer.page/playlist/1', tracks: [], complete: true }],
+          genres: [{ id: '0', name: 'All' }, { id: '132', name: 'Pop' }],
+          errors: { deezer: 'slow chart' },
+        },
+      },
+    },
+    calls,
+  );
+  const payload = await api.musicCharts('playlists', '132', 10);
+  expect(calls).toEqual(['/api/music/charts?kind=playlists&genre=132&limit=10']);
+  expect(payload.items[0]).toEqual(payload.playlists[0]);
+  expect(payload.genres[0]).toEqual({ id: '0', name: 'All' });
+  expect(payload.errors.deezer).toBe('slow chart');
+  await api.musicCharts();
+  expect(calls[1]).toBe('/api/music/charts?kind=songs&genre=0&limit=30');
+  restore();
+});
+
+test('music repair is explicit and posts the confirmation gate', async () => {
+  const calls: string[] = [];
+  const bodies: unknown[] = [];
+  installMock(
+    {
+      '/api/music/repair': {
+        status: 200,
+        body: {
+          repaired: 2,
+          skipped: 1,
+          failed: 1,
+          results: [
+            { title: 'Woken', status: 'repaired', reason: '' },
+            { title: 'Old File', status: 'skipped', reason: 'paused watch' },
+            { title: 'Donda', status: 'failed', reason: 'tag write failed' },
+          ],
+        },
+      },
+    },
+    calls,
+    bodies,
+  );
+  const payload = await api.musicRepair(true);
+  expect(calls).toEqual(['/api/music/repair']);
+  expect(bodies).toEqual([{ confirm: true }]);
+  expect(payload.repaired).toBe(2);
+  expect(payload.results.map((row) => row.status)).toEqual(['repaired', 'skipped', 'failed']);
+  expect(payload.results[2].reason).toBe('tag write failed');
+  await api.musicRepair();
+  expect(bodies[1]).toEqual({ confirm: true });
+  restore();
+});
+
+test('music library tree reads the requested folder and types its rows', async () => {
+  const calls: string[] = [];
+  const folder: MusicLibraryFolder = {
+    name: 'Late Night',
+    path: 'Late Night',
+    cover: '/api/library/music/cover?path=Late%20Night%2F01%20-%20Woken.mp3',
+    song_count: 2,
+    kind: 'playlist',
+  };
+  const song = {
+    name: 'Aurora - Singles',
+    title: 'Woken',
+    artist: 'Aurora',
+    album: 'Singles',
+    track_number: 1,
+    year: null,
+    path: 'Late Night/01 - Woken.mp3',
+    file_count: 1,
+    size_mb: 8.2,
+    primary_ext: 'mp3',
+    media_type: 'music',
+    seeding: false,
+    poster: '',
+    cover: folder.cover,
+    watch_id: 7,
+    watch_name: 'Late Night',
+    source: 'deezer',
+    source_id: 'T1',
+  };
+  installMock(
+    {
+      '/api/library/music': {
+        status: 200,
+        body: {
+          folder: 'Late Night',
+          breadcrumb: [
+            { name: 'Music', path: '' },
+            { name: 'Late Night', path: 'Late Night' },
+          ],
+          folders: [folder],
+          songs: [song],
+        },
+      },
+    },
+    calls,
+  );
+  const payload: MusicLibraryPayload = await api.musicLibrary('Late Night');
+  expect(calls).toEqual(['/api/library/music?folder=Late%20Night']);
+  expect(payload.folder).toBe('Late Night');
+  expect(payload.breadcrumb.map((crumb) => crumb.path)).toEqual(['', 'Late Night']);
+  expect(payload.folders[0].song_count).toBe(2);
+  expect(payload.folders[0].kind).toBe('playlist');
+  expect(payload.songs[0].watch_id).toBe(7);
+  expect(payload.songs[0].cover).toBe(folder.cover);
+  // The root call omits the empty query parameter entirely.
+  await api.musicLibrary();
+  expect(calls[1]).toBe('/api/library/music');
+  restore();
+});
+
+test('music deletions post the confirmation gate and report recovery details', async () => {
+  const calls: string[] = [];
+  const bodies: unknown[] = [];
+  const result = {
+    deleted: true,
+    trashed: ['Late Night/01 - Woken.mp3'],
+    kept_shared: [] as string[],
+    left_on_disk: [] as string[],
+    reason: 'moved to trash',
+  };
+  installMock(
+    {
+      '/api/library/music/song/delete': { status: 200, body: result },
+      '/api/library/music/collection/delete': {
+        status: 200,
+        body: { ...result, reason: 'watch forgotten' },
+      },
+    },
+    calls,
+    bodies,
+  );
+  const songResult: MusicDeletionPayload = await api.deleteMusicSong({
+    path: 'Late Night/01 - Woken.mp3',
+    watch_id: 7,
+    match_key: 'deezer:T1',
+    confirm: true,
+  });
+  expect(calls[0]).toBe('/api/library/music/song/delete');
+  expect(bodies[0]).toEqual({
+    path: 'Late Night/01 - Woken.mp3',
+    watch_id: 7,
+    match_key: 'deezer:T1',
+    confirm: true,
+  });
+  expect(songResult.deleted).toBe(true);
+  expect(songResult.trashed).toEqual(['Late Night/01 - Woken.mp3']);
+  expect(songResult.kept_shared).toEqual([]);
+  expect(songResult.left_on_disk).toEqual([]);
+  expect(songResult.reason).toBe('moved to trash');
+
+  const collectionResult = await api.deleteMusicCollection({ watch_id: 7, confirm: true });
+  expect(calls[1]).toBe('/api/library/music/collection/delete');
+  expect(bodies[1]).toEqual({ watch_id: 7, confirm: true });
+  expect(collectionResult.deleted).toBe(true);
+  expect(collectionResult.reason).toBe('watch forgotten');
+  restore();
+});
+
+test('a refused path-only deletion still returns a typed, undeleted result', async () => {
+  const calls: string[] = [];
+  const bodies: unknown[] = [];
+  installMock(
+    {
+      '/api/library/music/song/delete': {
+        status: 200,
+        body: {
+          deleted: false,
+          trashed: [],
+          kept_shared: ['Late Night/01 - Woken.mp3'],
+          left_on_disk: [],
+          reason: 'a file listed by a collection needs watch_id',
+        },
+      },
+    },
+    calls,
+    bodies,
+  );
+  const result: MusicDeletionPayload = await api.deleteMusicSong({
+    path: 'Late Night/01 - Woken.mp3',
+    confirm: true,
+  });
+  expect(bodies).toEqual([{ path: 'Late Night/01 - Woken.mp3', confirm: true }]);
+  expect(result.deleted).toBe(false);
+  expect(result.kept_shared).toEqual(['Late Night/01 - Woken.mp3']);
+  expect(result.reason).toContain('watch_id');
   restore();
 });
 

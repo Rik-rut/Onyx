@@ -16,6 +16,7 @@ from arr.web.routes.auth import router as auth_router
 from arr.web.routes.config import router as config_router
 from arr.web.routes.discover import router as discover_router
 from arr.web.routes.library import router as library_router
+from arr.web.routes.music import router as music_router
 from arr.web.routes.queue import router as queue_router
 from arr.web.routes.search import router as search_router
 from arr.web.routes.ws import router as ws_router
@@ -24,6 +25,12 @@ logger = get_logger("web")
 
 STATIC_DIR = Path(__file__).parent / "static"
 DIST_DIR = STATIC_DIR / "dist"
+
+# How often the background poller checks for due music watches and purges
+# expired music trash.  Module-level so a test can shrink them instead of
+# waiting a real minute (or hour) for the first tick.
+MUSIC_SWEEP_INTERVAL_SECONDS = 60.0
+MUSIC_PURGE_INTERVAL_SECONDS = 3600.0
 
 
 BUILD_HINT_HTML = (
@@ -78,6 +85,22 @@ async def lifespan(app: FastAPI):
     cfg = app.state.cfg
     stop_event = asyncio.Event()
 
+    # Recover any music track a previous abrupt exit left mid-fetch: a row stuck
+    # in queued/downloading can never progress on its own, so it is marked
+    # failed here and becomes cleanly retryable instead of hanging in "Fetching".
+    from arr.pipeline import _db
+
+    _recovery_db = _db(cfg)
+    try:
+        _recovered = _recovery_db.reset_stale_in_flight_music_tracks()
+        if _recovered:
+            logger.info(
+                f"Recovered {_recovered} music track(s) stranded by a previous "
+                "server restart"
+            )
+    finally:
+        _recovery_db.close()
+
     # Seed auth.toml when absent and warn while the default account stands.
     auth_store = app.state.auth
     auth_store.load()
@@ -118,6 +141,15 @@ async def lifespan(app: FastAPI):
 
     async def _poller() -> None:
         await asyncio.sleep(1.0)
+        # Music watches and trash retention run on their own wall-clock timers,
+        # independent of the Transmission tick below.  Sweeps are serialized
+        # through the coordinator so concurrent backfills never stampede the
+        # audio source, and a watch that is already sweeping is not started twice.
+        music_sweep_every = MUSIC_SWEEP_INTERVAL_SECONDS
+        music_purge_every = MUSIC_PURGE_INTERVAL_SECONDS
+        next_music_sweep = time.monotonic() + music_sweep_every
+        next_music_purge = time.monotonic() + music_purge_every
+        music_jobs = getattr(app.state, "music_jobs", None)
         while not stop_event.is_set():
             try:
                 from arr.pipeline import (
@@ -149,6 +181,32 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 logger.debug(f"Background poller tick error: {e}")
 
+            if music_jobs is not None:
+                now = time.monotonic()
+                if now >= next_music_sweep:
+                    next_music_sweep = now + music_sweep_every
+                    try:
+                        # On the loop on purpose: enqueue_due spawns the background
+                        # sweep tasks, which needs a running event loop.
+                        enqueued = music_jobs.enqueue_due()
+                        if enqueued:
+                            logger.info(
+                                f"Background poller enqueued {enqueued} due music sweep(s)"
+                            )
+                    except Exception as e:
+                        logger.debug(f"Music sweep_due tick error: {e}")
+                if now >= next_music_purge:
+                    next_music_purge = now + music_purge_every
+                    try:
+                        # Trash purging is file IO, so it leaves the loop.
+                        removed = await asyncio.to_thread(music_jobs.purge_trash)
+                        if removed:
+                            logger.info(
+                                f"Background poller purged {removed} expired music file(s)"
+                            )
+                    except Exception as e:
+                        logger.debug(f"Music purge_trash tick error: {e}")
+
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=5.0)
             except TimeoutError:
@@ -165,6 +223,11 @@ async def lifespan(app: FastAPI):
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+        # Cancel any background music jobs before the loop closes under them, so
+        # a sweep in flight does not outlive the request that started it.
+        music_jobs = getattr(app.state, "music_jobs", None)
+        if music_jobs is not None:
+            await music_jobs.shutdown()
         # Release the shared TPB browser (design D1: one browser per
         # process, closed on shutdown).
         from arr.indexers.browser import close_browser_session
@@ -185,6 +248,18 @@ def create_app(cfg: Config, auth_path: Path | str | None = None) -> FastAPI:
             if cfg.source_path is not None
             else default_config_path().parent / "auth.toml"
         )
+    )
+
+    # The in-process music job coordinator: background collection sweeps and
+    # single-track jobs.  Each job opens its own short-lived database handle, so
+    # a long sweep never holds a request's handle and nothing here touches the
+    # Transmission daemon.
+    from arr.music.jobs import MusicJobCoordinator
+    from arr.music.watches import WatchService
+    from arr.pipeline import _db
+
+    app.state.music_jobs = MusicJobCoordinator(
+        cfg, make_service=lambda: WatchService(cfg, _db(cfg))
     )
 
     @app.middleware("http")
@@ -218,6 +293,7 @@ def create_app(cfg: Config, auth_path: Path | str | None = None) -> FastAPI:
     app.include_router(auth_router)
     app.include_router(search_router)
     app.include_router(discover_router)
+    app.include_router(music_router)
     app.include_router(queue_router)
     app.include_router(library_router)
     app.include_router(config_router)

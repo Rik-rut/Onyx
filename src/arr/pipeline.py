@@ -93,10 +93,13 @@ def _library_root(cfg: Config) -> Path:
 def _staging_dir(cfg: Config, media_type: str) -> Path:
     """Where active torrents download.
 
-    R2.1: raw data stages under `downloads/.staging/<movies|tv-shows>` so
-    in-progress releases never pollute the browsable library folders.
+    R2.1: raw data stages under `downloads/.staging/<movies|tv-shows|music>` so
+    in-progress releases never pollute the browsable library folders. Music stages
+    here too even though it never touches the daemon: the fetched track lands
+    in staging first, then is imported into `downloads/music`.
     """
-    sub = "movies" if media_type == "movie" else "tv-shows"
+    media = str(media_type)
+    sub = "movies" if media == "movie" else "music" if media == "music" else "tv-shows"
     d = Path(str(cfg.get("download_root", "downloads"))).resolve() / ".staging" / sub
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -203,15 +206,15 @@ async def search_candidates(
         else:
             if not q.tmdb_id and not q.imdb_id and not anime:
                 tvm = TvmazeClient(cfg)
-                s = tvm.search_tv(query)
-                if s:
-                    q.tmdb_id = s.get("id")
-                    q.title = s.get("name")
-                    ext = s.get("externals") or {}
+                hit = tvm.search_tv(query)
+                if hit:
+                    q.tmdb_id = hit.get("id")
+                    q.title = hit.get("name")
+                    ext = hit.get("externals") or {}
                     q.imdb_id = ext.get("imdb")
                     q.anime = q.anime or any(
                         str(g).strip().lower() == "anime"
-                        for g in (s.get("genres") or [])
+                        for g in (hit.get("genres") or [])
                     )
     except (TvmazeError, ImdbError) as e:
         if media_type == MediaType.MOVIE:

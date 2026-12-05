@@ -4,8 +4,9 @@ import { fireEvent, render } from '@testing-library/svelte';
 import LibraryPage from '../src/components/LibraryPage.svelte';
 import { currentPath, navigate, route } from '../src/lib/router.svelte';
 import { formatBytes, libraryBadgeLabel } from '../src/lib/api';
-import { answerConfirmation, confirmation } from '../src/lib/stores/ui.svelte';
-import { invalidate, isCached, libraryCount, seededTitles } from '../src/lib/stores/library.svelte';
+import type { MusicDeletionPayload, MusicLibraryPayload } from '../src/lib/api';
+import { answerConfirmation, clearToasts, confirmation, toasts } from '../src/lib/stores/ui.svelte';
+import { invalidate, invalidateMusicTree, isCached, libraryCount, seededTitles } from '../src/lib/stores/library.svelte';
 
 declare const globalThis: {
   fetch: (path: string, options?: Record<string, unknown>) => {
@@ -33,6 +34,92 @@ const respond = (payload: unknown) => ({
   statusText: 'OK',
   text: async () => JSON.stringify(payload),
 });
+
+// Downloaded tracks ride in the same payload; empty by default so the
+// movie/tv assertions above stay about movies and TV shows.
+let musicRows: Array<Record<string, unknown>> = [];
+
+// The folder tree is read from its own endpoint. A null override lets a test
+// fall back to this fixture; a deletion test swaps in a different result.
+const folderRow = {
+  name: 'Late Night',
+  path: 'Late Night',
+  cover: '/api/library/music/cover?path=Late%20Night%2F01%20-%20Woken.m4a',
+  song_count: 2,
+  kind: 'playlist',
+  watch_id: 7,
+};
+const collectedSong = {
+  name: 'Aurora - Singles',
+  title: 'Woken',
+  artist: 'Aurora',
+  album: 'Singles',
+  track_number: 1,
+  year: null,
+  path: 'Late Night/01 - Woken.m4a',
+  file_count: 1,
+  size_mb: 8.2,
+  primary_ext: 'm4a',
+  media_type: 'music',
+  seeding: false,
+  poster: '',
+  cover: folderRow.cover,
+  watch_id: 7,
+  watch_name: 'Late Night',
+  source: 'deezer',
+  source_id: 'T1',
+  duration_ms: 210_000,
+  added_at: 1_700_000_000,
+};
+const secondSong = {
+  ...collectedSong,
+  title: 'Runaway',
+  path: 'Late Night/02 - Runaway.m4a',
+  track_number: 2,
+  cover: '', // no art of its own: this row must show initials, not Woken's cover
+  source_id: 'T2',
+  duration_ms: 185_000,
+};
+const looseSong = {
+  ...collectedSong,
+  title: 'Unfiled',
+  path: 'Unfiled.m4a',
+  track_number: 0,
+  watch_id: 0,
+  watch_name: '',
+  source: '',
+  source_id: '',
+  cover: '',
+};
+
+function treePayload(folder = ''): MusicLibraryPayload {
+  if (folder === 'Late Night') {
+    return {
+      folder,
+      breadcrumb: [
+        { name: 'Music', path: '' },
+        { name: 'Late Night', path: 'Late Night' },
+      ],
+      folders: [],
+      songs: [collectedSong, secondSong] as MusicLibraryPayload['songs'],
+    };
+  }
+  return {
+    folder: '',
+    breadcrumb: [{ name: 'Music', path: '' }],
+    folders: [folderRow],
+    songs: [looseSong] as MusicLibraryPayload['songs'],
+  };
+}
+
+let treeOverride: MusicLibraryPayload | null = null;
+let deletionResult: MusicDeletionPayload = {
+  deleted: true,
+  trashed: ['Late Night/01 - Woken.m4a'],
+  kept_shared: [],
+  left_on_disk: [],
+  reason: 'moved to trash',
+};
 
 function libraryBody() {
   return {
@@ -95,6 +182,7 @@ function libraryBody() {
         poster: '',
       },
     ],
+    music: musicRows,
     sync: {},
     syncing: false,
     storage: { free_bytes: 500_000_000_000, total_bytes: 1_000_000_000_000 },
@@ -104,11 +192,20 @@ function libraryBody() {
 let calls: string[] = [];
 let bodies: Record<string, unknown>[] = [];
 
-globalThis.fetch = (path: string, options?: Record<string, unknown>) => {
+const stub = (path: string, options?: Record<string, unknown>) => {
   calls.push(path);
   bodies.push(JSON.parse(String(options?.body ?? '{}')) as Record<string, unknown>);
   const [bare] = path.split('?');
   if (bare === '/api/library') return respond(libraryBody());
+  if (bare === '/api/library/music') {
+    const requested = new URL(path, 'http://localhost').searchParams.get('folder') ?? '';
+    return respond(treeOverride ?? treePayload(requested));
+  }
+  if (bare === '/api/library/music/song/delete' || bare === '/api/library/music/collection/delete') {
+    return respond(deletionResult);
+  }
+  if (bare === '/api/music/preview') return respond({ status: 'ready', url: 'https://cdn.example/clip.mp3' });
+  if (bare === '/api/music/track') return respond({ status: 'downloaded', path: collectedSong.path });
   if (bare === '/api/search/movies') {
     return respond([{ id: 'tt999', imdb_id: 'tt999', title: 'Matched Special', year: 2022, poster: '' }]);
   }
@@ -116,6 +213,10 @@ globalThis.fetch = (path: string, options?: Record<string, unknown>) => {
   if (bare === '/api/queue/import') return respond({ status: 'queued' });
   throw new Error(`unmocked path ${bare}`);
 };
+
+// Named so a later test can re-install it: the file's last test restores the
+// real fetch, and a test that follows it needs the mock again.
+globalThis.fetch = stub;
 
 const rowTitles = (container: HTMLElement): Array<string | null> =>
   Array.from(container.querySelectorAll('[data-testid="library-row"]'))
@@ -144,7 +245,7 @@ test('filter pills and the sort selector reshape the cached rows', async () => {
   expect(container.querySelector('[data-testid="library-seeded"]').textContent).toBe('2 seeded');
 
   expect(Array.from(container.querySelectorAll('[data-testid="library-filter-pill"]'))
-    .map((button) => button.textContent.trim())).toEqual(['All', 'Movies', 'TV Shows', 'Seeding']);
+    .map((button) => button.textContent.trim())).toEqual(['All', 'Movies', 'TV Shows', 'Music', 'Seeding']);
   expect(Array.from(container.querySelectorAll('[data-testid="library-sort"] option'))
     .map((option) => option.textContent.trim())).toEqual(['Title', 'Year', 'Size']);
   expect(rowTitles(container)).toEqual(['Disk Only Special', 'Heat', 'Orphan Clip', 'The Last of Us']);
@@ -339,5 +440,450 @@ test('the search box filters the library grid locally without extra backend call
   });
 
   navigate('/library');
+  globalThis.fetch = realFetch;
+});
+
+function resetMusicFixtures(): void {
+  musicRows = [];
+  treeOverride = null;
+  deletionResult = {
+    deleted: true,
+    trashed: ['Late Night/01 - Woken.m4a'],
+    kept_shared: [],
+    left_on_disk: [],
+    reason: 'moved to trash',
+  };
+  invalidate();
+  invalidateMusicTree();
+  globalThis.fetch = stub;
+}
+
+const musicFolders = (container: HTMLElement): HTMLElement[] =>
+  Array.from(container.querySelectorAll('[data-testid="music-folder"]'));
+const songRows = (container: HTMLElement): HTMLElement[] =>
+  Array.from(container.querySelectorAll('[data-testid="music-song-row"]'));
+const songDeletes = (): number => calls.filter((path) => path === '/api/library/music/song/delete').length;
+const collectionDeletes = (): number =>
+  calls.filter((path) => path === '/api/library/music/collection/delete').length;
+const treeReads = (): number => calls.filter((path) => path.startsWith('/api/library/music?')).length;
+
+async function openLateNight(container: HTMLElement): Promise<void> {
+  musicFolders(container)[0].click();
+  flushSync();
+  await settle(() => songRows(container).length === 2, 24);
+  await flush();
+}
+
+test('the Music filter shows folders instead of a flat tile grid', async () => {
+  resetMusicFixtures();
+  navigate('/library');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => isCached() && libraryCount() === 4, 24);
+  const container = rendered.container;
+
+  pill(container, 'Music').click();
+  flushSync();
+  await settle(() => musicFolders(container).length === 1, 24);
+  await flush();
+
+  expect(musicFolders(container).map((folder) => folder.getAttribute('data-name'))).toEqual(['Late Night']);
+  expect(musicFolders(container)[0].querySelector('[data-testid="music-folder-count"]').textContent).toBe('2 tracks');
+  expect(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover"]')?.getAttribute('src'))
+    .toBe(folderRow.cover);
+  // No music tile cards remain in the Music filter; a loose root song is a row.
+  expect(container.querySelectorAll('[data-testid="library-row"][data-kind="music"]').length).toBe(0);
+  expect(songRows(container).map((row) => row.getAttribute('data-title'))).toEqual(['Unfiled']);
+  expect(songRows(container)[0].querySelector('[data-testid="music-song-cover-fallback"]').textContent).toBe('U');
+
+  globalThis.fetch = realFetch;
+});
+
+test('opening a folder shows the ordered playlist row table with per-row art', async () => {
+  resetMusicFixtures();
+  navigate('/library?kind=music');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+  await openLateNight(container);
+
+  expect(route()?.params?.folder).toBe('Late Night');
+  expect(Array.from(container.querySelectorAll('[data-testid="music-playlist-columns"] th'))
+    .slice(0, 5).map((cell) => cell.textContent.trim())).toEqual(['#', 'Title', 'Album', 'Added', 'Time']);
+  expect(container.querySelector('[data-testid="music-playlist-name"]').textContent).toBe('Late Night');
+  expect(songRows(container).map((row) => row.getAttribute('data-title'))).toEqual(['Woken', 'Runaway']);
+  expect(songRows(container)[0].querySelector('[data-testid="music-song-number"]').textContent).toBe('1');
+  expect(songRows(container)[0].querySelector('[data-testid="music-song-title"]').textContent).toContain('Aurora');
+  expect(songRows(container)[0].querySelector('[data-testid="music-song-album"]').textContent).toBe('Singles');
+  expect(songRows(container)[0].querySelector('[data-testid="music-song-added"]').textContent.trim())
+    .toBe(new Date(1_700_000_000 * 1000).toLocaleDateString());
+  expect(songRows(container)[0].querySelector('[data-testid="music-song-cover"]').getAttribute('src'))
+    .toBe(folderRow.cover);
+  // A row without a cover gets its own initials, never another song's artwork.
+  expect(songRows(container)[1].querySelector('[data-testid="music-song-cover"]')).toBeNull();
+  expect(songRows(container)[1].querySelector('[data-testid="music-song-cover-fallback"]').textContent).toBe('R');
+
+  globalThis.fetch = realFetch;
+});
+
+test('row deletion confirms first, sends watch_id, and refreshes the tree', async () => {
+  resetMusicFixtures();
+  clearToasts();
+  navigate('/library?kind=music');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+  await openLateNight(container);
+
+  const before = songDeletes();
+  const beforeReads = treeReads();
+  songRows(container)[0].querySelector('[data-testid="music-song-delete"]').click();
+  flushSync();
+  expect(confirmation()?.kind).toBe('danger');
+  expect(confirmation()?.message).toContain('Woken');
+  expect(songDeletes()).toBe(before);
+  answerConfirmation(false);
+  await flush();
+  expect(songDeletes()).toBe(before);
+
+  songRows(container)[0].querySelector('[data-testid="music-song-delete"]').click();
+  flushSync();
+  answerConfirmation(true);
+  await settle(() => songDeletes() === before + 1, 24);
+  expect(bodies[calls.indexOf('/api/library/music/song/delete')]).toEqual({
+    path: 'Late Night/01 - Woken.m4a',
+    watch_id: 7,
+    confirm: true,
+  });
+  await settle(() => treeReads() > beforeReads, 24);
+  expect(toasts().at(-1)?.kind).toBe('success');
+
+  globalThis.fetch = realFetch;
+});
+
+test('a shared-file deletion shows a kept-shared notice rather than claiming removal', async () => {
+  resetMusicFixtures();
+  clearToasts();
+  deletionResult = {
+    // The backend reports a kept shared file as a completed deletion of the
+    // membership; only a real refusal sets deleted: false.
+    deleted: true,
+    trashed: [],
+    kept_shared: ['Late Night/01 - Woken.m4a'],
+    left_on_disk: [],
+    reason: 'kept: another collection still lists this file',
+  };
+  navigate('/library?kind=music');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+  await openLateNight(container);
+
+  songRows(container)[0].querySelector('[data-testid="music-song-delete"]').click();
+  flushSync();
+  answerConfirmation(true);
+  await settle(() => container.querySelector('[data-testid="music-deletion-notice"]') !== null, 24);
+  const notice = container.querySelector('[data-testid="music-deletion-notice"]').textContent;
+  expect(notice).toContain('Kept in another collection');
+  expect(notice).toContain('Late Night/01 - Woken.m4a');
+  expect(notice).not.toContain('Moved to trash');
+  expect(container.querySelector('[data-testid="music-deletion-notice"]').getAttribute('data-tone'))
+    .toBe('info');
+  expect(toasts().at(-1)?.kind).toBe('info');
+
+  globalThis.fetch = realFetch;
+});
+
+test('a refused deletion is shown as a failure, not a green success', async () => {
+  resetMusicFixtures();
+  clearToasts();
+  deletionResult = {
+    deleted: false,
+    trashed: [],
+    kept_shared: [],
+    left_on_disk: [],
+    reason: 'a collection owns this file: resend with its watch_id',
+  };
+  navigate('/library?kind=music');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+  await openLateNight(container);
+
+  songRows(container)[0].querySelector('[data-testid="music-song-delete"]').click();
+  flushSync();
+  answerConfirmation(true);
+  await settle(() => container.querySelector('[data-testid="music-deletion-notice"]') !== null, 24);
+  const notice = container.querySelector('[data-testid="music-deletion-notice"]');
+  expect(notice.textContent).toContain('resend with its watch_id');
+  expect(notice.getAttribute('data-tone')).toBe('error');
+  expect(notice.className).toContain('rose');
+  expect(toasts().at(-1)?.kind).toBe('error');
+  expect(toasts().at(-1)?.message).toContain('resend with its watch_id');
+
+  globalThis.fetch = realFetch;
+});
+
+test('collection deletion confirms with watch_id and returns to the folder root', async () => {
+  resetMusicFixtures();
+  deletionResult = {
+    deleted: true,
+    trashed: ['Late Night/01 - Woken.m4a', 'Late Night/02 - Runaway.m4a'],
+    kept_shared: [],
+    left_on_disk: [],
+    reason: 'collection removed: monitoring stopped',
+  };
+  navigate('/library?kind=music&folder=Late%20Night');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => songRows(rendered.container).length === 2, 24);
+  const container = rendered.container;
+
+  const before = collectionDeletes();
+  container.querySelector('[data-testid="music-collection-delete"]').click();
+  flushSync();
+  expect(confirmation()?.message).toContain('Late Night');
+  answerConfirmation(false);
+  await flush();
+  expect(collectionDeletes()).toBe(before);
+
+  container.querySelector('[data-testid="music-collection-delete"]').click();
+  flushSync();
+  answerConfirmation(true);
+  await settle(() => collectionDeletes() === before + 1, 24);
+  expect(bodies[calls.indexOf('/api/library/music/collection/delete')]).toEqual({
+    watch_id: 7,
+    confirm: true,
+  });
+  await settle(() => route()?.params?.folder === undefined, 24);
+  expect(container.querySelector('[data-testid="music-deletion-notice"]').textContent).toContain('Moved to trash');
+
+  globalThis.fetch = realFetch;
+});
+
+test('a loose root song is deleted path-only without a watch_id', async () => {
+  resetMusicFixtures();
+  navigate('/library?kind=music');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => songRows(rendered.container).length === 1, 24);
+  const container = rendered.container;
+
+  songRows(container)[0].querySelector('[data-testid="music-song-delete"]').click();
+  flushSync();
+  answerConfirmation(true);
+  await settle(() => songDeletes() === 1, 24);
+  expect(bodies[calls.indexOf('/api/library/music/song/delete')]).toEqual({
+    path: 'Unfiled.m4a',
+    confirm: true,
+  });
+
+  globalThis.fetch = realFetch;
+});
+
+test('owned rows play from the local stream endpoint with no download button', async () => {
+  resetMusicFixtures();
+  navigate('/library?kind=music&folder=Late%20Night');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => songRows(rendered.container).length === 2, 24);
+  const container = rendered.container;
+
+  // An owned file is already on disk: no re-download button and no YouTube
+  // preview action to fetch one.
+  expect(container.querySelector('[data-testid="music-song-preview"]')).toBeNull();
+  expect(container.querySelector('[data-testid="music-song-download"]')).toBeNull();
+
+  const play = songRows(container)[0].querySelector('[data-testid="music-song-play"]');
+  play.click();
+  flushSync();
+  const audio = container.querySelector('[data-testid="music-song-audio"]') as HTMLAudioElement | null;
+  expect(audio).toBeTruthy();
+  expect(audio?.getAttribute('src')).toBe(
+    `/api/library/music/stream?path=${encodeURIComponent('Late Night/01 - Woken.m4a')}`,
+  );
+  expect(play?.getAttribute('aria-pressed')).toBe('true');
+  // Playing a local file never contacts the music preview or download path.
+  expect(calls.some((path) => path.startsWith('/api/music/'))).toBe(false);
+
+  play.click();
+  flushSync();
+  expect(container.querySelector('[data-testid="music-song-audio"]')).toBeNull();
+  expect(play?.getAttribute('aria-pressed')).toBe('false');
+
+  globalThis.fetch = realFetch;
+});
+
+test('the Music pill syncs ?kind=music into the address and All clears it', async () => {
+  resetMusicFixtures();
+  navigate('/library');
+  calls = [];
+  const rendered = render(LibraryPage);
+  await settle(() => isCached() && libraryCount() === 4, 24);
+  await flush();
+  const container = rendered.container;
+
+  // The Music filter writes its state into the address, so a reload or
+  // Back/Forward keeps the view instead of dropping back to All.
+  pill(container, 'Music').click();
+  flushSync();
+  expect(route()?.view).toBe('library');
+  expect(route()?.params?.kind).toBe('music');
+
+  pill(container, 'All').click();
+  flushSync();
+  expect(route()?.view).toBe('library');
+  expect(route()?.params?.kind).toBeUndefined();
+
+  globalThis.fetch = realFetch;
+});
+
+test('downloaded songs stay out of the All poster grid', async () => {
+  resetMusicFixtures();
+  // The library payload carries the track row; All must still show only
+  // movies and shows, with music behind the Music filter's folder view.
+  musicRows = [{ ...collectedSong }];
+  navigate('/library');
+  calls = [];
+  const rendered = render(LibraryPage);
+  await settle(() => isCached() && libraryCount() === 4, 24);
+  await flush();
+  const container = rendered.container;
+
+  expect(container.querySelectorAll('[data-testid="library-row"][data-kind="music"]')).toHaveLength(0);
+  expect(rowTitles(container)).not.toContain('Woken');
+  expect(rowTitles(container)).toContain('Heat');
+
+  // The same track is still reachable through the Music filter.
+  pill(container, 'Music').click();
+  flushSync();
+  await settle(() => musicFolders(container).length === 1, 24);
+  expect(musicFolders(container)[0].getAttribute('data-name')).toBe('Late Night');
+
+  globalThis.fetch = realFetch;
+});
+
+test('a saved folder deep link opens the row list and the plain address releases it', async () => {
+  resetMusicFixtures();
+  navigate('/library?kind=music&folder=Late%20Night');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => songRows(rendered.container).length === 2, 24);
+  const container = rendered.container;
+
+  expect(container.querySelector('[data-testid="library-tabs"]').getAttribute('data-active')).toBe('music');
+  expect(container.querySelector('[data-testid="music-playlist-name"]').textContent).toBe('Late Night');
+
+  navigate('/library');
+  await settle(() => rowTitles(container).length === 4, 24);
+  expect(container.querySelector('[data-testid="library-tabs"]').getAttribute('data-active')).toBe('all');
+  expect(container.querySelector('[data-testid="music-folder"]')).toBeNull();
+
+  // A pill click on the plain address still lands, because the address did
+  // not change and so has nothing to re-apply over it.
+  pill(container, 'Music').click();
+  flushSync();
+  await settle(() => musicFolders(container).length === 1, 24);
+  expect(musicFolders(container).map((folder) => folder.getAttribute('data-name'))).toEqual(['Late Night']);
+
+  globalThis.fetch = realFetch;
+});
+
+test('collection deletion uses the folder watch id, not a song from another watch', async () => {
+  resetMusicFixtures();
+  treeOverride = {
+    folder: 'Late Night',
+    breadcrumb: [
+      { name: 'Music', path: '' },
+      { name: 'Late Night', path: 'Late Night' },
+    ],
+    folders: [{ ...folderRow, watch_id: 42 }],
+    songs: [
+      { ...collectedSong, watch_id: 9 },
+      { ...secondSong, watch_id: 9 },
+    ] as MusicLibraryPayload['songs'],
+  };
+  navigate('/library?kind=music&folder=Late%20Night');
+  calls = [];
+  bodies = [];
+  const rendered = render(LibraryPage);
+  await settle(() => songRows(rendered.container).length === 2, 24);
+  const container = rendered.container;
+
+  container.querySelector('[data-testid="music-collection-delete"]').click();
+  flushSync();
+  answerConfirmation(true);
+  await settle(() => calls.includes('/api/library/music/collection/delete'), 24);
+  expect(bodies[calls.indexOf('/api/library/music/collection/delete')]).toEqual({
+    watch_id: 42,
+    confirm: true,
+  });
+
+  globalThis.fetch = realFetch;
+});
+
+test('a stale folder cover falls back to that folder’s initials', async () => {
+  resetMusicFixtures();
+  treeOverride = {
+    ...treePayload(),
+    folders: [{ ...folderRow, cover: 'https://stale.example/missing.jpg' }],
+  };
+  navigate('/library?kind=music');
+  calls = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+
+  expect(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover"]')).toBeTruthy();
+  await fireEvent.error(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover"]'));
+  flushSync();
+  expect(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover"]')).toBeNull();
+  expect(musicFolders(container)[0].querySelector('[data-testid="music-folder-cover-fallback"]').textContent).toBe('LN');
+
+  globalThis.fetch = realFetch;
+});
+
+test('the search box filters the Music tree and keeps its router state', async () => {
+  resetMusicFixtures();
+  navigate('/library?kind=music');
+  calls = [];
+  const rendered = render(LibraryPage);
+  await settle(() => musicFolders(rendered.container).length === 1, 24);
+  const container = rendered.container;
+  const input = container.querySelector('[data-testid="library-search-input"]') as HTMLInputElement;
+
+  fireEvent.input(input, { target: { value: 'late' } });
+  flushSync();
+  await flush();
+  expect(route()?.params?.q).toBe('late');
+  expect(route()?.params?.kind).toBe('music');
+  expect(musicFolders(container).map((folder) => folder.getAttribute('data-name'))).toEqual(['Late Night']);
+  expect(songRows(container)).toEqual([]);
+
+  fireEvent.input(input, { target: { value: 'aurora' } });
+  flushSync();
+  await flush();
+  expect(musicFolders(container)).toEqual([]);
+  expect(songRows(container).map((row) => row.getAttribute('data-title'))).toEqual(['Unfiled']);
+
+  fireEvent.input(input, { target: { value: '' } });
+  flushSync();
+  await flush();
+  expect(musicFolders(container).length).toBe(1);
+  expect(songRows(container).map((row) => row.getAttribute('data-title'))).toEqual(['Unfiled']);
+
   globalThis.fetch = realFetch;
 });

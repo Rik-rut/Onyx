@@ -596,6 +596,118 @@ def test_api_queue_list_and_controls(client: TestClient) -> None:
         mock_remove.assert_called_once_with(1, delete_data=True)
 
 
+def make_watch(test_cfg: Config) -> None:
+    """One watch holding one acquired track and one still being fetched."""
+    from arr.pipeline import _db
+
+    db = _db(test_cfg)
+    watch_id, _created = db.add_music_watch(
+        link_key="spotify:playlist:MUS1",
+        source="spotify",
+        kind="playlist",
+        ref="MUS1",
+        url="https://open.spotify.com/playlist/MUS1",
+        name="Deep Cuts",
+        cover="",
+    )
+    db.add_music_watch_track(
+        watch_id,
+        match_key="Aurora::Woken",
+        source_id="TRK1",
+        artist="Aurora",
+        album="Singles",
+        title="Woken",
+        track_number=3,
+        duration_ms=210_000,
+        state="completed",
+        path="Aurora/Singles/03 - Woken.m4a",
+        order_index=2,
+    )
+    db.add_music_watch_track(
+        watch_id,
+        match_key="Aurora::Nomad",
+        source_id="TRK2",
+        artist="Aurora",
+        album="Singles",
+        title="Nomad",
+        track_number=4,
+        duration_ms=180_000,
+        state="downloading",
+        order_index=3,
+    )
+    db.close()
+
+
+def test_api_queue_music_is_its_own_group(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """10.7: the music group is fed from watch and track state, not the daemon.
+
+    The acquired row arrives with its destination — this is where a finished
+    track becomes visible — and the torrent list is untouched by their
+    presence, because a track has no infohash to merge on.
+    """
+    make_watch(test_cfg)
+
+    payload = client.get("/api/queue/music").json()
+    assert payload["total"] == 2, "everything the watch accounts for"
+    assert payload["in_flight"] == 1, "only a fetching track counts as work"
+
+    rows = {row["state"]: row for row in payload["tracks"]}
+    assert set(rows) == {"completed", "downloading"}
+    acquired = rows["completed"]
+    assert acquired["destination"] == "Aurora/Singles/03 - Woken.m4a"
+    assert acquired["artist"] == "Aurora" and acquired["album"] == "Singles"
+    assert acquired["position"] == 3, "its place in the list it came from"
+    assert acquired["watch_name"] == "Deep Cuts"
+    assert acquired["media_type"] == "music"
+
+    # The torrent list stays a list of torrents: no track can slip into it
+    # and later be addressed as a daemon id by pause, priority or delete.
+    t = {
+        "id": 1,
+        "hashString": "hash1",
+        "name": "Movie.mkv",
+        "percentDone": 0.4,
+        "status": 4,
+        "rateDownload": 0,
+        "rateUpload": 0,
+        "eta": -1,
+        "totalSize": 1,
+    }
+    with patch(
+        "arr.transmission.process.RpcClient.list_torrents",
+        new_callable=AsyncMock,
+        return_value=[t],
+    ):
+        torrents = client.get("/api/queue").json()
+    assert isinstance(torrents, list)
+    assert [row["name"] for row in torrents] == ["Movie.mkv"]
+    assert not any(row.get("media_type") == "music" for row in torrents)
+
+
+def test_api_queue_music_survives_a_missing_daemon(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """Music is fetched without Transmission, so its queue rows cannot need it.
+
+    With no RPC connection obtainable the torrent list degrades to empty
+    while the music group still reports what the watch filed.
+    """
+    make_watch(test_cfg)
+
+    def no_client(cfg: Config) -> None:
+        raise RuntimeError("transmission-remote is not installed")
+
+    with patch("arr.web.routes.queue._get_rpc", side_effect=no_client):
+        assert client.get("/api/queue").json() == []
+        resp = client.get("/api/queue/music")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["total"] == 2
+    assert any(row["state"] == "completed" for row in payload["tracks"])
+
+
 def test_api_download_release(client: TestClient) -> None:
     body = {
         "indexer": "yts",
@@ -687,6 +799,39 @@ def test_websocket_queue(client: TestClient) -> None:
             assert "torrents" in data
             assert len(data["torrents"]) == 1
             assert data["torrents"][0]["name"] == "Test"
+            # A track that finishes has to show up where it was started, so
+            # the socket carries its group beside the torrent list rather
+            # than mixed into it.
+            assert data["music"] == [] and data["music_total"] == 0
+            assert data["music_in_flight"] == 0
+
+
+def test_websocket_queue_carries_music_rows(client: TestClient, test_cfg: Config) -> None:
+    """A finished track reaches a person sitting on `/queue`.
+
+    The socket pushes the watch's rows beside the torrents, so the group
+    updates without a page reload and without the daemon being involved.
+    """
+    make_watch(test_cfg)
+
+    with patch("arr.web.routes.ws._rpc") as mock_rpc_fn:
+        mock_rpc = AsyncMock()
+        mock_rpc.list_torrents.return_value = []
+        mock_rpc_fn.return_value = mock_rpc
+
+        with client.websocket_connect("/ws/queue") as websocket:
+            data = websocket.receive_json()
+
+    assert data["music_total"] == 2
+    assert data["music_in_flight"] == 1
+    collection = data["music_collections"][0]
+    assert collection["name"] == "Deep Cuts"
+    assert collection["folder"] == "Deep Cuts"
+    assert collection["total"] == 2 and collection["done"] == 1
+    assert collection["in_flight"] == 1 and collection["failed"] == 0
+    assert [row["name"] for row in data["torrents"]] == []
+    acquired = next(row for row in data["music"] if row["state"] == "completed")
+    assert acquired["destination"] == "Aurora/Singles/03 - Woken.m4a"
 
 
 def test_docker_and_compose_spec_validity() -> None:

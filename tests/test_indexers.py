@@ -304,7 +304,7 @@ def test_nyaa_category_is_language_scoped(tmp_path):
 
 def test_browser_session_lazy_init():
     """3.1: BrowserSession lazy-initialises on first get_context call."""
-    from unittest.mock import AsyncMock, MagicMock, patch
+    from unittest.mock import AsyncMock, patch
 
     from arr.indexers.browser import BrowserSession
 
@@ -326,7 +326,7 @@ def test_browser_session_lazy_init():
 
 def test_browser_session_close():
     """3.1: BrowserSession.close() releases resources."""
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import AsyncMock
 
     from arr.indexers.browser import BrowserSession
 
@@ -478,9 +478,10 @@ def test_parse_corrupted_row():
 
 def test_parse_row_missing_magnet_raises():
     """3.3: Row with no magnet URI raises SchemaMismatchError."""
-    from arr.indexers.tpb_parser import parse_row
-    from arr.indexers.base import SchemaMismatchError
     from selectolax.lexbor import LexborHTMLParser as HTMLParser
+
+    from arr.indexers.base import SchemaMismatchError
+    from arr.indexers.tpb_parser import parse_row
 
     html = '<li class="list-entry"><a class="item-name">No Magnet</a></li>'
     tree = HTMLParser(html)
@@ -512,13 +513,16 @@ def test_tpb_adapter_search_stubbed_browser():
 
     mock_context = AsyncMock()
     mock_page = AsyncMock()
-    mock_page.content = AsyncMock(return_value=open("tests/fixtures/tpb_tv_search.html", encoding="utf-8").read())
+    html = open("tests/fixtures/tpb_tv_search.html", encoding="utf-8").read()
+    mock_page.content = AsyncMock(return_value=html)
     mock_page.goto = AsyncMock(return_value=MagicMock())
     mock_page.wait_for_selector = AsyncMock()
     mock_page.close = AsyncMock()
     mock_context.new_page = AsyncMock(return_value=mock_page)
 
-    with patch.object(adapter._browser, "get_context", new_callable=AsyncMock, return_value=mock_context):
+    with patch.object(
+        adapter._browser, "get_context", new_callable=AsyncMock, return_value=mock_context
+    ):
         result = asyncio.run(adapter.search(Query(media_type=MediaType.TV, text="Breaking Bad")))
 
     assert len(result) > 0
@@ -549,7 +553,9 @@ def test_tpb_search_appends_season_episode_tokens():
     mock_page.close = AsyncMock()
     mock_context.new_page = AsyncMock(return_value=mock_page)
 
-    with patch.object(adapter._browser, "get_context", new_callable=AsyncMock, return_value=mock_context):
+    with patch.object(
+        adapter._browser, "get_context", new_callable=AsyncMock, return_value=mock_context
+    ):
         asyncio.run(
             adapter.search(Query(media_type=MediaType.TV, text="Show", season=2, episode=5))
         )
@@ -764,8 +770,8 @@ def test_e2e_tpb_fallback_for_tv_title():
 
     from arr.core.models import MediaType, Query, Release
     from arr.core.parsing import rank
-    from arr.indexers.tpb import TpbAdapter
     from arr.indexers.eztv import EztvAdapter
+    from arr.indexers.tpb import TpbAdapter
 
     class EmptyEztvAdapter(EztvAdapter):
         async def search(self, q: Query) -> list[Release]:
@@ -831,13 +837,12 @@ def test_torrentio_failure_isolation():
     the search still completes with results from other indexers.
     """
     import asyncio
-    from unittest.mock import patch
+    from unittest.mock import AsyncMock, patch
 
-    from arr.core.models import MediaType, Query, Release
+    from arr.core.models import MediaType, Query
     from arr.indexers.torrentio import (
         TorrentioAdapter,
         _is_down,
-        _mark_down,
         _mark_up,
     )
 
@@ -873,8 +878,8 @@ def test_torrentio_failure_isolation():
 
 def test_torrentio_map_json_to_releases():
     """4.1: JSON payload is correctly mapped to Release objects."""
-    from arr.indexers.torrentio import _map_torrents
     from arr.core.models import MediaType
+    from arr.indexers.torrentio import _map_torrents
 
     sample_torrents = [
         {
@@ -907,7 +912,6 @@ def test_torrentio_map_json_to_releases():
 
 def test_torrentio_movie_vs_tv_params():
     """4.1: Movie queries use title_id, TV queries use search_query."""
-    import respx
     from unittest.mock import AsyncMock, patch
 
     from arr.core.models import MediaType, Query
@@ -924,7 +928,8 @@ def test_torrentio_movie_vs_tv_params():
 
     with patch.object(adapter.http, "get", new=mock_get):
         # Movie with imdb_id
-        asyncio.run(adapter.search(Query(media_type=MediaType.MOVIE, text="Inception", imdb_id="tt1375666")))
+        query = Query(media_type=MediaType.MOVIE, text="Inception", imdb_id="tt1375666")
+        asyncio.run(adapter.search(query))
         assert "title_id" in captured_params[-1]
         assert captured_params[-1]["title_id"] == "tt1375666"
 
@@ -937,7 +942,6 @@ def test_torrentio_movie_vs_tv_params():
 def test_torrentio_down_marker_skips_network():
     """4.1: After connection failure, down-marker skips network for 60s."""
     from arr.indexers.torrentio import (
-        TorrentioAdapter,
         _is_down,
         _mark_down,
         _mark_up,
@@ -958,11 +962,10 @@ def test_torrentio_down_marker_skips_network():
 
 def test_torrentio_connection_failure_marks_down():
     """4.1: Connection failure marks the sidecar as down."""
-    import respx
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import patch
 
     from arr.core.models import Query
-    from arr.indexers.torrentio import TorrentioAdapter, _is_down, _mark_down, _mark_up
+    from arr.indexers.torrentio import TorrentioAdapter, _is_down, _mark_up
 
     _mark_up()  # Clear any previous state
 
@@ -1203,3 +1206,40 @@ def test_default_priority_places_animetosho_after_nyaa():
     assert DEFAULTS["enabled_indexers"] == [
         "yts", "eztv", "nyaa", "animetosho", "tpb", "torrentio"
     ]
+
+
+def test_build_adapters_yields_no_adapter_for_a_music_query():
+    """1.1: every torrent adapter rejects MediaType.MUSIC, so a music query
+    fans out to no indexers at all (music is fetched with yt-dlp, never torrented
+    — a song title must not pull up anime or soundtrack torrents)."""
+    from arr.indexers import build_adapters
+
+    adapters = build_adapters(cfg())
+    assert adapters, "adapters are expected for movie/tv queries"
+    assert [a.name for a in adapters if a.supports(MediaType.MUSIC)] == []
+    # The existing media types keep their adapters (music did not displace them).
+    for media in (MediaType.MOVIE, MediaType.TV):
+        assert any(a.supports(media) for a in adapters)
+
+
+def test_every_adapter_supports_method_rejects_music():
+    """1.1: the rejection is per-adapter, not an accident of the enabled list."""
+    from arr.indexers import (
+        AnimetoshoAdapter,
+        EztvAdapter,
+        NyaaAdapter,
+        TorrentioAdapter,
+        TpbAdapter,
+        YtsAdapter,
+    )
+
+    adapters = [
+        YtsAdapter("https://yts.lt", http()),
+        EztvAdapter("https://eztv.re", http()),
+        NyaaAdapter("https://nyaa.si", http()),
+        AnimetoshoAdapter("https://animetosho.net", http()),
+        TpbAdapter("https://thepiratebay.org", http()),
+        TorrentioAdapter("http://localhost:8085", http()),
+    ]
+    assert [a.name for a in adapters if a.supports(MediaType.MUSIC)] == []
+

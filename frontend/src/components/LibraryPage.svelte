@@ -9,6 +9,7 @@
     isCached,
     isSyncing,
     libraryCount,
+    musicCount,
     movies,
     refresh,
     refreshIfStale,
@@ -16,17 +17,22 @@
     shows,
     storageInfo,
   } from '../lib/stores/library.svelte';
-  import type { LibraryMovie, LibraryShow, MediaItem } from '../lib/api';
+import type { LibraryMovie, LibraryShow, MediaItem } from '../lib/api';
+  import MusicLibraryTree from './MusicLibraryTree.svelte';
 
-  type FilterKey = 'all' | 'movies' | 'tv' | 'seeding';
+  type FilterKey = 'all' | 'movies' | 'tv' | 'music' | 'seeding';
   type SortKey = 'title' | 'year' | 'size';
   type LibraryAction = 'remove-seed' | 'track' | 'untrack' | 'delete';
 
   interface LibraryRow {
     key: string;
-    kind: 'movie' | 'tv';
+    kind: 'movie' | 'tv' | 'music';
     name: string;
     title: string;
+    // Artist and album are empty for a movie or a show and are the whole
+    // identity of a track, so the search box can find a song by who sang it.
+    artist: string;
+    album: string;
     year: number | null;
     imdb_id: string | null;
     tmdb_id: number | null;
@@ -46,6 +52,8 @@
       kind: 'movie',
       name: item.name,
       title: item.title || item.name,
+      artist: '',
+      album: '',
       year: item.year,
       imdb_id: item.imdb_id,
       tmdb_id: null,
@@ -66,6 +74,8 @@
       kind: 'tv',
       name: item.name,
       title: item.title || item.name,
+      artist: '',
+      album: '',
       year: item.year,
       imdb_id: null,
       tmdb_id: item.tmdb_id,
@@ -84,6 +94,7 @@
     { key: 'all', label: 'All' },
     { key: 'movies', label: 'Movies' },
     { key: 'tv', label: 'TV Shows' },
+    { key: 'music', label: 'Music' },
     { key: 'seeding', label: 'Seeding' },
   ];
 
@@ -123,19 +134,61 @@
     }
   });
 
-  const allRows = $derived([...movies().map(movieRow), ...shows().map(showRow)]);
+  // The poster grid is movies and TV shows only: individual songs live behind
+  // the Music filter's folder-first view, never flooding the All grid.
+  const allRows = $derived([
+    ...movies().map(movieRow),
+    ...shows().map(showRow),
+  ]);
   const searchQuery = $derived(route()?.params?.q ?? '');
+
+  // A saved `/library?kind=music` bookmark reaches this view filtered to
+  // downloaded tracks, so the address chooses the collection. Only a
+  // *change* in the address is applied, which is what keeps a pill click on
+  // the plain Library address from being undone by the URL that did not change.
+  const collectionKind = $derived(route()?.params?.kind ?? '');
+  let appliedKind = '';
+  $effect(() => {
+    const kind = collectionKind;
+    if (kind === appliedKind) return;
+    appliedKind = kind;
+    if (kind === 'music') pageState.filter = 'music';
+    else if (pageState.filter === 'music') pageState.filter = 'all';
+  });
+
+  // A pill click writes the route too: the Music filter's `?kind=music`
+  // survives reload and Back/Forward, and leaving Music clears it. The active
+  // q stays in the address so the filter box is not silently emptied.
+  function selectFilter(key: FilterKey): void {
+    pageState.filter = key;
+    const params: Record<string, string> = {};
+    const q = route()?.params?.q ?? '';
+    if (q) params.q = q;
+    if (key === 'music') params.kind = 'music';
+    navigate(pathFor('library', params));
+  }
 
   function matchesFilter(row: LibraryRow): boolean {
     if (pageState.filter === 'movies') return row.kind === 'movie';
     if (pageState.filter === 'tv') return row.kind === 'tv';
+    if (pageState.filter === 'music') return row.kind === 'music';
+    // Seeding is a daemon state, and music never touches the daemon: a track
+    // belongs in the Music filter, not here.
     if (pageState.filter === 'seeding') return row.seeded;
     return true;
   }
 
   function matchesSearch(row: LibraryRow): boolean {
     const needle = searchQuery.trim().toLowerCase();
-    return needle === '' || row.title.toLowerCase().includes(needle) || row.name.toLowerCase().includes(needle);
+    if (needle === '') return true;
+    // Artist and album are how a person names a song they already own, so
+    // the box matches them as readily as it matches a title.
+    return (
+      row.title.toLowerCase().includes(needle) ||
+      row.name.toLowerCase().includes(needle) ||
+      row.artist.toLowerCase().includes(needle) ||
+      row.album.toLowerCase().includes(needle)
+    );
   }
 
   function compareRows(a: LibraryRow, b: LibraryRow): number {
@@ -154,7 +207,15 @@
 
   function onSearchInput(event: Event): void {
     const input = event.currentTarget as HTMLInputElement;
-    navigate(pathFor('library', { q: input.value }));
+    const params: Record<string, string> = { q: input.value };
+    if (pageState.filter === 'music') {
+      // The Music tree reads `q` from the address too, so keep the collection
+      // and the open folder alongside it instead of dropping back to All.
+      params.kind = 'music';
+      const openFolder = route()?.params?.folder;
+      if (openFolder) params.folder = openFolder;
+    }
+    navigate(pathFor('library', params));
   }
 
   function preventLinkDefault(event: MouseEvent): void {
@@ -234,6 +295,10 @@
   async function applyFixMatch(candidate: MediaItem): Promise<void> {
     const row = matchModal.row;
     if (!row || matchModal.saving) return;
+    // Fix Match posts a kind the music path never answers to, and the markup
+    // never offers it on a track card: the guard is what tells the compiler
+    // the same thing the view already shows.
+    if (row.kind === 'music') return;
     const extId =
       row.kind === 'movie'
         ? String(candidate.imdb_id ?? candidate.id ?? '')
@@ -263,6 +328,10 @@
   }
 
   async function runAction(row: LibraryRow, action: LibraryAction, confirm = false): Promise<void> {
+    // Every action here posts to a movie/tv route: a track card shows none of
+    // them, so the early return is the honest shape of the call rather than
+    // a cast that would let a music kind through to a 404.
+    if (row.kind === 'music') return;
     try {
       await api.libraryAction(action, row.kind, row.name, confirm);
       await refresh();
@@ -326,6 +395,10 @@
       <div class="mt-1.5 flex flex-wrap items-center gap-3 text-xs">
         <span class="font-semibold text-slate-200 font-mono" data-testid="library-count">{libraryCount()} titles</span>
         <span class="text-slate-600">•</span>
+        {#if musicCount() > 0}
+          <span class="font-semibold text-slate-200 font-mono" data-testid="library-music-count">{musicCount()} tracks</span>
+          <span class="text-slate-600">•</span>
+        {/if}
         <span class="text-sky-300 font-mono" data-testid="library-seeded">{seededTitles()} seeded</span>
         {#if storage && storage.total_bytes > 0}
           <span class="text-slate-600">•</span>
@@ -384,24 +457,26 @@
             data-testid="library-filter-pill"
             data-filter={filterItem.key}
             data-active={active}
-            onclick={() => (pageState.filter = filterItem.key)}
+            onclick={() => selectFilter(filterItem.key)}
           >{filterItem.label}</button>
         {/each}
       </nav>
     </div>
 
-    <label class="flex items-center gap-2 text-xs text-slate-400" data-testid="library-sort-label">
-      <span>Sort</span>
-      <select
-        class="rounded-xl px-3 py-2 bg-onyx-surface border border-onyx-border text-xs font-medium text-white focus:outline-none focus:border-indigo-500 cursor-pointer"
-        data-testid="library-sort"
-        bind:value={pageState.sort}
-      >
-        {#each SORTS as sortItem}
-          <option value={sortItem.key}>{sortItem.label}</option>
-        {/each}
-      </select>
-    </label>
+    {#if pageState.filter !== 'music'}
+      <label class="flex items-center gap-2 text-xs text-slate-400" data-testid="library-sort-label">
+        <span>Sort</span>
+        <select
+          class="rounded-xl px-3 py-2 bg-onyx-surface border border-onyx-border text-xs font-medium text-white focus:outline-none focus:border-indigo-500 cursor-pointer"
+          data-testid="library-sort"
+          bind:value={pageState.sort}
+        >
+          {#each SORTS as sortItem}
+            <option value={sortItem.key}>{sortItem.label}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
   </div>
 
   {#if pageState.failed && !isCached()}
@@ -415,6 +490,10 @@
     </div>
   {/if}
 
+  <!-- Music is folder-first; every other filter keeps the poster card grid. -->
+  {#if pageState.filter === 'music'}
+    <MusicLibraryTree />
+  {:else}
   <!-- Poster Card Grid -->
   <section
     class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 sm:gap-5"
@@ -469,7 +548,7 @@
           {/if}
 
           <span class="absolute top-2 left-2 rounded-md bg-black/70 backdrop-blur-sm border border-white/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-300">
-            {row.kind === 'tv' ? 'TV' : 'Movie'}
+            {row.kind === 'tv' ? 'TV' : row.kind === 'music' ? 'Music' : 'Movie'}
           </span>
 
           <div class="absolute bottom-2 left-2 right-2 flex flex-wrap gap-1">
@@ -531,23 +610,30 @@
                 onclick={stopSeeding.bind(null, row)}
               >Stop seeding</button>
             {/if}
-            <button
-              class="flex-1 rounded-lg px-2 py-1.5 bg-onyx-raised hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer"
-              type="button"
-              data-testid="fix-match"
-              onclick={openFixMatch.bind(null, row)}
-            >Fix Match</button>
-            <button
-              class="flex-1 rounded-lg px-2 py-1.5 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
-              type="button"
-              data-testid="delete-library"
-              onclick={deleteEntry.bind(null, row)}
-            >Delete</button>
+            {#if row.kind !== 'music'}
+              <!-- Fix Match and Delete act on a movie or a show: they post a
+                   kind the music path never answers to, so a track card
+                   offers no action strip at all and points at the watch
+                   page instead. -->
+              <button
+                class="flex-1 rounded-lg px-2 py-1.5 bg-onyx-raised hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                type="button"
+                data-testid="fix-match"
+                onclick={openFixMatch.bind(null, row)}
+              >Fix Match</button>
+              <button
+                class="flex-1 rounded-lg px-2 py-1.5 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                type="button"
+                data-testid="delete-library"
+                onclick={deleteEntry.bind(null, row)}
+              >Delete</button>
+            {/if}
           </div>
         </div>
       </div>
     {/each}
   </section>
+  {/if}
 
   {#if matchModal.row}
     <div

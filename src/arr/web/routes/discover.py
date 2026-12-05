@@ -17,11 +17,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request
 from fastapi import Query as FastQuery
 
+from arr.config.settings import Config
 from arr.log import get_logger
 from arr.metadata.anilist import ANIME_GENRES, AniListClient, AniListError
 from arr.metadata.imdb import ImdbClient, ImdbError
 from arr.metadata.tvmaze import TvmazeClient
 from arr.metadata.yts import YtsCatalog
+from arr.music.sources import MusicSources
 from arr.web.routes.search import annotate_availability
 
 logger = get_logger("discover")
@@ -120,6 +122,53 @@ def _safe(fn, *args, **kwargs) -> list[dict]:
     return result if isinstance(result, list) else []
 
 
+def music_chart_service(cfg: Config) -> MusicSources:
+    """The keyless songs-chart client.
+
+    A seam: route tests inject a faked chart, so a chart outage is exercised
+    without touching the network.
+    """
+    return MusicSources(cfg)
+
+
+def _music_row(track: Any) -> dict[str, Any]:
+    """A chart track in the same shape the music routes' ``_row`` returns."""
+    dump = getattr(track, "model_dump", None)
+    row = dump(mode="json") if callable(dump) else dict(track)
+    return {
+        "source": str(row.get("source") or "deezer"),
+        "source_id": str(row.get("source_id") or ""),
+        "artist": str(row.get("artist") or ""),
+        "album": str(row.get("album") or ""),
+        "title": str(row.get("title") or ""),
+        "track_number": row.get("track_number"),
+        "duration_ms": int(row.get("duration_ms") or 0),
+        "cover": str(row.get("cover") or ""),
+        "url": str(row.get("url") or ""),
+        "order": int(row.get("order") or 0),
+    }
+
+
+async def _load_trending_music(cfg: Config) -> tuple[list[dict[str, Any]], str]:
+    """Read the global songs chart on its own, with its own failure slot.
+
+    This rail is a bonus next to the established movie/TV/anime rails: a chart
+    outage is a sentence in the rail, never a reason to throw the other rails
+    away.  Everything is caught here so the caller can gather it independently.
+    """
+    try:
+        data, errors = await music_chart_service(cfg).charts("songs", genre="0", limit=20)
+        tracks = [_music_row(track) for track in (getattr(data, "tracks", None) or [])]
+        if tracks:
+            return tracks, ""
+        if errors:
+            return [], "; ".join(f"{name}: {text}" for name, text in sorted(errors.items()))
+    except Exception as e:
+        logger.debug(f"Discover songs chart failed: {e}")
+        return [], str(e) or "Trending songs unavailable"
+    return [], ""
+
+
 @router.get("/discover")
 async def get_discover(request: Request) -> dict[str, Any]:
     """Trending movies, trending TV, trending anime, and hero spotlight."""
@@ -151,7 +200,7 @@ async def get_discover(request: Request) -> dict[str, Any]:
             "trending_tv": imdb.chart_total("/chart/tvmeter/") or len(trending_tv),
             "trending_anime": anime_total or len(trending_anime),
         }
-        return {
+        payload: dict[str, Any] = {
             "spotlight": spotlight,
             "trending_movies": trending_movies,
             "trending_tv": trending_tv,
@@ -164,6 +213,13 @@ async def get_discover(request: Request) -> dict[str, Any]:
     except Exception as e:
         logger.error(f"Discover homepage failed: {e}")
         raise HTTPException(status_code=500, detail=f"Discover unavailable: {e}") from e
+
+    # The songs chart is gathered after the established rails and behind its
+    # own try/except, so its failure cannot suppress any of them.
+    trending_music, music_error = await _load_trending_music(cfg)
+    payload["trending_music"] = trending_music
+    payload["music_error"] = music_error
+    return payload
 
 
 def _safe_trending_anime(anilist: AniListClient, limit: int) -> tuple[list[dict], int, bool]:

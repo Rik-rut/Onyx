@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote_plus
 
 from selectolax.lexbor import LexborHTMLParser
@@ -120,7 +121,7 @@ def infer_media_type(category: str, fallback: MediaType) -> MediaType:
 
 
 def parse_row(
-    node: object,
+    node: Any,
     trackers: list[str] | None = None,
     media_type: MediaType = MediaType.MOVIE,
 ) -> Release | None:

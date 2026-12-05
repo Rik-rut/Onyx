@@ -1,0 +1,172 @@
+<!-- One downloaded track in the folder-first Library's row table. Its cover is
+     its own (embedded picture first, then the stored URL), and initials appear
+     only when this row has no art - never another song's picture. Every row
+     here is an owned file: Play streams it from the local music library
+     endpoint and there is no re-download button. -->
+<script lang="ts">
+  import { api } from '../lib/api';
+  import type { LibraryMusic, MusicDeletionPayload } from '../lib/api';
+  import { askConfirmation, pushToast } from '../lib/stores/ui.svelte';
+
+  interface Props {
+    song: LibraryMusic;
+    /** Playlist position; loose songs carry no number of their own. */
+    index: number;
+    /** The parent owns the tree cache: it invalidates and reloads after any
+     * answered deletion, including a shared file whose membership changed. */
+    onDeleted: (result: MusicDeletionPayload) => void;
+  }
+  let { song, index, onDeleted }: Props = $props();
+
+  const state = $state({
+    brokenCover: false,
+    deleting: false,
+    playing: false,
+  });
+
+  const hasCover = $derived(Boolean(song.cover) && !state.brokenCover);
+  const duration = $derived(durationLabel(song.duration_ms ?? 0));
+  // An owned file plays from the music library root with range support; it
+  // never contacts YouTube or yt-dlp for a track already on disk.
+  const streamUrl = $derived(`/api/library/music/stream?path=${encodeURIComponent(song.path)}`);
+
+  // An older tree payload has no added_at; the column stays honestly empty
+  // rather than claiming a date the backend never supplied.
+  const added = $derived(formatAdded(song.added_at));
+
+  function formatAdded(value: number | null | undefined): string {
+    if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return '—';
+    const stamp = new Date(value < 1e11 ? value * 1000 : value);
+    return Number.isNaN(stamp.getTime()) ? '—' : stamp.toLocaleDateString();
+  }
+
+  function durationLabel(ms: number): string {
+    const seconds = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+    if (seconds === 0) return '';
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  }
+
+  function initialsOf(text: string): string {
+    return text
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((word) => word[0]?.toUpperCase() ?? '')
+      .join('');
+  }
+
+  function describe(failure: unknown): string {
+    return failure instanceof Error ? failure.message : String(failure);
+  }
+
+  async function deleteSong(): Promise<void> {
+    if (state.deleting) return;
+    const approved = await askConfirmation({
+      id: `musicSongDelete:${song.path}`,
+      title: 'Delete song from library',
+      message: `Delete "${song.title}" by ${song.artist} from the library? The audio moves to recoverable trash unless another collection still lists it.`,
+      kind: 'danger',
+      confirmLabel: 'Delete',
+    });
+    if (!approved) return;
+    state.deleting = true;
+    try {
+      // A file a collection owns must name that collection: the server refuses
+      // a path-only delete because it cannot tell which membership to drop.
+      // A loose file in the music root has no membership and is path-only.
+      const body =
+        song.watch_id > 0
+          ? { path: song.path, watch_id: song.watch_id, confirm: true as const }
+          : { path: song.path, confirm: true as const };
+      onDeleted(await api.deleteMusicSong(body));
+    } catch (failure) {
+      pushToast({ message: `Delete failed: ${describe(failure)}`, kind: 'error' });
+    } finally {
+      state.deleting = false;
+    }
+  }
+
+  function togglePlay(): void {
+    state.playing = !state.playing;
+  }
+</script>
+
+<tr data-testid="music-song-row" data-title={song.title}>
+  <td class="py-2 pr-3 text-xs font-mono text-slate-500 align-middle" data-testid="music-song-number">
+    {index}
+  </td>
+  <td class="py-2 pr-3 align-middle">
+    <div class="flex items-center gap-3 min-w-0">
+      <div class="w-10 h-10 shrink-0 overflow-hidden rounded-lg border border-onyx-border/60 bg-onyx-raised">
+        {#if hasCover}
+          <img
+            class="w-full h-full object-cover"
+            data-testid="music-song-cover"
+            src={song.cover}
+            alt={`Cover for ${song.title}`}
+            loading="lazy"
+            onerror={() => (state.brokenCover = true)}
+          />
+        {:else}
+          <div
+            class="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-800 to-indigo-950/70"
+            data-testid="music-song-cover-fallback"
+            role="img"
+            aria-label={`No artwork for ${song.title}`}
+          >
+            <span class="text-sm font-black text-slate-500/80">{initialsOf(song.title) || '?'}</span>
+          </div>
+        {/if}
+      </div>
+      <div class="min-w-0">
+        <span class="block text-xs sm:text-sm font-semibold text-white truncate" data-testid="music-song-title">
+          {song.title}{song.artist ? ` — ${song.artist}` : ''}
+        </span>
+        {#if song.watch_name}
+          <span class="block text-[11px] text-slate-500 truncate" data-testid="music-song-playlist">
+            {song.watch_name}
+          </span>
+        {/if}
+      </div>
+    </div>
+  </td>
+  <td class="py-2 pr-3 text-xs text-slate-400 align-middle" data-testid="music-song-album">
+    {song.album || '—'}
+  </td>
+  <td class="py-2 pr-3 text-xs text-slate-400 font-mono whitespace-nowrap align-middle" data-testid="music-song-added">
+    {added}
+  </td>
+  <td class="py-2 pr-3 text-xs text-slate-400 font-mono whitespace-nowrap align-middle" data-testid="music-song-time">
+    {duration || '—'}
+  </td>
+  <td class="py-2 align-middle">
+    <div class="flex flex-wrap items-center justify-end gap-1.5">
+      <button
+        class="rounded-lg px-2 py-1 bg-onyx-raised hover:bg-onyx-border border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
+        type="button"
+        data-testid="music-song-play"
+        aria-label={`${state.playing ? 'Stop' : 'Play'} ${song.title}`}
+        aria-pressed={state.playing}
+        onclick={() => togglePlay()}
+      >{state.playing ? 'Stop' : 'Play'}</button>
+      <button
+        class="rounded-lg px-2 py-1 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+        type="button"
+        data-testid="music-song-delete"
+        aria-label={`Delete ${song.title}`}
+        disabled={state.deleting}
+        onclick={() => void deleteSong()}
+      >Delete</button>
+    </div>
+    {#if state.playing}
+      <audio
+        class="w-full h-8 mt-1"
+        controls
+        preload="none"
+        src={streamUrl}
+        data-testid="music-song-audio"
+        aria-label={`${song.title} from the music library`}
+      ></audio>
+    {/if}
+  </td>
+</tr>

@@ -6,12 +6,14 @@ export type RouteView =
   | 'movies'
   | 'tv'
   | 'anime'
+  | 'music'
   | 'search'
   | 'movie'
   | 'tvshow'
   | 'animedetail'
   | 'library'
   | 'monitored'
+  | 'playlists'
   | 'queue'
   | 'settings'
   | 'login';
@@ -21,17 +23,25 @@ export interface Match {
   params: Record<string, string>;
 }
 
-// Query parameters the SPA understands; anything else is dropped.
-const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre', 'sort'];
+// Query parameters the SPA understands; anything else is dropped. `kind`
+// selects which collection a Library view is showing, so a saved
+// /library?kind=music bookmark reaches the view already filtered to
+// downloaded tracks. `folder` carries the Music Library drill-down so it
+// survives reload and Back/Forward. `tab` selects a Music chart
+// (songs/playlists/albums) and `genre` carries the Deezer genre id on any view
+// that filters a chart.
+const QUERY_KEYS: ReadonlyArray<string> = ['q', 'genre', 'sort', 'kind', 'tab', 'folder'];
 
 const STATIC_VIEWS: ReadonlyArray<[string, RouteView]> = [
   ['', 'discover'],
   ['/movies', 'movies'],
   ['/tv', 'tv'],
   ['/anime', 'anime'],
+  ['/music', 'music'],
   ['/search', 'search'],
   ['/library', 'library'],
   ['/monitored', 'monitored'],
+  ['/playlists', 'playlists'],
   ['/queue', 'queue'],
   ['/settings', 'settings'],
   ['/login', 'login'],
@@ -84,12 +94,14 @@ export function pathFor(view: RouteView, params: Record<string, string> = {}): s
     movies: '/movies',
     tv: '/tv',
     anime: '/anime',
+    music: '/music',
     search: '/search',
     movie: `/movie/${encodeURIComponent(params.imdbId ?? '')}`,
     tvshow: `/tv/${encodeURIComponent(params.showId ?? '')}`,
     animedetail: `/anime/${encodeURIComponent(params.anilistId ?? '')}`,
     library: '/library',
     monitored: '/monitored',
+    playlists: '/playlists',
     queue: '/queue',
     settings: '/settings',
     login: '/login',

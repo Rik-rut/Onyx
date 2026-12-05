@@ -36,8 +36,13 @@ COPY --from=spa /workspace/src/arr/web/static/dist /app/src/arr/web/static/dist
 RUN uv sync --frozen --no-dev || uv sync --no-dev
 RUN uv run playwright install --with-deps chromium
 
+# yt-dlp drives every music download; it is resolved from PATH the same way
+# transmission-daemon and ffprobe are, so it is provided as a binary rather than
+# imported as a Python package.
+RUN uv tool install yt-dlp
+
 RUN chmod +x /app/docker-entrypoint.sh
-RUN mkdir -p /config /downloads/movies /downloads/tv-shows
+RUN mkdir -p /config /downloads/movies /downloads/tv-shows /downloads/music
 
 EXPOSE 3698 9091 51413 51413/udp
 

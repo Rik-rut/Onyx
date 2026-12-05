@@ -161,6 +161,10 @@ export interface DiscoverPayload {
   trending_tv: MediaItem[];
   trending_anime?: MediaItem[];
   top_rated_movies: MediaItem[];
+  /** The global songs chart, gathered separately from the movie/TV feeds. */
+  trending_music: MusicTrackRow[];
+  /** A chart failure is isolated here; it never suppresses the other rails. */
+  music_error: string;
   totals?: Record<string, number>;
   genres: string[];
   genres_by_type: Record<string, string[]>;
@@ -223,6 +227,65 @@ export interface QueueItem {
   media_type?: string | null;
 }
 
+export interface MusicQueueRow {
+  /** One track's place in the Queue view's music group.
+
+   * A separate type, not a `QueueItem` with holes in it: a track has no
+   * infohash, no daemon id and no transfer rate, so none of the torrent
+   * controls can be honored on it.
+   */
+  key: string;
+  match_key?: string;
+  /** Null for an in-memory single-track job: it belongs to no collection. */
+  watch_id: number | null;
+  watch_name: string;
+  state: string;
+  title: string;
+  artist: string;
+  album: string;
+  track_number: number | null;
+  position: number;
+  destination: string;
+  reason: string;
+  media_type: 'music';
+  // Display fields for the grouped Queue view.  Optional so an older server's
+  // rows still type-check; the view falls back cleanly when they are absent.
+  cover?: string;
+  folder?: string;
+  kind?: string;
+  manual_only?: boolean;
+  updated_at?: number;
+  /** True for single-track jobs, which group under "Single tracks". */
+  single?: boolean;
+  source?: string;
+  source_id?: string;
+  duration_ms?: number;
+}
+
+export interface MusicQueueCollection {
+  /** One collection's exact counts, so a capped row list still shows true progress. */
+  watch_id: number;
+  name: string;
+  cover?: string;
+  /** The library folder under /library?kind=music this collection files into. */
+  folder?: string;
+  kind?: string;
+  manual_only?: boolean;
+  done: number;
+  failed: number;
+  in_flight: number;
+  total: number;
+}
+
+export interface MusicQueuePayload {
+  /** The group's rows, capped; the two counts carry what exists overall. */
+  tracks: MusicQueueRow[];
+  /** Per-collection summaries; optional for an older server's payload. */
+  collections?: MusicQueueCollection[];
+  total: number;
+  in_flight: number;
+}
+
 export interface LibraryMovie {
   name: string;
   title: string;
@@ -252,12 +315,76 @@ export interface LibraryShow {
   poster: string;
 }
 
+export interface LibraryMusic {
+  /** One track the music path filed, listed beside movies and shows.
+   *
+   * The identity a person scans for is artist, album and the position the
+   * track holds in the list it came from, so those are required here; the
+   * artwork is the watch's own, which is why it is optional.
+   */
+  name: string;
+  title: string;
+  artist: string;
+  album: string;
+  track_number: number;
+  year: number | null;
+  path: string;
+  file_count: number;
+  size_mb: number;
+  primary_ext: string;
+  media_type: 'music';
+  seeding: boolean;
+  poster: string;
+  cover?: string;
+  watch_id: number;
+  watch_name: string;
+  source: string;
+  source_id: string;
+  duration_ms?: number;
+  /** Epoch seconds: the watch-track created_at, or file mtime for a loose
+   * file. Optional so a cached SPA reading an older backend shows no date. */
+  added_at?: number | null;
+}
+
 export interface LibraryPayload {
   movies: LibraryMovie[];
   shows: LibraryShow[];
+  /** Downloaded tracks: watch-filed ones from the watch tables, one-shot
+   * downloads from the music folder itself. Optional so a view reading an
+   * older payload still works; the store falls back to no rows. */
+  music?: LibraryMusic[];
   sync: Record<string, unknown>;
   syncing?: boolean;
   storage?: { free_bytes: number; total_bytes: number };
+}
+
+/** One group tile in the folder-first Music Library. `kind` is the watch's
+ * kind when the folder is a collection, or `folder` for a plain directory. */
+export interface MusicLibraryFolder {
+  name: string;
+  path: string;
+  cover: string;
+  song_count: number;
+  kind: string;
+  /** The collection that owns this folder; 0 for a plain directory. */
+  watch_id?: number;
+}
+
+/** A single folder's contents from GET /api/library/music, breadcrumb first. */
+export interface MusicLibraryPayload {
+  folder: string;
+  breadcrumb: Array<{ name: string; path: string }>;
+  folders: MusicLibraryFolder[];
+  songs: LibraryMusic[];
+}
+
+/** Shared, recoverable result from a song or collection deletion. */
+export interface MusicDeletionPayload {
+  deleted: boolean;
+  trashed: string[];
+  kept_shared: string[];
+  left_on_disk: string[];
+  reason: string;
 }
 
 export interface AnimeDetails {
@@ -341,6 +468,204 @@ export interface TvDetails {
   similar: MediaItem[];
 }
 
+export interface MusicTrackRow {
+  source: string;
+  source_id: string;
+  artist: string;
+  album: string;
+  title: string;
+  track_number?: number | null;
+  duration_ms: number;
+  cover?: string;
+  url?: string;
+  order?: number;
+  media_type?: 'music';
+  /** The row's own album id, forwarded on downloads so the file keeps its
+   * catalogue identity alongside the cover. */
+  album_id?: string;
+}
+
+export interface MusicPlaylistRow {
+  source: string;
+  playlist_id: string;
+  name: string;
+  cover?: string;
+  url?: string;
+  kind: 'playlist' | 'album' | 'artist' | 'track';
+  tracks: MusicTrackRow[];
+  complete?: boolean;
+  /** The track count the source reports (a card's nb_tracks) or a full
+   * read's length; 0/absent means the source reported nothing. */
+  track_count?: number;
+}
+
+export interface MusicTrendingPayload {
+  tracks: MusicTrackRow[];
+  errors: Record<string, string>;
+}
+
+export interface MusicCuratedPayload {
+  playlists: MusicPlaylistRow[];
+  errors: Record<string, string>;
+}
+
+export type MusicChartKind = 'songs' | 'playlists' | 'albums';
+
+/** One genre choice from the chart endpoint; `0` is the unfiltered chart. */
+export interface MusicGenre {
+  id: string;
+  name: string;
+}
+
+/** A single chart read. `items` is the active bucket for `kind`, so a tab can
+ * render it without guessing whether the rows are tracks or collections. */
+export interface MusicChartPayload {
+  kind: MusicChartKind;
+  genre: string;
+  items: Array<MusicTrackRow | MusicPlaylistRow>;
+  tracks: MusicTrackRow[];
+  albums: MusicPlaylistRow[];
+  playlists: MusicPlaylistRow[];
+  genres: MusicGenre[];
+  errors: Record<string, string>;
+}
+
+export interface MusicRepairResult {
+  title: string;
+  status: 'repaired' | 'skipped' | 'failed';
+  reason: string;
+}
+
+export interface MusicRepairPayload {
+  repaired: number;
+  skipped: number;
+  failed: number;
+  results: MusicRepairResult[];
+}
+
+export interface MusicSearchPayload {
+  mode: 'search' | 'link';
+  tracks: MusicTrackRow[];
+  albums: MusicPlaylistRow[];
+  playlists: MusicPlaylistRow[];
+  playlist?: MusicPlaylistRow;
+  errors: Record<string, string>;
+}
+
+export type MusicStatusPayload = Record<string, { status: string; detail: string }>;
+
+export interface MusicSearchRow {
+  /** Flattened, typed row for the Music tab of /search?q=. */
+  kind: 'track' | 'album' | 'playlist';
+  title: string;
+  artist?: string;
+  album?: string;
+  duration_ms?: number;
+  cover?: string;
+  source: string;
+  media_type: 'music';
+  /** The row's own identity, so a download names the recording it listed
+   * rather than asking the source to guess from the title. */
+  source_id?: string;
+  track_number?: number | null;
+}
+
+export function musicSearchRows(payload: MusicSearchPayload): MusicSearchRow[] {
+  // Tracks first, then the cards: the tab is one list, but each row keeps the
+  // kind it came from so the row can offer the right action.
+  const rows: MusicSearchRow[] = [];
+  for (const track of payload.tracks ?? []) {
+    rows.push({
+      kind: 'track',
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      duration_ms: track.duration_ms,
+      cover: track.cover,
+      source: track.source,
+      media_type: 'music',
+      source_id: track.source_id,
+      track_number: track.track_number,
+    });
+  }
+  for (const [kind, cards] of [['album', payload.albums ?? []], ['playlist', payload.playlists ?? []]] as const) {
+    for (const card of cards) {
+      rows.push({ kind, title: card.name, cover: card.cover, source: card.source, media_type: 'music' });
+    }
+  }
+  return rows;
+}
+
+export interface PlaylistWatchRow {
+  id: number;
+  source: string;
+  kind: string;
+  ref: string;
+  url: string;
+  name: string;
+  cover?: string;
+  /** The library folder (relative to the music root) this collection files into. */
+  folder?: string;
+  interval_minutes: number;
+  enabled: number;
+  last_checked_at?: number | null;
+  track_count: number;
+  done: number;
+  failed: number;
+  pending: number;
+  playlist_file: string;
+}
+
+export interface PlaylistSweepPayload {
+  status?: string;
+  watch: PlaylistWatchRow;
+  sweep?: {
+    watch_id: number;
+    name: string;
+    checked_at: number;
+    downloaded: string[];
+    reused: string[];
+    failed: Array<{ title: string; reason: string }>;
+    pruned: string[];
+    complete: boolean;
+    error: string;
+    backfill: boolean;
+  };
+}
+
+export interface MusicPreviewPayload {
+  /** A row heard before it is bought: a clip to play, or why there is none. */
+  status: 'ready' | 'unavailable';
+  url?: string;
+  seconds?: number;
+  reason?: string;
+  source_id?: string;
+}
+
+export interface MusicTrackResult {
+  status: 'downloaded' | 'failed';
+  path?: string;
+  reason?: string;
+  duration_ms?: number;
+  source_id?: string;
+}
+
+export interface MusicPlaylistDownloadRow {
+  title: string;
+  status: 'downloaded' | 'failed';
+  path?: string;
+  reason?: string;
+}
+
+export interface MusicPlaylistDownloadPayload {
+  status: 'started' | 'done';
+  playlist: { name: string; cover?: string; url?: string };
+  downloaded?: number;
+  failed?: number;
+  results?: MusicPlaylistDownloadRow[];
+  watch_id?: number;
+}
+
 export interface ConfigValues {
   download_root: string;
   library_root: string;
@@ -354,6 +679,13 @@ export interface ConfigValues {
   subtitles_forced_only: boolean;
   max_download_speed_kbps: number | null;
   max_upload_speed_kbps: number | null;
+  // The Music section of Settings.  Optional in the type so an older saved
+  // config (or a test literal) still type-checks; the server defaults them.
+  music_format?: string;
+  music_trash_days?: number;
+  music_write_m3u?: boolean;
+  /** A cookies file *path* for YouTube sign-in recovery - never a secret here. */
+  cookies_file?: string;
 }
 
 export type DownloadProfileResolution = 'any' | '2160p' | '1080p' | '720p';
@@ -572,6 +904,38 @@ export const api = {
     return (await request('GET', `${BASE}/queue`)) as QueueItem[];
   },
 
+  async queueMusic(): Promise<MusicQueuePayload> {
+    // Its own endpoint so `/api/queue` keeps meaning "the daemon's list".
+    return (await request('GET', `${BASE}/queue/music`)) as MusicQueuePayload;
+  },
+
+  async retryMusicQueue(body: {
+    watch_id?: number | null;
+    match_key?: string;
+    key?: string;
+  }): Promise<{ status: string; requeued?: number; watch_ids?: number[]; key?: string }> {
+    // A single-track job is retried by its in-memory `key`; watch rows by
+    // scope.  Either way the retry only ever adds work: no file is removed.
+    return (await request('POST', `${BASE}/queue/music/retry`, body)) as {
+      status: string;
+      requeued?: number;
+      watch_ids?: number[];
+      key?: string;
+    };
+  },
+
+  async clearMusicQueue(body?: {
+    watch_id?: number | null;
+  }): Promise<{ status: string; hidden: number; singles_forgotten: number }> {
+    // "Clear done": dismiss settled rows from the Queue view.  A view
+    // operation only - library files and watch memberships are untouched.
+    return (await request('POST', `${BASE}/queue/music/clear`, body ?? {})) as {
+      status: string;
+      hidden: number;
+      singles_forgotten: number;
+    };
+  },
+
   async queueAction(id: number | string, action: string): Promise<Record<string, unknown>> {
     // Normalize legacy underscore names to the actual FastAPI paths (/priority/up, /priority/down).
     const normalized =
@@ -590,6 +954,42 @@ export const api = {
   async library(rescan = false): Promise<LibraryPayload> {
     const query = rescan ? '?rescan=true' : '';
     return (await request('GET', `${BASE}/library${query}`)) as LibraryPayload;
+  },
+
+  // The Music Library mirrors the on-disk folders. The empty folder is the
+  // root; the cover URLs returned in the payload are same-origin image paths.
+  async musicLibrary(folder = ''): Promise<MusicLibraryPayload> {
+    return (await request(
+      'GET',
+      `${BASE}/library/music${buildQuery({ folder })}`,
+    )) as MusicLibraryPayload;
+  },
+
+  // Both deletion surfaces are confirmed by the caller and recoverable
+  // server-side. A file listed by a collection must carry its watch_id (a
+  // path-only call is refused); a loose file may be sent with just its path.
+  async deleteMusicSong(body: {
+    path: string;
+    watch_id?: number | null;
+    match_key?: string | null;
+    confirm: boolean;
+  }): Promise<MusicDeletionPayload> {
+    return (await request(
+      'POST',
+      `${BASE}/library/music/song/delete`,
+      body,
+    )) as MusicDeletionPayload;
+  },
+
+  async deleteMusicCollection(body: {
+    watch_id: number;
+    confirm: boolean;
+  }): Promise<MusicDeletionPayload> {
+    return (await request(
+      'POST',
+      `${BASE}/library/music/collection/delete`,
+      body,
+    )) as MusicDeletionPayload;
   },
 
   async libraryAction(action: string, kind: 'movie' | 'tv', name: string, confirm = false): Promise<Record<string, unknown>> {
@@ -617,6 +1017,129 @@ export const api = {
 
   async unmonitorSeries(seriesId: number): Promise<Record<string, unknown>> {
     return (await request('DELETE', `${BASE}/series/${seriesId}`)) as Record<string, unknown>;
+  },
+
+  async musicTrending(limit = 30): Promise<MusicTrendingPayload> {
+    return (await request('GET', `${BASE}/music/trending${buildQuery({ limit })}`)) as MusicTrendingPayload;
+  },
+
+  async musicCurated(limit = 20): Promise<MusicCuratedPayload> {
+    return (await request('GET', `${BASE}/music/playlists${buildQuery({ limit })}`)) as MusicCuratedPayload;
+  },
+
+  // One genre chart read feeds all three tabs. `genre='0'` is the global chart.
+  async musicCharts(
+    kind: MusicChartKind = 'songs',
+    genre = '0',
+    limit = 30,
+  ): Promise<MusicChartPayload> {
+    return (await request(
+      'GET',
+      `${BASE}/music/charts${buildQuery({ kind, genre, limit })}`,
+    )) as MusicChartPayload;
+  },
+
+  // Explicit, user-confirmed repair of existing music paths/tags; the body is
+  // the server's confirmation gate, not a secret.
+  async musicRepair(confirm = true): Promise<MusicRepairPayload> {
+    return (await request('POST', `${BASE}/music/repair`, { confirm })) as MusicRepairPayload;
+  },
+
+  async musicStatus(): Promise<MusicStatusPayload> {
+    return (await request('GET', `${BASE}/music/status`)) as MusicStatusPayload;
+  },
+
+  async musicSearch(q: string, limit = 30): Promise<MusicSearchPayload> {
+    return (await request('GET', `${BASE}/music/search${buildQuery({ q, limit })}`)) as MusicSearchPayload;
+  },
+
+  async musicPlaylist(url: string): Promise<{ playlist: MusicPlaylistRow; tracks: MusicTrackRow[] }> {
+    return (await request('GET', `${BASE}/music/playlist${buildQuery({ url })}`)) as {
+      playlist: MusicPlaylistRow;
+      tracks: MusicTrackRow[];
+    };
+  },
+
+  async musicPreview(params: {
+    artist: string;
+    title: string;
+    album?: string;
+    duration_ms?: number;
+    source?: string;
+    source_id?: string;
+    seconds?: number;
+  }): Promise<MusicPreviewPayload> {
+    // The clip is asked for by the row's own identity, so what plays is the
+    // recording the same row would download.
+    return (await request('GET', `${BASE}/music/preview${buildQuery(params)}`)) as MusicPreviewPayload;
+  },
+
+  async musicTrack(payload: {
+    artist: string;
+    title: string;
+    album?: string;
+    duration_ms?: number;
+    track_number?: number | null;
+    source?: string;
+    source_id?: string;
+    // The selected row's own catalogue identity: forwarded so a downloaded
+    // single keeps its embedded cover art and album link.
+    album_id?: string;
+    cover?: string;
+  }): Promise<MusicTrackResult> {
+    return (await request('POST', `${BASE}/music/track`, payload)) as MusicTrackResult;
+  },
+
+  // One-shot download of a pasted playlist's whole track list: no watch is
+  // created, the batch runs at backfill pacing server-side, and the response
+  // reports each track's outcome so a partial download is visible.
+  // `wait` keeps the inline per-track verdict: the endpoint itself starts the
+  // job in the background by default and only reports when asked to wait.
+  async musicPlaylistDownload(url: string, wait = false): Promise<MusicPlaylistDownloadPayload> {
+    return (await request(
+      'POST',
+      `${BASE}/music/playlist/download${wait ? '?wait=true' : ''}`,
+      { url },
+    )) as MusicPlaylistDownloadPayload;
+  },
+
+  async searchMusic(q: string, limit = 20): Promise<MusicSearchPayload> {
+    return (await request('GET', `${BASE}/search/music${buildQuery({ q, limit })}`)) as MusicSearchPayload;
+  },
+
+  async playlists(): Promise<PlaylistWatchRow[]> {
+    return (await request('GET', `${BASE}/playlists`)) as PlaylistWatchRow[];
+  },
+
+  async addPlaylist(url: string, intervalMinutes?: number): Promise<{ status: string; watch: PlaylistWatchRow }> {
+    return (await request(
+      'POST',
+      `${BASE}/playlists`,
+      { url, interval_minutes: intervalMinutes },
+    )) as { status: string; watch: PlaylistWatchRow };
+  },
+
+  async togglePlaylist(id: number, enabled?: boolean): Promise<{ status: string; watch: PlaylistWatchRow }> {
+    const body = enabled === undefined ? undefined : { enabled };
+    return (await request(
+      'POST',
+      `${BASE}/playlists/${encodeURIComponent(String(id))}/toggle`,
+      body,
+    )) as { status: string; watch: PlaylistWatchRow };
+  },
+
+  async checkPlaylist(id: number, wait = false): Promise<PlaylistSweepPayload> {
+    return (await request(
+      'POST',
+      `${BASE}/playlists/${encodeURIComponent(String(id))}/check${wait ? '?wait=true' : ''}`,
+    )) as PlaylistSweepPayload;
+  },
+
+  async removePlaylist(id: number): Promise<{ status: string; id: number; name: string }> {
+    return (await request(
+      'DELETE',
+      `${BASE}/playlists/${encodeURIComponent(String(id))}`,
+    )) as { status: string; id: number; name: string };
   },
 
   async config(): Promise<ConfigValues> {

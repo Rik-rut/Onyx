@@ -88,7 +88,9 @@ def _page(title: str) -> tuple[str, str | None, str] | None:
     if not page or "missing" in page:
         return None
     extract = str(page.get("extract") or "")
-    props = page.get("pageprops") if isinstance(page.get("pageprops"), dict) else {}
+    props = page.get("pageprops")
+    if not isinstance(props, dict):
+        props = {}
     qid = props.get("wikibase_item")
     return (str(page.get("title") or ""), str(qid) if qid else None, extract)
 

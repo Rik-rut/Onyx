@@ -3,6 +3,7 @@ import { fireEvent, render } from '@testing-library/svelte';
 import { flushSync } from 'svelte';
 import SettingsPage from '../src/components/SettingsPage.svelte';
 import type { ConfigValues } from '../src/lib/api';
+import { answerConfirmation, confirmation } from '../src/lib/stores/ui.svelte';
 
 declare const globalThis: {
   fetch: (
@@ -35,14 +36,20 @@ const INITIAL_CONFIG: ConfigValues = {
   subtitles_enabled: true,
   subtitles_forced_only: false,
   subtitle_languages: ['en', 'es'],
+  // Server defaults for the Music section (src/arr/config/settings.py).
+  music_format: 'best',
+  music_trash_days: 14,
+  music_write_m3u: true,
+  cookies_file: '',
 };
 
-const SECTION_LABELS = ['Storage & Import', 'Transfers & Quality', 'Seeding', 'Subtitles'];
+const SECTION_LABELS = ['Storage & Import', 'Transfers & Quality', 'Seeding', 'Subtitles', 'Music'];
 const SECTION_FIELDS: Record<string, string[]> = {
   storage: ['download_root', 'library_root', 'import_mode', 'prefer_season_packs'],
   transfers: ['max_concurrent_downloads', 'max_download_speed_kbps', 'max_upload_speed_kbps', 'resolutions'],
   seeding: ['seeding_policy'],
   subtitles: ['subtitles_enabled', 'subtitles_forced_only', 'subtitle_languages'],
+  music: ['music_format', 'music_trash_days', 'music_write_m3u', 'cookies_file'],
 };
 
 interface Call {
@@ -104,11 +111,17 @@ test('sections edit real /api/config fields, track dirty state across tabs, disc
 
   const navButtons = Array.from(container.querySelectorAll('[data-testid="settings-section-nav"] button'));
   expect(navButtons.map((button) => button.textContent?.trim())).toEqual(SECTION_LABELS);
-  expect(navButtons.map((button) => button.getAttribute('data-active'))).toEqual(['true', 'false', 'false', 'false']);
+  expect(navButtons.map((button) => button.getAttribute('data-active'))).toEqual([
+    'true',
+    'false',
+    'false',
+    'false',
+    'false',
+  ]);
   expect(fields(container)).toEqual(SECTION_FIELDS.storage);
   expect(puts()).toEqual([]);
 
-  for (const key of ['transfers', 'seeding', 'subtitles']) {
+  for (const key of ['transfers', 'seeding', 'subtitles', 'music']) {
     click(element(container, `settings-nav-${key}`));
     expect(element(container, `settings-nav-${key}`).getAttribute('data-active')).toBe('true');
     expect(element(container, 'settings-section').getAttribute('data-section')).toBe(key);
@@ -190,5 +203,152 @@ test('a 409 on /api/config degrades the same way', async () => {
   );
   expect(rendered.container.querySelectorAll('[data-testid="setting-row"]')).toHaveLength(0);
   expect(puts()).toEqual([]);
+  globalThis.fetch = realFetch;
+});
+
+test('the Music section edits audio settings and persists them through the save flow', async () => {
+  calls = [];
+  let rejectTrashDays = false;
+  globalThis.fetch = (path: string, options?: { method?: string; body?: string }) => {
+    const method = options?.method ?? 'GET';
+    const body = options?.body ? (JSON.parse(options.body) as Record<string, unknown>) : undefined;
+    calls.push({ method, path, body });
+    if (method === 'PUT') {
+      if (rejectTrashDays && body && Number(body.music_trash_days) < 0) {
+        return fail(400, 'Invalid music_trash_days: must be >= 0');
+      }
+      return ok({ status: 'saved', config: { ...INITIAL_CONFIG, ...body } });
+    }
+    return ok(INITIAL_CONFIG);
+  };
+  const rendered = render(SettingsPage);
+  await settle();
+  const container = rendered.container;
+
+  click(element(container, 'settings-nav-music'));
+  expect(fields(container)).toEqual(SECTION_FIELDS.music);
+
+  // The defaults come from the server config: best quality, 14-day trash,
+  // playlist files on, no cookies file. Lossless is never offered.
+  const format = element(container, 'select-music_format') as HTMLSelectElement;
+  expect(Array.from(format.options).map((option) => option.value)).toEqual(['best', '320']);
+  expect(format.value).toBe('best');
+  const days = element(container, 'input-music_trash_days') as HTMLInputElement;
+  expect(days.value).toBe('14');
+  expect(element(container, 'toggle-music_write_m3u').getAttribute('aria-checked')).toBe('true');
+  expect((element(container, 'input-cookies_file') as HTMLInputElement).value).toBe('');
+  expect(puts()).toEqual([]);
+
+  // A negative retention is rejected by the server; the 400 surfaces inline
+  // and the change stays dirty so it can be corrected.
+  await fireEvent.input(days, { target: { value: '-1' } });
+  flushSync();
+  expect(element(container, 'settings-actions').getAttribute('data-dirty')).toBe('true');
+  rejectTrashDays = true;
+  click(element(container, 'save-settings'));
+  await settle();
+  expect(puts()).toHaveLength(1);
+  expect(puts()[0].body).toEqual({ music_trash_days: -1 });
+  expect(element(container, 'settings-save-error').textContent?.trim()).toBe(
+    'Invalid music_trash_days: must be >= 0',
+  );
+  expect(element(container, 'settings-actions').getAttribute('data-dirty')).toBe('true');
+
+  // Correcting the value saves cleanly and rebases the dirty state.
+  rejectTrashDays = false;
+  await fireEvent.input(days, { target: { value: '7' } });
+  flushSync();
+  click(element(container, 'save-settings'));
+  await settle();
+  expect(puts()).toHaveLength(2);
+  expect(puts()[1].body).toEqual({ music_trash_days: 7 });
+  expect(element(container, 'settings-save-error')).toBeNull();
+  expect(element(container, 'settings-actions').getAttribute('data-dirty')).toBe('false');
+
+  // Format, playlist files and the cookies path ride the same save flow.
+  await fireEvent.change(format, { target: { value: '320' } });
+  flushSync();
+  click(element(container, 'toggle-music_write_m3u'));
+  await fireEvent.input(element(container, 'input-cookies_file'), {
+    target: { value: 'C:\\cookies.txt' },
+  });
+  flushSync();
+  click(element(container, 'save-settings'));
+  await settle();
+  expect(puts()).toHaveLength(3);
+  expect(puts()[2].body).toEqual({
+    music_format: '320',
+    music_write_m3u: false,
+    cookies_file: 'C:\\cookies.txt',
+  });
+  expect(element(container, 'settings-actions').getAttribute('data-dirty')).toBe('false');
+  globalThis.fetch = realFetch;
+});
+
+test('the repair action is confirmation-gated and reports per-track results', async () => {
+  calls = [];
+  let repairFails = false;
+  globalThis.fetch = (path: string, options?: { method?: string; body?: string }) => {
+    const method = options?.method ?? 'GET';
+    const body = options?.body ? (JSON.parse(options.body) as Record<string, unknown>) : undefined;
+    calls.push({ method, path, body });
+    if (path === '/api/music/repair') {
+      if (repairFails) return fail(500, 'repair backend offline');
+      return ok({
+        repaired: 1,
+        skipped: 1,
+        failed: 1,
+        results: [
+          { title: 'Aurora - Woken', status: 'repaired', reason: '' },
+          { title: 'Aurora - Runaway', status: 'skipped', reason: 'referenced by a paused watch' },
+          { title: 'Aurora - Missing', status: 'failed', reason: 'no metadata match' },
+        ],
+      });
+    }
+    if (method === 'PUT') return ok({ status: 'saved', config: { ...INITIAL_CONFIG, ...body } });
+    return ok(INITIAL_CONFIG);
+  };
+  const rendered = render(SettingsPage);
+  await settle();
+  const container = rendered.container;
+
+  click(element(container, 'settings-nav-music'));
+
+  // Cancelling the confirmation posts nothing.
+  click(element(container, 'settings-repair'));
+  await settle();
+  expect(confirmation()?.id).toBe('music-repair');
+  expect(confirmation()?.kind).toBe('danger');
+  expect(confirmation()?.message).toContain('Re-read source metadata');
+  answerConfirmation(false);
+  await settle();
+  expect(calls.some((call) => call.path === '/api/music/repair')).toBe(false);
+  expect(element(container, 'music-repair-report')).toBeNull();
+
+  // Confirming posts {confirm: true} and the summary renders inline.
+  click(element(container, 'settings-repair'));
+  await settle();
+  answerConfirmation(true);
+  await settle();
+  const post = calls.find((call) => call.path === '/api/music/repair');
+  expect(post?.method).toBe('POST');
+  expect(post?.body).toEqual({ confirm: true });
+  expect(element(container, 'repair-count-repaired').textContent?.trim()).toBe('1 repaired');
+  expect(element(container, 'repair-count-skipped').textContent?.trim()).toBe('1 skipped');
+  expect(element(container, 'repair-count-failed').textContent?.trim()).toBe('1 failed');
+  const rows = Array.from(container.querySelectorAll('[data-testid="music-repair-result"]'));
+  expect(rows.map((row) => row.getAttribute('data-status'))).toEqual(['repaired', 'skipped', 'failed']);
+  expect(rows[0].textContent).toContain('Aurora - Woken');
+  expect(rows[1].textContent).toContain('referenced by a paused watch');
+  expect(rows[2].textContent).toContain('no metadata match');
+  expect(element(container, 'settings-repair-error')).toBeNull();
+
+  // A failing repair shows the inline error instead of crashing the page.
+  repairFails = true;
+  click(element(container, 'settings-repair'));
+  await settle();
+  answerConfirmation(true);
+  await settle();
+  expect(element(container, 'settings-repair-error').textContent).toContain('repair backend offline');
   globalThis.fetch = realFetch;
 });

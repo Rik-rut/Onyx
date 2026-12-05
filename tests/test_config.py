@@ -214,3 +214,91 @@ def test_request_interval_seconds_overridden_via_toml(tmp_path):
         "tpb": 3.0,
         "torrentio": 0.5,
     }
+
+
+MUSIC_KEYS = (
+    "music_enabled",
+    "music_format",
+    "music_write_m3u",
+    "music_trash_days",
+    "music_watch_interval_minutes",
+    "music_delay_seconds",
+    "music_backfill_delay_seconds",
+    "music_backfill_concurrency",
+    "cookies_file",
+)
+
+
+def test_music_defaults_are_default_on(tmp_path):
+    """1.3: the music section works on a clean, never-configured install."""
+    for key in MUSIC_KEYS:
+        assert key in DEFAULTS, f"missing music default: {key}"
+    assert DEFAULTS["music_enabled"] is True
+    assert DEFAULTS["music_write_m3u"] is True
+    assert DEFAULTS["music_format"] == "best"
+
+
+def test_music_keys_survive_a_save_load_round_trip(tmp_path):
+    """1.3: every music key is written and read back with its value intact."""
+    from arr.config.settings import load_config, save_config
+
+    p = tmp_path / "music_config.toml"
+    cfg = Config()
+    for key, value in (
+        ("music_enabled", False),
+        ("music_format", "320"),
+        ("music_write_m3u", False),
+        ("music_trash_days", 3),
+        ("music_watch_interval_minutes", 15),
+        ("music_delay_seconds", 1.5),
+        ("music_backfill_delay_seconds", 9.0),
+        ("music_backfill_concurrency", 4),
+        ("cookies_file", "D:/keys/youtube.txt"),
+        ("yt_dlp_binary", "D:/tools/yt-dlp.exe"),
+    ):
+        cfg.values[key] = value
+
+    save_config(cfg, p)
+    loaded = load_config(p)
+    assert loaded.get("music_enabled") is False
+    assert loaded.get("music_format") == "320"
+    assert loaded.get("music_write_m3u") is False
+    assert loaded.get("music_trash_days") == 3
+    assert loaded.get("music_watch_interval_minutes") == 15
+    assert loaded.get("music_delay_seconds") == 1.5
+    assert loaded.get("music_backfill_delay_seconds") == 9.0
+    assert loaded.get("music_backfill_concurrency") == 4
+    assert loaded.get("cookies_file") == "D:/keys/youtube.txt"
+    assert loaded.get("yt_dlp_binary") == "D:/tools/yt-dlp.exe"
+
+
+def test_music_keys_are_not_secrets():
+    """1.3: music adds no credential, so the zero-config guarantee holds."""
+    from arr.config.settings import SECRET_KEYS
+
+    assert SECRET_KEYS == ("transmission_rpc_pass", "subdl_api_key")
+    for key in MUSIC_KEYS + ("yt_dlp_binary", "music_duration_tolerance_seconds"):
+        assert key not in SECRET_KEYS
+    cfg = Config(values=dict(DEFAULTS, cookies_file="C:/cookies.txt"))
+    assert cfg.redacted()["cookies_file"] == "C:/cookies.txt"
+
+
+def test_music_defaults_documented_in_template():
+    """1.3/4.5/5.7/6.6: every documented music default equals the value in DEFAULTS."""
+    import re
+
+    from arr.config.settings import CONFIG_TEMPLATE, DEFAULTS
+
+    documented = dict(
+        re.findall(r"^([a-z0-9_]+)\s*=\s*(.+?)\s*$", CONFIG_TEMPLATE, re.M)
+    )
+    for key in MUSIC_KEYS + ("yt_dlp_binary", "music_duration_tolerance_seconds"):
+        assert key in documented, f"{key} is a default but is undocumented"
+        raw = documented[key]
+        if raw in ("true", "false"):
+            assert DEFAULTS[key] is (raw == "true"), key
+        elif raw.startswith('"'):
+            assert DEFAULTS[key] == raw.strip('"'), key
+        else:
+            assert float(DEFAULTS[key]) == float(raw), key
+

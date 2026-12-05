@@ -1,7 +1,29 @@
 import { expect, test } from 'vitest';
 import { acceptMessage, backendDown, closeSocket, openSocket, queueCount, refreshFromRest, retryDelayMs, statusGroup, torrents, totalDownloadRate, totalUploadRate, wsConnected } from '../src/lib/stores/queue.svelte';
 import { fetchStatus } from '../src/lib/stores/auth.svelte';
-import { findMovie, invalidate, isCached, libraryCount, localMatches, refresh, seededTitles } from '../src/lib/stores/library.svelte';
+import {
+  findMovie,
+  invalidate,
+  invalidateMusicTree,
+  isCached,
+  libraryCount,
+  loadMusicTree,
+  localMatches,
+  musicTree,
+  musicTreeError,
+  musicTreeLoading,
+  refresh,
+  seededTitles,
+} from '../src/lib/stores/library.svelte';
+import {
+  activeChart,
+  chartError,
+  chartRows,
+  genres,
+  loadChart,
+  refresh as refreshMusic,
+  retryChart,
+} from '../src/lib/stores/music.svelte';
 import {
   askConfirmation,
   clearToasts,
@@ -163,6 +185,81 @@ test('library cache answers locally', async () => {
   restore();
 });
 
+test('music tree caches per folder, clears stale results and ignores a stale reply', async () => {
+  let releaseSlow!: (body: unknown) => void;
+  const slow = new Promise<unknown>((resolve) => {
+    releaseSlow = resolve;
+  });
+  let slowA = true;
+  const calls: string[] = [];
+  const treeBody = (folder: string) => ({
+    folder,
+    breadcrumb: [
+      { name: 'Music', path: '' },
+      { name: folder, path: folder },
+    ],
+    folders: [],
+    songs: [{ path: `${folder}/01 - Woken.mp3`, title: `Woken ${folder}`, media_type: 'music' }],
+  });
+  globalThis.fetch = ((path: string) => {
+    calls.push(path);
+    const folder = new URLSearchParams(path.split('?')[1] ?? '').get('folder') ?? '';
+    if (folder === 'A' && slowA) return slow;
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => JSON.stringify(treeBody(folder)),
+    };
+  }) as typeof globalThis.fetch;
+
+  invalidateMusicTree();
+  expect(musicTree()).toBe(null);
+
+  const stale = loadMusicTree('A');
+  expect(musicTreeLoading()).toBe(true);
+  expect(musicTree()).toBe(null);
+
+  // Switching folders clears the old view immediately and loads the new one.
+  const fresh = loadMusicTree('B');
+  expect(musicTree()).toBe(null);
+  expect(musicTreeLoading()).toBe(true);
+  await fresh;
+  expect(musicTree()?.folder).toBe('B');
+  expect(musicTreeLoading()).toBe(false);
+  expect(musicTreeError()).toBe(null);
+  expect(calls).toEqual(['/api/library/music?folder=A', '/api/library/music?folder=B']);
+
+  // A slower earlier reply must not overwrite the folder now on screen.
+  releaseSlow(treeBody('A'));
+  await stale;
+  expect(musicTree()?.folder).toBe('B');
+  expect(calls.length).toBe(2);
+  slowA = false;
+
+  // A second read of the same folder is served from its per-folder cache.
+  await loadMusicTree('B');
+  expect(calls.length).toBe(2);
+
+  // Invalidation drops the cache: the next read goes back to the network.
+  invalidateMusicTree();
+  expect(musicTree()).toBe(null);
+  await loadMusicTree('B');
+  expect(musicTree()?.folder).toBe('B');
+  expect(calls.at(-1)).toBe('/api/library/music?folder=B');
+  expect(calls.length).toBe(3);
+
+  // A failed load reports the error without leaving stale rows behind.
+  globalThis.fetch = (() => {
+    throw new Error('unmocked path');
+  }) as typeof globalThis.fetch;
+  await loadMusicTree('C');
+  expect(musicTree()).toBe(null);
+  expect(musicTreeError()).toContain('backend unreachable');
+  expect(musicTreeLoading()).toBe(false);
+  restore();
+});
+
 test('shell preferences and dialogs', async () => {
   const written: Record<string, string> = {};
   globalThis.localStorage = {
@@ -208,4 +305,83 @@ test('shell preferences and dialogs', async () => {
   expect(drawer()?.releases.length).toBe(1);
   closeDrawer();
   expect(drawer()).toBe(null);
+});
+
+const chartGenres = [{ id: '0', name: 'All' }, { id: '132', name: 'Pop' }];
+
+function chartBody(kind: string, genre = '0'): Record<string, unknown> {
+  if (kind === 'songs') {
+    const track = { source: 'deezer', source_id: 'T1', artist: 'Aurora', album: 'Singles', title: 'Woken', duration_ms: 210_000 };
+    return { kind, genre, items: [track], tracks: [track], albums: [], playlists: [], genres: chartGenres, errors: {} };
+  }
+  const card = { source: 'deezer', playlist_id: `${kind}-1`, name: `A ${kind}`, kind: kind === 'albums' ? 'album' : 'playlist', url: 'https://deezer.page/1', tracks: [], complete: true };
+  return { kind, genre, items: [card], tracks: [], albums: kind === 'albums' ? [card] : [], playlists: kind === 'playlists' ? [card] : [], genres: chartGenres, errors: {} };
+}
+
+function chartResponse(body: unknown, ok = true, status = 200): Record<string, unknown> {
+  return { ok, status, statusText: ok ? 'OK' : 'Bad Gateway', text: async () => JSON.stringify(body) };
+}
+
+test('chart slots keep independent rows, errors and per-tab retries', async () => {
+  const calls: string[] = [];
+  let playlistsDown = true;
+  globalThis.fetch = ((path: string) => {
+    calls.push(path);
+    const params = new URLSearchParams(path.split('?')[1] ?? '');
+    const kind = params.get('kind') ?? 'songs';
+    if (kind === 'playlists' && playlistsDown) {
+      return chartResponse({ detail: 'Deezer chart read failed' }, false, 502);
+    }
+    return chartResponse(chartBody(kind, params.get('genre') ?? '0'));
+  }) as typeof globalThis.fetch;
+
+  await refreshMusic();
+  expect(chartRows('songs', '0').length).toBe(1);
+  expect(chartRows('albums', '0').length).toBe(1);
+  expect(chartRows('playlists', '0')).toEqual([]);
+  expect(chartError('songs', '0')).toBe(null);
+  expect(chartError('playlists', '0')).toContain('HTTP 502');
+  expect(genres()[0]).toEqual({ id: '0', name: 'All' });
+  expect(genres()[1]).toEqual({ id: '132', name: 'Pop' });
+
+  const before = calls.length;
+  playlistsDown = false;
+  await retryChart('playlists', '0');
+  expect(calls.length - before).toBe(1);
+  expect(calls.at(-1)).toBe('/api/music/charts?kind=playlists&genre=0&limit=30');
+  expect(chartError('playlists', '0')).toBe(null);
+  expect(chartRows('playlists', '0').length).toBe(1);
+  expect(chartRows('songs', '0').length).toBe(1);
+  expect(activeChart()).toEqual({ kind: 'playlists', genre: '0' });
+  restore();
+});
+
+test('a filter change clears the old grid and ignores a stale reply', async () => {
+  let releaseSongs!: (body: unknown) => void;
+  const slowSongs = new Promise<unknown>((resolve) => {
+    releaseSongs = resolve;
+  });
+  const calls: string[] = [];
+  globalThis.fetch = ((path: string) => {
+    calls.push(path);
+    if (path.includes('kind=songs')) return slowSongs;
+    return chartResponse(chartBody('albums', '132'));
+  }) as typeof globalThis.fetch;
+
+  const stale = loadChart('songs', '0');
+  // The new filter starts with an empty grid rather than the old genre's rows.
+  expect(chartRows('songs', '0')).toEqual([]);
+  await loadChart('albums', '132');
+  expect(chartRows('albums', '132').length).toBe(1);
+  expect(activeChart()).toEqual({ kind: 'albums', genre: '132' });
+
+  releaseSongs(chartBody('songs', '0'));
+  await stale;
+  expect(chartRows('songs', '0')).toEqual([]);
+  expect(chartRows('albums', '132').length).toBe(1);
+  expect(calls).toEqual([
+    '/api/music/charts?kind=songs&genre=0&limit=30',
+    '/api/music/charts?kind=albums&genre=132&limit=30',
+  ]);
+  restore();
 });

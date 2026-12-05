@@ -3,21 +3,32 @@
 <script lang="ts">
   import NavIcon from './NavIcon.svelte';
   import { currentPath, navigate } from '../lib/router.svelte';
-  import { NAV_SECTIONS } from '../lib/nav';
+  import { isNavItemActive, navTestId, NAV_SECTIONS } from '../lib/nav';
+  import type { NavItem } from '../lib/nav';
   import { formatSpeed } from '../lib/api';
-  import { queueCount, totalDownloadRate, totalUploadRate, wsConnected } from '../lib/stores/queue.svelte';
+  import {
+    musicInFlight,
+    queueCount,
+    totalDownloadRate,
+    totalUploadRate,
+    wsConnected,
+  } from '../lib/stores/queue.svelte';
   import { sidebarCollapsed, setSidebarCollapsed } from '../lib/stores/ui.svelte';
 
   const collapsed = $derived(sidebarCollapsed());
   const activePath = $derived(currentPath());
-  const activeCount = $derived(queueCount());
+  // The badge is everything still in motion: the daemon's working list plus
+  // the music fetches that are actively running. Settled music rows are not
+  // "in flight", so they never inflate the count.
+  const activeCount = $derived(queueCount() + musicInFlight());
   const downRate = $derived(totalDownloadRate());
   const upRate = $derived(totalUploadRate());
   const live = $derived(wsConnected());
 
-  function isActive(itemPath: string): boolean {
-    if (itemPath === '/') return activePath === '/';
-    return activePath === itemPath;
+  // The count a rail entry wears: active torrents plus in-flight music.
+  // Downloaded music has no badge of its own; the Library view shows it.
+  function badgeFor(item: NavItem): number {
+    return item.badge === 'queue' ? activeCount : 0;
   }
 </script>
 
@@ -76,14 +87,14 @@
         {/if}
 
         {#each section.items as item (item.path)}
-          {@const active = isActive(item.path)}
+          {@const active = isNavItemActive(item.path, activePath)}
           <a
             class="relative group flex items-center {collapsed ? 'justify-center px-0 py-2.5' : 'justify-between px-3 py-2'} rounded-xl text-sm font-medium transition-colors border {active
               ? 'bg-indigo-500/15 text-white border-indigo-500/35 shadow-sm shadow-indigo-950/40'
               : 'border-transparent text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'}"
             href={item.path}
             data-nav={item.path}
-            data-testid={`nav-${item.path === '/' ? 'discover' : item.path.slice(1)}`}
+            data-testid={navTestId(item.path)}
             aria-current={active ? 'page' : undefined}
             title={item.label}
             onclick={(event) => {
@@ -103,16 +114,18 @@
               {/if}
             </span>
 
-            {#if item.path === '/queue'}
+            {#if item.badge}
+              {@const worn = badgeFor(item)}
               <span
                 class="{collapsed
                   ? 'absolute top-1 right-1.5 min-w-[16px] h-4 px-1 text-[10px] leading-4'
-                  : 'px-2 py-0.5 text-[11px]'} inline-flex items-center justify-center rounded-full font-semibold tabular-nums {activeCount > 0
+                  : 'px-2 py-0.5 text-[11px]'} inline-flex items-center justify-center rounded-full font-semibold tabular-nums {worn > 0
                   ? 'bg-indigo-500/25 text-indigo-300 border border-indigo-400/30'
                   : 'bg-onyx-raised text-slate-400'}"
                 data-testid="queue-count"
+                aria-label={`${item.label}: ${worn}`}
               >
-                {activeCount}
+                {worn}
               </span>
             {/if}
           </a>

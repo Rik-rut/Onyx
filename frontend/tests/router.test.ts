@@ -12,6 +12,9 @@ test('static views resolve from the history path', () => {
   expect(resolve('/trending/invalid', '')).toBe(null);
   expect(resolve('/queue', '').view).toBe('queue');
   expect(resolve('/settings', '').view).toBe('settings');
+  // Music is its own destination, and the watch list is separate from it.
+  expect(resolve('/music', '').view).toBe('music');
+  expect(resolve('/playlists', '').view).toBe('playlists');
 });
 
 test('unknown client paths fall through to the shell default', () => {
@@ -32,10 +35,43 @@ test('detail routes extract typed params', () => {
   expect(anime.params.anilistId).toBe('21');
 });
 
-test('query parsing keeps only q, genre, and sort', () => {
+test('query parsing keeps q, genre, sort, kind and tab', () => {
   const matched = resolve('/search', '?q=the%20lake&genre=Comedy&sort=rating&csrf=abc');
   expect(matched.view).toBe('search');
   expect(matched.params).toEqual({ q: 'the lake', genre: 'Comedy', sort: 'rating' });
+  // `kind` selects which collection the Library view shows, which is how the
+  // My Media Music entry reaches the same route as a distinct destination.
+  const collection = resolve('/library', '?kind=music&csrf=abc');
+  expect(collection.view).toBe('library');
+  expect(collection.params).toEqual({ kind: 'music' });
+  // `folder` carries the Music Library drill-down, so a deep link into a
+  // collection resolves alongside the Music filter.
+  const deepLinked = resolve('/library', '?kind=music&folder=P&csrf=abc');
+  expect(deepLinked.view).toBe('library');
+  expect(deepLinked.params).toEqual({ kind: 'music', folder: 'P' });
+});
+
+test('a music folder deep link round-trips through pathFor', () => {
+  const deepLink = '/library?kind=music&folder=P';
+  const [bare, query] = deepLink.split('?', 2);
+  const matched = resolve(bare, query);
+  expect(matched?.view).toBe('library');
+  expect(matched?.params.folder).toBe('P');
+  expect(pathFor('library', matched?.params ?? {})).toBe(deepLink);
+  // Nested folders and spaces survive the encode/decode round trip.
+  const nested = resolve('/library', '?kind=music&folder=P%2FSub%20playlist');
+  expect(nested?.params.folder).toBe('P/Sub playlist');
+  const nestedPath = pathFor('library', nested?.params ?? {});
+  const [nestedBare, nestedQuery] = nestedPath.split('?', 2);
+  expect(resolve(nestedBare, nestedQuery)?.params.folder).toBe('P/Sub playlist');
+});
+
+test('music chart tabs and genre ids survive a deep link', () => {
+  const music = resolve('/music', '?tab=playlists&genre=132&csrf=abc');
+  expect(music.view).toBe('music');
+  expect(music.params).toEqual({ tab: 'playlists', genre: '132' });
+  // /music with no tab is the Songs default; the page resolves that itself.
+  expect(resolve('/music', '').params).toEqual({});
 });
 
 test('pathFor round-trips through resolve', () => {
@@ -44,7 +80,14 @@ test('pathFor round-trips through resolve', () => {
     ['trending', { category: 'movies' }],
     ['trending', { category: 'anime' }],
     ['queue', {}],
+    ['music', {}],
+    ['music', { tab: 'songs', genre: '0' }],
+    ['music', { tab: 'playlists', genre: '132' }],
+    ['music', { tab: 'albums' }],
+    ['playlists', {}],
     ['search', { q: 'the lake' }],
+    ['library', { kind: 'music' }],
+    ['library', { kind: 'music', folder: 'P/Sub playlist' }],
     ['tv', { genre: 'Drama', sort: 'rating' }],
     ['anime', { genre: 'Fantasy' }],
     ['movie', { imdbId: 'tt1375666' }],
