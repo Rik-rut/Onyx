@@ -577,6 +577,46 @@ class WatchService:
             watch, playlist, prune=True, schedule=True, backfill=backfill
         )
 
+    async def retry_collection(self, watch_id: int) -> SweepReport:
+        """Re-sync a collection to fetch failed or queued tracks.
+
+        Real watches delegate to :meth:`sweep` (so a frozen watch stays
+        refused).  Manual one-shot collections (``manual_only=1``) have no
+        enable switch by design, so they re-sync without pruning or advancing
+        a check schedule.
+        """
+        watch = self.db.music_watch(watch_id)
+        if watch is None:
+            return SweepReport(watch_id=watch_id, error="no such watch")
+        if not watch.get("manual_only"):
+            return await self.sweep(watch_id)
+        try:
+            playlist = await self.reader.read(
+                watch["source"],
+                MusicKind(watch["kind"]),
+                watch["ref"],
+                covers=False,
+            )
+        except MusicSourceError as exc:
+            return SweepReport(
+                watch_id=watch_id,
+                name=watch["name"],
+                complete=False,
+                error=exc.message,
+                backfill=True,
+            )
+        if playlist is None:
+            return SweepReport(
+                watch_id=watch_id,
+                name=watch["name"],
+                complete=False,
+                error="the source returned no track list",
+                backfill=True,
+            )
+        return await self._sync(
+            watch, playlist, prune=False, schedule=False, backfill=True
+        )
+
     async def download_manual(self, playlist: MusicPlaylist) -> SweepReport:
         """Download a pasted collection once, keeping its membership.
 

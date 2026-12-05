@@ -6,7 +6,7 @@
   import { api } from '../lib/api';
   import type { MediaItem, MusicPlaylistRow, MusicSearchPayload, MusicTrackRow } from '../lib/api';
   import { navigate, route } from '../lib/router.svelte';
-  import { perform, errors, movies, music, retryMovies, retryMusic, retryTv, tv } from '../lib/stores/search.svelte';
+  import { perform, errors, movies, music, musicPayload as rawMusicPayload, retryMovies, retryMusic, retryTv, tv } from '../lib/stores/search.svelte';
   import { add as addWatch } from '../lib/stores/playlists.svelte';
   import { findMovie, findShow } from '../lib/stores/library.svelte';
   import { pushToast } from '../lib/stores/ui.svelte';
@@ -17,18 +17,9 @@
 
   let searching = $state(false);
 
-  // The music tab's own read: the flattened store rows carry no source url or
-  // album_id, but Get album, Watch and an artwork-preserving single download
-  // all need the raw payload the music search answered with.
   const musicBox = $state({
-    payload: null as MusicSearchPayload | null,
     busy: {} as Record<string, boolean>,
   });
-
-  // Plain module-scope guard mirroring the store's attemptedQuery: dev mode
-  // re-runs effects to validate reactivity, and this tab's raw read must not
-  // double-request the music source for a query it already loaded.
-  let musicQueryLoaded: string | null = null;
 
   $effect(() => {
     if (query) {
@@ -36,14 +27,8 @@
       void perform(query).finally(() => {
         searching = false;
       });
-      if (musicQueryLoaded !== query) {
-        musicQueryLoaded = query;
-        void loadMusic(query);
-      }
     } else {
       searching = false;
-      musicQueryLoaded = null;
-      musicBox.payload = null;
     }
   });
 
@@ -60,13 +45,14 @@
     (showMovies ? movieRows.length : 0) + (showTv ? tvRows.length : 0) + (showMusic ? musicRows.length : 0),
   );
 
-  const musicTracks = $derived(musicBox.payload?.tracks ?? []);
-  const musicAlbums = $derived(musicBox.payload?.albums ?? []);
-  const musicPlaylists = $derived(musicBox.payload?.playlists ?? []);
+  const musicRaw = $derived(rawMusicPayload());
+  const musicTracks = $derived(musicRaw?.tracks ?? []);
+  const musicAlbums = $derived(musicRaw?.albums ?? []);
+  const musicPlaylists = $derived(musicRaw?.playlists ?? []);
   // A pasted link resolves to a playlist payload: it renders in the shared
   // track table instead of a pile of unlabeled rows.
   const openedCollection = $derived(
-    musicBox.payload?.mode === 'link' ? (musicBox.payload?.playlist ?? null) : null,
+    musicRaw?.mode === 'link' ? (musicRaw?.playlist ?? null) : null,
   );
 
   function describe(failure: unknown): string {
@@ -85,29 +71,8 @@
     return `playlist:${card.source}:${card.playlist_id}:${card.name}`;
   }
 
-  async function loadMusic(text: string): Promise<void> {
-    if (!text) {
-      musicBox.payload = null;
-      return;
-    }
-    try {
-      musicBox.payload = await api.searchMusic(text);
-    } catch {
-      // The store's per-source error panel already reports this failure.
-      musicBox.payload = null;
-    }
-  }
-
-  // The music retry re-requests the store's rows and then re-reads this
-  // tab's own payload, so a recovered source fills both at once. The guard is
-  // cleared first: a retry re-reads even when the query text is unchanged.
   async function retryMusicSource(): Promise<void> {
-    musicQueryLoaded = null;
     await retryMusic();
-    if (query) {
-      musicQueryLoaded = query;
-      await loadMusic(query);
-    }
   }
 
   // Downloading a music row is the music path (yt-dlp), not the queue: the
@@ -151,14 +116,21 @@
     try {
       const result = await api.musicPlaylistDownload(card.url);
       const name = result.playlist?.name ?? card.name;
-      if (result.failed > 0) {
+      if (result.status === 'started') {
         pushToast({
-          message: `${name}: ${result.downloaded} of ${result.downloaded + result.failed} tracks downloaded, ${result.failed} failed`,
+          message: `Started downloading ${name} — track progress in Queue`,
+          kind: 'info',
+        });
+      } else if ((result.failed ?? 0) > 0) {
+        const downloaded = result.downloaded ?? 0;
+        const failed = result.failed ?? 0;
+        pushToast({
+          message: `${name}: ${downloaded} of ${downloaded + failed} tracks downloaded, ${failed} failed`,
           kind: 'error',
         });
       } else {
         pushToast({
-          message: `All ${result.downloaded} tracks of ${name} are in the music library`,
+          message: `All ${result.downloaded ?? 0} tracks of ${name} are in the music library`,
           kind: 'info',
         });
       }

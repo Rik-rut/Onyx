@@ -60,7 +60,7 @@ function watchRow(over: Record<string, unknown> = {}) {
   };
 }
 
-const sweepBody = {
+const defaultSweepBody = () => ({
   watch: watchRow({ done: 50 }),
   sweep: {
     watch_id: 7,
@@ -74,7 +74,8 @@ const sweepBody = {
     error: '',
     backfill: false,
   },
-};
+});
+let sweepBody: Record<string, unknown> = defaultSweepBody();
 
 let calls: string[] = [];
 let bodies: Record<string, unknown>[] = [];
@@ -103,6 +104,7 @@ function serve(): void {
   calls = [];
   bodies = [];
   listBody = [watchRow()];
+  sweepBody = defaultSweepBody();
   addStatus = { ok: true, detail: '', status: 201 };
   listHold = null;
   checkHold = null;
@@ -265,7 +267,7 @@ test('a duplicate link surfaces the existing watch instead of a second row', asy
   globalThis.fetch = realFetch;
 });
 
-test('Check now reports what the sweep did', async () => {
+test('Check now starts a non-blocking check by default and still formats inline sweeps when returned', async () => {
   serve();
   await refresh();
   const rendered = render(PlaylistsPage);
@@ -275,14 +277,19 @@ test('Check now reports what the sweep did', async () => {
   fireEvent.click(card(rendered.container, 7).querySelector('[data-testid="watch-check"]'));
   await settle(() => toasts().length > 0);
 
-  // The check asks the server to wait for the sweep so the card can report
-  // it inline; the query string must not break the assertion.
-  expect(calls.some((path) => path.split('?')[0] === '/api/playlists/7/check')).toBe(true);
-  // The counts come from the sweep the server just ran, not a guess.
-  // Whitespace is normalized: the template breaks the sentence across lines.
+  // Default UI check starts non-blocking without ?wait=true, while still
+  // formatting a sweep summary when a server returns one.
+  expect(calls.includes('/api/playlists/7/check')).toBe(true);
   const sweepLine = text(rendered.container, 'last-sweep').replace(/\s+/g, ' ');
   expect(sweepLine).toBe('Last check: 2 downloaded · 1 moved to the music trash');
   expect(toasts().at(-1)?.message).toBe('Weekly Mix: 2 new, 1 retired, 1 failed');
+
+  // Non-blocking { status: 'checking', watch } response notifies clearly.
+  sweepBody = { status: 'checking', watch: watchRow() } as never;
+  clearToasts();
+  fireEvent.click(card(rendered.container, 7).querySelector('[data-testid="watch-check"]'));
+  await settle(() => toasts().length > 0);
+  expect(toasts().at(-1)?.message).toContain('Checking Weekly Mix');
   globalThis.fetch = realFetch;
 });
 

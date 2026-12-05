@@ -2,7 +2,7 @@
 // (Promise.all over per-source withResolvers guards), so a dead indexer only
 // darkens its own panel; retry() targets just the failed sources.
 import { api, ApiError, musicSearchRows } from '../../lib/api';
-import type { MediaItem, MusicSearchRow } from '../../lib/api';
+import type { MediaItem, MusicSearchPayload, MusicSearchRow } from '../../lib/api';
 import { rememberSearch } from '../../lib/stores/ui.svelte';
 
 type Source = 'movies' | 'tv' | 'music';
@@ -23,6 +23,7 @@ const box = $state({
   // A pasted source link opens a track list rather than matching text; the
   // tab has to name what it opened, or 98 rows look like a random result set.
   opened: null as { name: string; url: string } | null,
+  musicRaw: null as MusicSearchPayload | null,
 });
 
 const searchSources: Array<Source> = ['movies', 'tv', 'music'];
@@ -34,6 +35,7 @@ const fetchers: Record<Source, (query: string) => Promise<unknown[]>> = {
   tv: (query) => api.searchTv(query),
   music: (query) =>
     api.searchMusic(query).then((payload) => {
+      box.musicRaw = payload;
       // Link mode means the tab followed a paste: keep the list it opened so
       // the view can label its rows, and clear it for a plain text query.
       box.opened =
@@ -112,6 +114,7 @@ export function perform(query: string): Promise<void> {
   box.tvError = null;
   box.musicError = null;
   box.opened = null;
+  box.musicRaw = null;
   rememberSearch(trimmed);
   return runSearch(searchSources, trimmed);
 }
@@ -159,6 +162,10 @@ export function music(): MusicSearchRow[] {
 
 export function opened(): { name: string; url: string } | null {
   return box.opened;
+}
+
+export function musicPayload(): MusicSearchPayload | null {
+  return box.musicRaw;
 }
 
 export function errors(): { movies: string | null; tv: string | null; music: string | null } {

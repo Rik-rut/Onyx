@@ -1046,6 +1046,67 @@ def test_clearing_forgets_settled_single_jobs(client: TestClient) -> None:
     assert coordinator.single("single:deezer:C1") is None
 
 
+def test_retry_single_collection_track_and_manual_collection_work(
+    client: TestClient, sources: FakeSources, watches: dict, tmp_path: Path
+) -> None:
+    """Retrying one track by match_key or retrying a manual collection actually fetches it."""
+    watches["fail"] = True
+    client.post("/api/music/playlist/download?wait=true", json={"url": PLAYLIST_URL})
+    queue = client.get("/api/queue/music").json()
+    first = next(row for row in queue["tracks"] if row["title"] == "Track 1")
+    assert first["match_key"]
+
+    # Retrying one failed track in a manual collection transitions it to completed.
+    watches["fail"] = False
+    retry_one = client.post(
+        "/api/queue/music/retry",
+        json={"watch_id": first["watch_id"], "match_key": first["match_key"]},
+    )
+    assert retry_one.status_code == 200
+    assert retry_one.json()["requeued"] == 1
+    drain(client)
+
+    after = client.get("/api/queue/music").json()
+    states = {row["title"]: row["state"] for row in after["tracks"]}
+    assert states["Track 1"] == DownloadState.COMPLETED.value
+    assert states["Track 2"] == DownloadState.COMPLETED.value
+    assert filed(tmp_path, "Artist One - Track 1.mp3")[0].is_file()
+
+
+def test_retry_refuses_frozen_watch_with_409(
+    client: TestClient, watches: dict
+) -> None:
+    watches["fail"] = True
+    client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
+    client.post("/api/playlists/1/toggle", json={"enabled": False})
+    resp = client.post("/api/queue/music/retry", json={"watch_id": 1})
+    assert resp.status_code == 409
+
+
+def test_single_track_download_reports_relative_destination_and_timestamp_in_queue(
+    client: TestClient, watches: dict
+) -> None:
+    resp = client.post(
+        "/api/music/track",
+        json={
+            "artist": "Artist One",
+            "title": "Track 1",
+            "album": "Album One",
+            "track_number": 1,
+            "duration_ms": 180_000,
+            "source": "deezer",
+            "source_id": "S_REL",
+        },
+    )
+    assert resp.status_code == 200
+    payload = client.get("/api/queue/music").json()
+    single = next(row for row in payload["tracks"] if row["key"] == "single:deezer:S_REL")
+    assert single["destination"].replace("\\", "/") == "Artist One/Album One/01 - Track 1.mp3"
+    assert single["folder"] == "Artist One/Album One"
+    assert single["updated_at"] > 0
+
+
 # ---------------------------------------------------------------------------
 # 6.2 the explicit repair endpoint
 

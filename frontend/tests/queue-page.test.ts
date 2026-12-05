@@ -491,6 +491,7 @@ const mixedMusicPayload = (): typeof musicPayload => ({
     }),
     musicTrack({
       key: '1:T3',
+      match_key: 'aurora|missed one',
       watch_id: 1,
       state: 'failed',
       title: 'Missed One',
@@ -709,11 +710,11 @@ test('retry posts the row key, the match key, or the watch id and refreshes the 
   await settleActions(() => retryPosts().length === 1 && retryControlsReady());
   expect(retryPosts()[0].body).toEqual({ key: 'single:youtube:abc' });
 
-  // A failed row inside a collection retries by its match key.
+  // A failed row inside a collection retries by its watch_id and bare match_key.
   const deepCuts = collectionNodes(container).find((node) => node.getAttribute('data-watch-id') === '1');
   deepCuts.querySelector('[data-state="failed"] [data-testid="queue-music-retry"]').click();
   await settleActions(() => retryPosts().length === 2 && retryControlsReady());
-  expect(retryPosts()[1].body).toEqual({ match_key: '1:T3' });
+  expect(retryPosts()[1].body).toEqual({ watch_id: 1, match_key: 'aurora|missed one' });
 
   // The group's Retry failed requeues every failed watch track at once.
   collectionNodes(container)
@@ -805,5 +806,12 @@ test('daemon controls stay on torrent rows; music rows offer only music actions'
     }
   }
   expect(cellText(container, 'queue-music-note')).toContain('pause, priority and removal');
+
+  // Clicking Open in Library navigates inside the SPA without full reload.
+  const openLink = container.querySelector('[data-testid="queue-music-open-library"]') as HTMLAnchorElement;
+  fireEvent.click(openLink);
+  await flush();
+  expect(currentPath()).toBe('/library');
+  expect(route()?.params?.kind).toBe('music');
   globalThis.fetch = realFetch;
 });

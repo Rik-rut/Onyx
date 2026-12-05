@@ -58,9 +58,23 @@
   // paused in the daemon's sense.
   const musicRows = $derived(music());
   const wsLive = $derived(wsConnected());
-  const overallProgress = $derived(
-    rows.length === 0 ? 0 : Math.round(rows.reduce((sum, row) => sum + row.progress, 0) / rows.length),
-  );
+  const hasMusicActivity = $derived(musicRows.length > 0 || musicTotal() > 0);
+  const overallProgress = $derived.by(() => {
+    if (rows.length > 0) {
+      return Math.round(rows.reduce((sum, row) => sum + row.progress, 0) / rows.length);
+    }
+    const cols = musicCollections();
+    if (cols.length > 0) {
+      const total = cols.reduce((sum, col) => sum + col.total, 0);
+      const done = cols.reduce((sum, col) => sum + col.done, 0);
+      return total > 0 ? Math.round((done / total) * 100) : 0;
+    }
+    if (musicRows.length > 0) {
+      const done = musicRows.filter((row) => musicStateGroup(row.state) === 'acquired').length;
+      return Math.round((done / musicRows.length) * 100);
+    }
+    return 0;
+  });
 
   const counts = $derived({
     all: rows.length,
@@ -91,8 +105,6 @@
     { key: 'acquired', label: 'Acquired' },
     { key: 'failed', label: 'Failed' },
   ];
-
-  const hasMusicActivity = $derived(musicRows.length > 0 || musicTotal() > 0);
 
   function musicStateGroup(state: string): 'active' | 'acquired' | 'failed' | 'skipped' {
     if (state === 'completed' || state === 'imported') return 'acquired';
@@ -184,7 +196,7 @@
       const skipped = group.rows.filter((row) => musicStateGroup(row.state) === 'skipped').length;
       group.settled = group.done + group.failed + skipped;
       group.progress = group.total > 0 ? Math.round((group.done / group.total) * 100) : 0;
-      group.completed = group.folder !== '' && group.total > 0 && group.done >= group.total;
+      group.completed = group.folder !== '' && group.done > 0 && group.inFlight === 0;
     }
     // Stable sort: single-track jobs always sit after the collections.
     groups.sort((a, b) => Number(a.key === 'singles') - Number(b.key === 'singles'));
@@ -211,16 +223,31 @@
     return pathFor('library', { kind: 'music', folder });
   }
 
+  function openLibraryFolder(folder: string, event: MouseEvent): void {
+    event.preventDefault();
+    navigate(musicLibraryHref(folder));
+  }
+
   const musicBusy = $state({ retry: false, clear: false });
 
-  // A failed row retries by its own key: an in-memory single-track job by
-  // `key`, a watch row by `match_key`. Either way the retry only adds work.
+  // A failed row retries by its own identity: an in-memory single-track job by
+  // `key`, a watch row by `watch_id` + bare `match_key`.
   async function retryMusicRow(row: MusicQueueRow): Promise<void> {
     if (musicBusy.retry) return;
     const single = row.single === true || row.watch_id === null;
     musicBusy.retry = true;
     try {
-      await api.retryMusicQueue(single ? { key: row.key } : { match_key: row.key });
+      const payload = single
+        ? { key: row.key }
+        : {
+            watch_id: row.watch_id,
+            match_key:
+              row.match_key ||
+              (row.key.startsWith(`${row.watch_id}:`)
+                ? row.key.slice(String(row.watch_id).length + 1)
+                : row.key),
+          };
+      await api.retryMusicQueue(payload);
       pushToast({ message: `Retrying "${row.title}"`, kind: 'success' });
       await refreshFromRest();
     } catch (failure) {
@@ -258,8 +285,9 @@
     musicBusy.clear = true;
     try {
       const res = await api.clearMusicQueue(watchId === undefined ? undefined : { watch_id: watchId });
+      const totalCleared = (res.hidden ?? 0) + (res.singles_forgotten ?? 0);
       pushToast({
-        message: `Cleared ${res.hidden} settled ${res.hidden === 1 ? 'row' : 'rows'} from the Queue view; no files were deleted`,
+        message: `Cleared ${totalCleared} settled ${totalCleared === 1 ? 'row' : 'rows'} from the Queue view; no files were deleted`,
         kind: 'info',
       });
       await refreshFromRest();
@@ -461,6 +489,11 @@
             <span data-testid="queue-connection-label">{wsLive ? 'Live over /ws/queue' : 'REST refresh fallback'}</span>
           </span>
           <span class="text-slate-300 font-semibold font-mono" data-testid="queue-count">{rows.length} torrents</span>
+          {#if hasMusicActivity}
+            <span class="text-slate-300 font-semibold font-mono" data-testid="queue-header-music-count">
+              · {musicTotal() || musicRows.length} music tracks
+            </span>
+          {/if}
         </div>
       </div>
 
@@ -719,7 +752,7 @@
        person expects to see it finish. -->
   {#if viewMode !== 'torrents' && (musicRows.length > 0 || musicTotal() > 0 || musicCollections().length > 0)}
     <section
-      class="flex flex-col gap-3 rounded-2xl p-4 bg-onyx-surface/40 border border-dashed border-onyx-border/70"
+      class="flex flex-col gap-3 rounded-2xl p-4 sm:p-5 bg-onyx-surface border border-onyx-border/80 shadow-lg shadow-black/30"
       data-testid="queue-music-group"
       aria-label="Music downloads"
     >
@@ -883,6 +916,7 @@
                       class="rounded-lg px-2.5 py-1 bg-indigo-500/15 hover:bg-indigo-600 border border-indigo-500/35 text-indigo-300 hover:text-white text-[11px] font-semibold transition-colors"
                       href={musicLibraryHref(group.folder)}
                       data-testid="queue-music-open-library"
+                      onclick={(event: MouseEvent) => openLibraryFolder(group.folder, event)}
                     >
                       Open in Library
                     </a>
@@ -933,6 +967,7 @@
                           class="rounded-lg px-2.5 py-1 bg-indigo-500/15 hover:bg-indigo-600 border border-indigo-500/35 text-indigo-300 hover:text-white text-[11px] font-semibold transition-colors"
                           href={musicLibraryHref(row.folder)}
                           data-testid="queue-music-open-library"
+                          onclick={(event: MouseEvent) => openLibraryFolder(row.folder ?? '', event)}
                         >
                           Open in Library
                         </a>

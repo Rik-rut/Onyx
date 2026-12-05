@@ -222,12 +222,11 @@ test('parallel sources fill tabs, badges, and availability pills', async () => {
   const rendered = render(SearchPage);
   expect(route()?.view).toBe('search');
   expect(route()?.params.q).toBe('dune');
-  // All three sources issued before any response resolved: parallel, one each.
-  // The store's parallel trio, then the Music tab's own raw-payload read.
+  // All three sources issued before any response resolved: parallel, one each,
+  // with no duplicate /api/search/music request.
   expect(searchCalls(calls)).toEqual([
     '/api/search/movies?q=dune',
     '/api/search/tv?q=dune',
-    '/api/search/music?q=dune&limit=20',
     '/api/search/music?q=dune&limit=20',
   ]);
   await lastAttempt();
@@ -300,7 +299,6 @@ test('a dead tv indexer degrades to a retry panel; retry re-requests only tv', a
     '/api/search/movies?q=heat',
     '/api/search/tv?q=heat',
     '/api/search/music?q=heat&limit=20',
-    '/api/search/music?q=heat&limit=20',
   ]);
   await lastAttempt();
   await flush();
@@ -364,7 +362,6 @@ test('a query nothing matches renders the No results panel', async () => {
     '/api/search/movies?q=zzzz',
     '/api/search/tv?q=zzzz',
     '/api/search/music?q=zzzz&limit=20',
-    '/api/search/music?q=zzzz&limit=20',
   ]);
   await lastAttempt();
   await flush();
@@ -394,7 +391,6 @@ test('a dead music source retries alone while movies and tv stay visible', async
     '/api/search/movies?q=opera',
     '/api/search/tv?q=opera',
     '/api/search/music?q=opera&limit=20',
-    '/api/search/music?q=opera&limit=20',
   ]);
   await lastAttempt();
   await flush();
@@ -413,13 +409,9 @@ test('a dead music source retries alone while movies and tv stay visible', async
   musicDown = false;
   const beforeRetry = calls.length;
   rendered.container.querySelector('[data-testid="retry-music"]').click();
-  // The retry re-requests the store's music source and then re-reads the
-  // tab's own raw payload, so a recovered source fills both at once. The
-  // second read starts only after the store attempt resolves, so wait for
-  // both calls to land before asserting.
-  await settle(() => searchCalls(calls.slice(beforeRetry)).length >= 2);
+  // Retry re-requests only the failed music source once and fills the tab.
+  await settle(() => searchCalls(calls.slice(beforeRetry)).length >= 1);
   expect(searchCalls(calls.slice(beforeRetry))).toEqual([
-    '/api/search/music?q=opera&limit=20',
     '/api/search/music?q=opera&limit=20',
   ]);
   await lastAttempt();
@@ -540,7 +532,6 @@ test('a TV-only title stays out of Movies and in TV Shows', async () => {
   expect(searchCalls(calls)).toEqual([
     '/api/search/movies?q=naruto',
     '/api/search/tv?q=naruto',
-    '/api/search/music?q=naruto&limit=20',
     '/api/search/music?q=naruto&limit=20',
   ]);
   expect(movies()).toEqual([]);

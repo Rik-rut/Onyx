@@ -134,9 +134,11 @@
   async function check(row: CardRow): Promise<void> {
     if (busy[row.id] || !row.enabled) return;
     busy[row.id] = true;
-    const sweep = await checkNow(row.id);
+    const outcome = await checkNow(row.id);
     busy[row.id] = false;
-    if (sweep !== null) {
+    if (outcome === null) return;
+    if (outcome.sweep) {
+      const sweep = outcome.sweep;
       const parts = [
         sweep.downloaded.length > 0 ? `${sweep.downloaded.length} new` : null,
         sweep.pruned.length > 0 ? `${sweep.pruned.length} retired` : null,
@@ -145,6 +147,11 @@
       pushToast({
         message: `${row.name}: ${parts.length > 0 ? parts.join(', ') : 'nothing new'}`,
         kind: sweep.error ? 'error' : 'info',
+      });
+    } else {
+      pushToast({
+        message: `Checking ${row.name} — live progress in Queue`,
+        kind: 'info',
       });
     }
   }
@@ -313,12 +320,15 @@
       </button>
     </div>
   {:else if isLoading() && !isLoaded()}
-    <div class="grid grid-cols-2 sm:grid-cols-3 gap-4" data-testid="playlists-loading" aria-live="polite">
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5" data-testid="playlists-loading" aria-live="polite">
       <span class="sr-only">Loading playlist watches…</span>
       {#each [0, 1, 2] as _}
-        <div class="rounded-2xl border border-onyx-border/60 bg-onyx-surface p-3 space-y-3">
-          <div class="aspect-[2/3] rounded-xl skeleton-pulse"></div>
-          <div class="h-4 w-3/4 rounded skeleton-pulse"></div>
+        <div class="rounded-2xl border border-onyx-border/60 bg-onyx-surface overflow-hidden">
+          <div class="h-32 w-full skeleton-pulse"></div>
+          <div class="p-4 space-y-3">
+            <div class="h-4 w-3/4 rounded skeleton-pulse"></div>
+            <div class="h-2 w-full rounded-full skeleton-pulse"></div>
+          </div>
         </div>
       {/each}
     </div>

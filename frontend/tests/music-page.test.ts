@@ -212,6 +212,7 @@ function serve(): void {
       return deferredDownload ? deferredDownload.promise as never : respond(downloadResult);
     }
     if (bare === '/api/music/status') return respond(statusBody);
+    if (bare === '/api/library') return respond({ movies: [], shows: [], music: [], syncing: false });
     if (bare === '/api/playlists') {
       if (String(options?.method ?? 'GET').toUpperCase() === 'POST') {
         if (deferredWatch) return deferredWatch.promise as never;
@@ -434,14 +435,64 @@ test('download all shows a busy state and reports failed tracks in the detail', 
   await settle(() => rendered.container.querySelector('[data-testid="collection-download-busy"]') !== null);
   expect((rendered.container.querySelector('[data-testid="collection-download-all"]') as HTMLButtonElement).disabled).toBe(true);
 
-  downloadResult = {
-    status: 'done', playlist: { name: 'Deezer Pop' }, downloaded: 1, failed: 1,
-    results: [{ title: 'Woken', status: 'failed', reason: 'no matching audio' }],
-  };
-  deferredDownload.release(downloadResult);
+  // Default call starts the background job without ?wait=true and reports it inline.
+  expect(calls.some((path) => path === '/api/music/playlist/download')).toBe(true);
+  deferredDownload.release({ status: 'started', playlist: { name: 'Deezer Pop' } });
   await settle(() => rendered.container.querySelector('[data-testid="collection-download-result"]') !== null);
-  expect(text(rendered.container, 'collection-download-result')).toContain('1 failed');
-  expect(text(rendered.container, 'collection-download-result')).toContain('no matching audio');
+  expect(text(rendered.container, 'collection-download-result')).toContain('Started downloading Deezer Pop');
+  globalThis.fetch = realFetch;
+});
+
+test('collection detail marks tracks already in the music library as In Library', async () => {
+  const { refresh: refreshLibrary, invalidate: invalidateLibrary } = await import('../src/lib/stores/library.svelte');
+  serve();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = (path: string, options?: Record<string, unknown>) => {
+    if (path.split('?')[0] === '/api/library') {
+      return respond({
+        movies: [],
+        shows: [],
+        music: [
+          {
+            name: 'Grimes - Hit Maker',
+            title: 'Ascent Of Man',
+            artist: 'Grimes',
+            album: 'Hit Maker',
+            track_number: 1,
+            year: null,
+            path: 'Grimes/Hit Maker/01 - Ascent Of Man.m4a',
+            file_count: 1,
+            size_mb: 3.1,
+            primary_ext: 'm4a',
+            cover: '',
+            watch_id: 0,
+            watch_name: '',
+            source: 'deezer',
+            source_id: 'D1',
+            duration_ms: 172_000,
+            media_type: 'music',
+            seeding: false,
+            poster: '',
+          },
+        ],
+        syncing: false,
+      });
+    }
+    return baseFetch(path, options);
+  };
+  invalidateLibrary();
+  await refreshLibrary();
+  setLocation('/music', 'tab=playlists');
+  const rendered = render(MusicPage);
+  await settle(() => rendered.container.querySelectorAll('[data-testid="music-collection-card"]').length === 1);
+  fireEvent.click(rendered.container.querySelector('[data-testid="collection-open"]'));
+  await settle(() => rendered.container.querySelectorAll('[data-testid="discovery-track-row"]').length === 2);
+
+  const rows = rendered.container.querySelectorAll('[data-testid="discovery-track-row"]');
+  expect(rows[0].querySelector('[data-testid="discovery-track-in-library"]')).not.toBeNull();
+  expect(rows[0].querySelector('[data-testid="discovery-track-download"]')).toBeNull();
+  expect(rows[1].querySelector('[data-testid="discovery-track-download"]')).not.toBeNull();
+  invalidateLibrary();
   globalThis.fetch = realFetch;
 });
 

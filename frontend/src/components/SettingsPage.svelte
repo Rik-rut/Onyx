@@ -265,7 +265,7 @@
   <div>
     <h1 class="text-2xl sm:text-3xl font-black text-white tracking-tight">Settings</h1>
     <p class="mt-1 text-xs sm:text-sm text-slate-400">
-      Configure Onyx storage paths, transfer limits, seeding rules, and automatic subtitles.
+      Configure Onyx storage paths, transfer limits, seeding rules, automatic subtitles, and music settings.
     </p>
   </div>
 

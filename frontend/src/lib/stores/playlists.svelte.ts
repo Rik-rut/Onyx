@@ -104,13 +104,13 @@ export async function toggle(id: number, enabled?: boolean): Promise<PlaylistWat
   }
 }
 
-export async function checkNow(id: number): Promise<PlaylistSweepPayload['sweep'] | null> {
+export async function checkNow(id: number): Promise<PlaylistSweepPayload | null> {
   try {
     const result = await api.checkPlaylist(id);
-    box.lastSweep = result.sweep;
+    if (result.sweep) box.lastSweep = result.sweep;
     box.actionError = null;
     await refresh();
-    return result.sweep;
+    return result;
   } catch (failure) {
     box.actionError = describeFailure(failure);
     return null;

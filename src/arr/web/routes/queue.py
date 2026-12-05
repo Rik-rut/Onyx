@@ -195,6 +195,8 @@ async def fetch_music_queue(
     (``queue_hidden``) drop out of ``tracks`` and the counts, but an in-flight
     row is never hidden while it is still work.
     """
+    from pathlib import Path
+
     from arr.core.models import DownloadState
     from arr.importer.layout import playlist_stem
     from arr.music.watches import DONE_STATES
@@ -218,8 +220,18 @@ async def fetch_music_queue(
         try:
             for job in coordinator.singles():
                 data = job.as_dict()
+                dest = str(data["path"] or "")
+                dest_path = Path(dest) if dest else None
+                folder = (
+                    dest_path.parent.as_posix()
+                    if dest_path is not None
+                    and not dest_path.is_absolute()
+                    and dest_path.parent != Path(".")
+                    else ""
+                )
                 row = {
                     "key": data["key"],
+                    "match_key": "",
                     "watch_id": None,
                     "watch_name": "Single tracks",
                     "state": data["state"],
@@ -228,13 +240,13 @@ async def fetch_music_queue(
                     "album": data["album"],
                     "track_number": data.get("track_number"),
                     "position": 0,
-                    "destination": data["path"],
+                    "destination": dest,
                     "reason": data["reason"],
                     "cover": data["cover"],
-                    "folder": "",
+                    "folder": folder,
                     "kind": "single",
                     "manual_only": False,
-                    "updated_at": 0.0,
+                    "updated_at": float(data.get("updated_at") or 0.0),
                     "single": True,
                     "source": data["source"],
                     "source_id": data["source_id"],
@@ -272,6 +284,7 @@ async def fetch_music_queue(
                     total += 1
                     row = {
                         "key": f"{watch_id}:{track.get('match_key') or ''}",
+                        "match_key": str(track.get("match_key") or ""),
                         "watch_id": watch_id,
                         "watch_name": name,
                         "state": state,
@@ -384,28 +397,73 @@ async def retry_music_queue(request: Request, body: MusicRetryRequest) -> dict[s
         logger.info(f"Retrying single-track music job {body.key}")
         return {"status": "retrying", "key": body.key}
 
+    target_watch_id = body.watch_id
+    target_match_key = body.match_key
+    # Accept both bare match_key (with watch_id) and composite "<watch_id>:<match_key>".
+    if target_match_key and target_watch_id is None and ":" in target_match_key:
+        prefix, _, rest = target_match_key.partition(":")
+        if prefix.isdigit() and rest:
+            target_watch_id = int(prefix)
+            target_match_key = rest
+
     scope_ids: list[int] = []
+    requeued = 0
     with _db(cfg) as db:
-        if body.watch_id is not None:
-            scope_ids = [body.watch_id]
-        elif body.match_key:
+        if target_watch_id is not None:
+            watch = db.music_watch(int(target_watch_id))
+            if watch is None:
+                raise HTTPException(
+                    status_code=404, detail=f"No playlist watch with id {target_watch_id}"
+                )
+            if not watch["enabled"] and not watch.get("manual_only"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="this watch is switched off: turn it on before retrying",
+                )
+            scope_ids = [int(target_watch_id)]
+        elif target_match_key:
             # A bare track retry: find the collection that owns the row so the
             # sweep that refetches it is the right one.
             for watch in db.list_music_watches(include_manual=True):
-                if db.find_music_watch_track(int(watch["id"]), match_key=body.match_key):
+                if db.find_music_watch_track(int(watch["id"]), match_key=target_match_key):
+                    if not watch["enabled"] and not watch.get("manual_only"):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="this watch is switched off: turn it on before retrying",
+                        )
                     scope_ids = [int(watch["id"])]
-                    body.watch_id = scope_ids[0]
+                    target_watch_id = scope_ids[0]
                     break
+            if not scope_ids:
+                return {"status": "retrying", "requeued": 0, "watch_ids": []}
         else:
-            scope_ids = [int(watch["id"]) for watch in db.list_music_watches(include_manual=True)]
-        requeued = db.requeue_failed_music_tracks(
-            watch_id=body.watch_id, match_key=body.match_key
-        )
+            # Global retry skips frozen real watches so their rows never sit
+            # stranded in Queued while disabled.
+            scope_ids = [
+                int(watch["id"])
+                for watch in db.list_music_watches(include_manual=True)
+                if watch["enabled"] or watch.get("manual_only")
+            ]
+
+        if target_watch_id is not None or target_match_key:
+            requeued = db.requeue_failed_music_tracks(
+                watch_id=target_watch_id, match_key=target_match_key
+            )
+            active_scopes = scope_ids if requeued else []
+        else:
+            active_scopes = []
+            for wid in scope_ids:
+                moved = db.requeue_failed_music_tracks(watch_id=wid)
+                if moved:
+                    requeued += moved
+                    active_scopes.append(wid)
     if requeued and coordinator is not None:
-        for watch_id in scope_ids:
-            coordinator.enqueue_sweep(watch_id)
-    logger.info(f"Music retry requeued {requeued} track(s) in {len(scope_ids)} collection(s)")
-    return {"status": "retrying", "requeued": requeued, "watch_ids": scope_ids}
+        for watch_id in active_scopes:
+            coordinator.enqueue_retry(watch_id)
+    logger.info(
+        f"Music retry requeued {requeued} track(s) in {len(active_scopes)} collection(s)"
+    )
+    return {"status": "retrying", "requeued": requeued, "watch_ids": active_scopes}
 
 
 class MusicClearRequest(BaseModel):

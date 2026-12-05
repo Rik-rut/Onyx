@@ -814,7 +814,7 @@ class DeezerClient:
                 url=track.url,
                 kind=MusicKind.TRACK,
                 tracks=[track],
-            track_count=1,
+                track_count=1,
                 complete=True,
             )
         path = kind.value  # "playlist" | "album"

@@ -235,6 +235,7 @@ export interface MusicQueueRow {
    * controls can be honored on it.
    */
   key: string;
+  match_key?: string;
   /** Null for an in-memory single-track job: it belongs to no collection. */
   watch_id: number | null;
   watch_name: string;
@@ -616,8 +617,9 @@ export interface PlaylistWatchRow {
 }
 
 export interface PlaylistSweepPayload {
+  status?: string;
   watch: PlaylistWatchRow;
-  sweep: {
+  sweep?: {
     watch_id: number;
     name: string;
     checked_at: number;
@@ -656,11 +658,12 @@ export interface MusicPlaylistDownloadRow {
 }
 
 export interface MusicPlaylistDownloadPayload {
-  status: 'done';
+  status: 'started' | 'done';
   playlist: { name: string; cover?: string; url?: string };
-  downloaded: number;
-  failed: number;
-  results: MusicPlaylistDownloadRow[];
+  downloaded?: number;
+  failed?: number;
+  results?: MusicPlaylistDownloadRow[];
+  watch_id?: number;
 }
 
 export interface ConfigValues {
@@ -1092,7 +1095,7 @@ export const api = {
   // reports each track's outcome so a partial download is visible.
   // `wait` keeps the inline per-track verdict: the endpoint itself starts the
   // job in the background by default and only reports when asked to wait.
-  async musicPlaylistDownload(url: string, wait = true): Promise<MusicPlaylistDownloadPayload> {
+  async musicPlaylistDownload(url: string, wait = false): Promise<MusicPlaylistDownloadPayload> {
     return (await request(
       'POST',
       `${BASE}/music/playlist/download${wait ? '?wait=true' : ''}`,
@@ -1125,12 +1128,10 @@ export const api = {
     )) as { status: string; watch: PlaylistWatchRow };
   },
 
-  async checkPlaylist(id: number): Promise<PlaylistSweepPayload> {
-    // `wait=true` (the default) keeps the inline sweep report the watch cards
-    // show; the endpoint itself starts the sweep in the background by default.
+  async checkPlaylist(id: number, wait = false): Promise<PlaylistSweepPayload> {
     return (await request(
       'POST',
-      `${BASE}/playlists/${encodeURIComponent(String(id))}/check?wait=true`,
+      `${BASE}/playlists/${encodeURIComponent(String(id))}/check${wait ? '?wait=true' : ''}`,
     )) as PlaylistSweepPayload;
   },
 

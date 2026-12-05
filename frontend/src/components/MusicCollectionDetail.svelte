@@ -7,6 +7,7 @@
   import { api } from '../lib/api';
   import type { MusicPlaylistRow, MusicTrackRow } from '../lib/api';
   import { navigate } from '../lib/router.svelte';
+  import { music as libraryMusic, refreshIfStale as refreshLibrary } from '../lib/stores/library.svelte';
   import { add as addWatch, watches } from '../lib/stores/playlists.svelte';
   import { pushToast } from '../lib/stores/ui.svelte';
   import MusicDiscoveryTrackRow from './MusicDiscoveryTrackRow.svelte';
@@ -43,6 +44,31 @@
         (Boolean(collection.url) && row.url === collection.url),
     ),
   );
+
+  // Match against already-owned library tracks so rows show In Library instead
+  // of a redundant Download button.
+  const normKey = (artist: string, title: string): string =>
+    `${artist.trim().toLowerCase()}|${title.trim().toLowerCase()}`;
+
+  const ownedKeys = $derived.by(() => {
+    const keys = new Set<string>();
+    for (const song of libraryMusic()) {
+      if (song.source && song.source_id) keys.add(`id:${song.source}:${song.source_id}`);
+      if (song.title) keys.add(`txt:${normKey(song.artist || '', song.title)}`);
+    }
+    return keys;
+  });
+
+  function isTrackOwned(track: MusicTrackRow): boolean {
+    if (track.source && track.source_id && ownedKeys.has(`id:${track.source}:${track.source_id}`)) {
+      return true;
+    }
+    return Boolean(track.title) && ownedKeys.has(`txt:${normKey(track.artist || '', track.title)}`);
+  }
+
+  $effect(() => {
+    void refreshLibrary(60_000).catch(() => undefined);
+  });
 
   function describe(failure: unknown): string {
     return failure instanceof Error ? failure.message : String(failure);
@@ -92,14 +118,23 @@
     try {
       const result = await api.musicPlaylistDownload(collection.url);
       const name = result.playlist?.name ?? collection.name;
-      if (result.failed > 0) {
-        view.downloadSummary = `${result.downloaded} of ${result.downloaded + result.failed} tracks downloaded; ${result.failed} failed. ${result.results.filter((row) => row.status === 'failed').map((row) => `${row.title}: ${row.reason ?? 'failed'}`).join('; ')}`;
+      if (result.status === 'started') {
+        view.downloadSummary = `Started downloading ${name} — track progress in Queue`;
+        pushToast({ message: view.downloadSummary, kind: 'info' });
+      } else if ((result.failed ?? 0) > 0) {
+        const downloaded = result.downloaded ?? 0;
+        const failed = result.failed ?? 0;
+        const details = (result.results ?? [])
+          .filter((row) => row.status === 'failed')
+          .map((row) => `${row.title}: ${row.reason ?? 'failed'}`)
+          .join('; ');
+        view.downloadSummary = `${downloaded} of ${downloaded + failed} tracks downloaded; ${failed} failed.${details ? ` ${details}` : ''}`;
         pushToast({
-          message: `${name}: ${result.downloaded} of ${result.downloaded + result.failed} tracks downloaded, ${result.failed} failed`,
+          message: `${name}: ${downloaded} of ${downloaded + failed} tracks downloaded, ${failed} failed`,
           kind: 'error',
         });
       } else {
-        view.downloadSummary = `All ${result.downloaded} tracks of ${name} are in the music library`;
+        view.downloadSummary = `All ${result.downloaded ?? 0} tracks of ${name} are in the music library`;
         pushToast({ message: view.downloadSummary, kind: 'info' });
       }
     } catch (failure) {
@@ -283,7 +318,7 @@
         </thead>
         <tbody class="divide-y divide-onyx-border/60">
           {#each view.tracks as track, i (`${track.source}:${track.source_id}:${track.title}:${i}`)}
-            <MusicDiscoveryTrackRow {track} index={track.order ?? i + 1} />
+            <MusicDiscoveryTrackRow {track} index={track.order ?? i + 1} owned={isTrackOwned(track)} />
           {/each}
         </tbody>
       </table>

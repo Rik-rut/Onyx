@@ -18,8 +18,9 @@ and concurrent jobs cannot wedge SQLite.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable, Hashable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..config.settings import Config
@@ -66,6 +67,7 @@ class SingleJob:
     duration_ms: int = 0
     reason: str = ""
     path: str = ""
+    updated_at: float = field(default_factory=time.time)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +84,7 @@ class SingleJob:
             "duration_ms": self.duration_ms,
             "reason": self.reason,
             "path": self.path,
+            "updated_at": self.updated_at,
             "media_type": "music",
         }
 
@@ -150,6 +153,28 @@ class MusicJobCoordinator:
         """Run one watch's sweep in the background, at most one at a time."""
         wid = int(watch_id)
         return self._enqueue(("sweep", wid), lambda: self._sweep_job(wid))
+
+    def enqueue_retry(self, watch_id: int) -> asyncio.Task | None:
+        """Retry failed/queued rows of a watch or manual collection."""
+        wid = int(watch_id)
+        return self._enqueue(("sweep", wid), lambda: self._retry_job(wid))
+
+    async def _retry_job(self, watch_id: int) -> Any:
+        service = self.make_service()
+        try:
+            runner = getattr(service, "retry_collection", service.sweep)
+            report = await runner(watch_id)
+            if report is not None:
+                logger.info(
+                    f"Music retry {watch_id}: {len(report.downloaded)} downloaded, "
+                    f"{len(report.failed)} failed"
+                )
+            return report
+        except Exception as exc:
+            logger.warning(f"Music retry {watch_id} failed: {exc}")
+            return None
+        finally:
+            service.db.close()
 
     async def _sweep_job(self, watch_id: int) -> Any:
         service = self.make_service()
@@ -235,6 +260,7 @@ class MusicJobCoordinator:
         return f"single:{source}:{source_id or match_key}"
 
     def begin_single(self, job: SingleJob) -> None:
+        job.updated_at = time.time()
         self._singles[job.key] = job
 
     def single(self, key: str) -> SingleJob | None:
@@ -250,6 +276,7 @@ class MusicJobCoordinator:
         if job is None:
             return
         job.state = state
+        job.updated_at = time.time()
         if path:
             job.path = path
         if reason:
@@ -265,6 +292,7 @@ class MusicJobCoordinator:
         job.state = SINGLE_DOWNLOADING
         job.reason = ""
         job.path = ""
+        job.updated_at = time.time()
         self._singles[job.key] = job
         service = self.make_service()
         try:
@@ -294,8 +322,10 @@ class MusicJobCoordinator:
             )
             if result.ok and result.path is not None:
                 job.state = SINGLE_COMPLETED
-                job.path = str(result.path)
+                relative = getattr(service, "_relative", None)
+                job.path = relative(result.path) if callable(relative) else str(result.path)
                 job.reason = ""
+                job.updated_at = time.time()
                 return {
                     "ok": True,
                     "path": result.path,
@@ -305,6 +335,7 @@ class MusicJobCoordinator:
                 }
             job.state = SINGLE_FAILED
             job.reason = result.reason
+            job.updated_at = time.time()
             return {
                 "ok": False,
                 "path": None,
@@ -315,6 +346,7 @@ class MusicJobCoordinator:
         except Exception as exc:
             job.state = SINGLE_FAILED
             job.reason = f"{type(exc).__name__}: {exc}"
+            job.updated_at = time.time()
             return {
                 "ok": False,
                 "path": None,
