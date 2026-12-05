@@ -26,14 +26,16 @@ from pydantic import BaseModel
 from arr.config.settings import Config
 from arr.core.models import DownloadState, MusicPlaylist, MusicSource, MusicTrack
 from arr.db import DB
+from arr.importer.layout import playlist_stem
 from arr.log import get_logger
 from arr.music import ytdlp
 from arr.music.errors import MusicError
 from arr.music.export import playlist_file_name
 from arr.music.fetcher import Fetcher
+from arr.music.jobs import SingleJob
 from arr.music.repair import RepairService
 from arr.music.sources import SOURCE_NAMES, MusicSources, parse_link
-from arr.music.watches import DONE_STATES, WatchService, match_key
+from arr.music.watches import DONE_STATES, SweepReport, WatchService, match_key
 from arr.pipeline import _db
 
 logger = get_logger("music")
@@ -129,6 +131,11 @@ def _watch_rows(db: DB, watch_id: int | None = None) -> list[dict[str, Any]]:
         row["failed"] = sum(1 for state in states if state == DownloadState.FAILED.value)
         row["pending"] = len(rows) - row["done"] - row["failed"]
         row["playlist_file"] = playlist_file_name(
+            str(watch.get("name") or ""), str(watch.get("kind") or "playlist")
+        )
+        # The library folder the collection files into, so a watch card can
+        # link straight to /library?kind=music&folder=... without re-deriving it.
+        row["folder"] = playlist_stem(
             str(watch.get("name") or ""), str(watch.get("kind") or "playlist")
         )
         out.append(row)
@@ -344,47 +351,49 @@ async def music_download_track(request: Request, body: MusicTrackRequest) -> dic
     The selected row owns artist, album, cover and album id.  A source lookup may
     fill in what the row left blank; the duration-matched YouTube candidate is
     only audio bytes and never gets to overwrite the wanted metadata.
+
+    The download is tracked as a single-track job in the coordinator, so the
+    Queue view shows it live while this request still awaits the outcome and
+    answers with the same inline verdict.
     """
     cfg = request.app.state.cfg
-    service = watch_service(cfg)
-    try:
-        wanted = MusicTrack(
-            source=_source(body.source),
-            source_id=body.source_id,
-            artist=body.artist,
-            album=body.album,
-            album_id=body.album_id,
-            title=body.title,
-            track_number=body.track_number,
-            duration_ms=body.duration_ms,
-            cover=body.cover,
+    coordinator = getattr(request.app.state, "music_jobs", None)
+    if coordinator is None:
+        raise HTTPException(
+            status_code=503, detail="the music job coordinator is unavailable"
         )
-        # Best effort and only for missing fields: the row's own cover and ids
-        # survive, and a refused lookup never costs the download.
-        await source_service(cfg).enrich(body.source, wanted)
-        result = await service.acquirer.fetch_one(
-            wanted,
-            staging=service.staging_root,
-            library_root=service.library_root,
-        )
-    finally:
-        service.db.close()
-    if not result.ok or result.path is None:
+    job = SingleJob(
+        key=coordinator.single_key(
+            body.source, body.source_id, match_key(body.artist, body.title)
+        ),
+        artist=body.artist,
+        title=body.title,
+        album=body.album,
+        album_id=body.album_id,
+        cover=body.cover,
+        source=body.source,
+        source_id=body.source_id,
+        track_number=body.track_number,
+        duration_ms=body.duration_ms,
+    )
+    coordinator.begin_single(job)
+    outcome = await coordinator.run_single(job)
+    if not outcome["ok"]:
         # A reason is more useful than a failed request: the row stays eligible
         # for a later attempt instead of turning into a stack trace.
-        logger.info(f"Music track failed: '{body.artist} - {body.title}': {result.reason}")
-        return {"status": "failed", "reason": result.reason}
+        logger.info(f"Music track failed: '{body.artist} - {body.title}': {outcome['reason']}")
+        return {"status": "failed", "reason": outcome["reason"]}
     library_root = Path(str(cfg.get("library_root", "")))
     try:
-        shown = str(Path(result.path).relative_to(library_root))
+        shown = str(Path(outcome["path"]).relative_to(library_root))
     except ValueError:  # outside the library: report the path the file has
-        shown = str(result.path)
+        shown = str(outcome["path"])
     logger.info(f"Music track downloaded: '{body.artist} - {body.title}' -> {shown}")
     return {
         "status": "downloaded",
         "path": shown,
-        "duration_ms": result.duration_ms,
-        "source_id": result.source_id,
+        "duration_ms": outcome["duration_ms"],
+        "source_id": outcome["source_id"],
     }
 
 
@@ -404,52 +413,27 @@ class PlaylistDownloadRequest(BaseModel):
     url: str = ""
 
 
-@router.post("/music/playlist/download")
-async def download_playlist(request: Request, body: PlaylistDownloadRequest) -> dict[str, Any]:
-    """Download a pasted collection as a non-monitored collection.
+def _manual_download_payload(
+    cfg: Config, playlist: MusicPlaylist, report: Any
+) -> dict[str, Any]:
+    """The one-shot download's verdict, built from stored membership.
 
-    It is not a subscription — no interval, no pruning, no scheduling — but it
-    *is* stored with the same membership a watch uses, so sharing, M3U export
-    and a later explicit repair all see the same ownership.  A repeated request
-    finds that collection again instead of downloading the list twice.
-    Per-track outcomes ride back so a partial download is visible track by
-    track instead of as one vague failure.
+    Paths come from stored membership, not from the fetch result: a repeated
+    download reuses an earlier file and still reports it.  Per-track outcomes
+    ride back so a partial download is visible track by track instead of as
+    one vague failure.
     """
-    cfg = request.app.state.cfg
+    watch_id = int(report.watch_id) if report and report.watch_id else None
+    db = _db(cfg)
     try:
-        link = parse_link(body.url)
-    except MusicError as exc:
-        raise HTTPException(status_code=400, detail=exc.message or str(exc)) from exc
-    if link is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Onyx has no keyless reader for that link: paste a Spotify, "
-            "Deezer or YouTube Music playlist, album or artist link",
-        )
-    sources = source_service(cfg)
-    try:
-        playlist = await sources.read(link.source.value, link.kind, link.ref)
-    except MusicError as exc:
-        raise HTTPException(status_code=500, detail=exc.message or str(exc)) from exc
-    if playlist is None or not playlist.tracks:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Could not read {link.kind.value} {link.ref}: the source answered with nothing",
-        )
-    service = watch_service(cfg)
-    try:
-        report = await service.download_manual(playlist)
-        watch_id = int(report.watch_id) if report.watch_id else None
-        # Paths come from stored membership, not from the fetch result: a
-        # repeated download reuses an earlier file and still reports it.
         stored = {
             str(row["match_key"]): row
-            for row in (service.db.music_watch_tracks(watch_id) if watch_id else [])
+            for row in (db.music_watch_tracks(watch_id) if watch_id else [])
         }
     finally:
-        service.db.close()
+        db.close()
     library_root = Path(str(cfg.get("library_root", "")))
-    reasons = {title: reason for title, reason in report.failed}
+    reasons = {title: reason for title, reason in (report.failed if report else [])}
     rows: list[dict[str, Any]] = []
     downloaded = 0
     failed = 0
@@ -475,7 +459,7 @@ async def download_playlist(request: Request, body: PlaylistDownloadRequest) -> 
         downloaded += 1
         rows.append({"title": title, "status": "downloaded", "path": shown})
     logger.info(
-        f"Playlist download: '{playlist.name}' — {downloaded} downloaded, {failed} failed"
+        f"Playlist download: '{playlist.name}' \u2014 {downloaded} downloaded, {failed} failed"
     )
     payload: dict[str, Any] = {
         "status": "done",
@@ -487,6 +471,67 @@ async def download_playlist(request: Request, body: PlaylistDownloadRequest) -> 
     if watch_id:
         payload["watch_id"] = watch_id
     return payload
+
+
+@router.post("/music/playlist/download")
+async def download_playlist(
+    request: Request, body: PlaylistDownloadRequest, wait: bool = FastQuery(False)
+) -> dict[str, Any]:
+    """Download a pasted collection as a non-monitored collection.
+
+    It is not a subscription — no interval, no pruning, no scheduling — but it
+    *is* stored with the same membership a watch uses, so sharing, M3U export
+    and a later explicit repair all see the same ownership.  A repeated request
+    finds that collection again instead of downloading the list twice.
+    The download itself runs as a background music job, deduplicated per
+    collection, so the request returns as soon as it starts; ``wait=true``
+    awaits the job and carries the per-track verdict inline instead.
+    """
+    cfg = request.app.state.cfg
+    try:
+        link = parse_link(body.url)
+    except MusicError as exc:
+        raise HTTPException(status_code=400, detail=exc.message or str(exc)) from exc
+    if link is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Onyx has no keyless reader for that link: paste a Spotify, "
+            "Deezer or YouTube Music playlist, album or artist link",
+        )
+    sources = source_service(cfg)
+    try:
+        playlist = await sources.read(link.source.value, link.kind, link.ref)
+    except MusicError as exc:
+        raise HTTPException(status_code=500, detail=exc.message or str(exc)) from exc
+    if playlist is None or not playlist.tracks:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not read {link.kind.value} {link.ref}: the source answered with nothing",
+        )
+    coordinator = getattr(request.app.state, "music_jobs", None)
+    if coordinator is not None:
+        task = coordinator.enqueue_download(playlist)
+        if task is None:
+            raise HTTPException(status_code=503, detail="the server is shutting down")
+        if wait:
+            report = await task
+            if report is None:
+                raise HTTPException(
+                    status_code=500, detail="The download failed; see the server log"
+                )
+            return _manual_download_payload(cfg, playlist, report)
+        logger.info(f"Manual music download started: '{playlist.name}'")
+        return {
+            "status": "started",
+            "playlist": {"name": playlist.name, "cover": playlist.cover, "url": body.url},
+        }
+    # No coordinator (embedded use): the download runs inline, as before.
+    service = watch_service(cfg)
+    try:
+        report = await service.download_manual(playlist)
+    finally:
+        service.db.close()
+    return _manual_download_payload(cfg, playlist, report)
 
 
 class RepairRequest(BaseModel):
@@ -650,15 +695,16 @@ async def list_playlists(request: Request) -> list[dict[str, Any]]:
 async def add_playlist(request: Request, body: PlaylistAddRequest) -> dict[str, Any]:
     """Add a watch from a pasted link and start its first check.
 
-    The first sweep is awaited, so the response already carries the watch's
-    name and cover: the list view shows a real row rather than a placeholder
-    that fills in later.
+    The response returns as soon as the watch exists â€” it already carries the
+    watch's name and cover â€” while the first sweep runs as a background music
+    job, so the tracks stream live progress to /queue instead of blocking this
+    request until every track completes.
     """
     cfg = request.app.state.cfg
     service = watch_service(cfg)
     try:
         try:
-            watch, created = await service.add(body.url, body.interval_minutes)
+            watch, created = await service.create(body.url, body.interval_minutes)
         except MusicError as exc:
             # Refused, not crashed: a personal mix or an unreadable link is
             # worth the sentence that says why Onyx will not follow it.
@@ -669,6 +715,11 @@ async def add_playlist(request: Request, body: PlaylistAddRequest) -> dict[str, 
                 detail=f"'{watch.get('name') or body.url}' is already watched: "
                 "the existing watch is in the list",
             )
+        coordinator = getattr(request.app.state, "music_jobs", None)
+        if coordinator is not None:
+            coordinator.enqueue_sweep(int(watch["id"]))
+        else:
+            await service.sweep(int(watch["id"]))
         logger.info(
             f"Added music watch: '{watch.get('name')}' "
             f"({watch.get('source')} {watch.get('kind')})"
@@ -703,13 +754,43 @@ async def toggle_playlist(
         db.close()
 
 
-@router.post("/playlists/{watch_id}/check")
-async def check_playlist_now(request: Request, watch_id: int) -> dict[str, Any]:
-    """Sweep one watch immediately, whatever its interval says."""
-    cfg = request.app.state.cfg
-    service = watch_service(cfg)
+def _checked_payload(cfg: Config, watch_id: int, watch: dict, report: Any) -> dict[str, Any]:
+    """The check-now verdict: the watch's fresh counts plus the sweep report."""
+    db = _db(cfg)
     try:
-        watch = service.db.music_watch(watch_id)
+        rows = _watch_rows(db, watch_id)
+    finally:
+        db.close()
+    if report is None:
+        # A sweep that raised still answers: the watch row is real, and the
+        # error rides in the report instead of turning into a stack trace.
+        report = SweepReport(
+            watch_id=watch_id,
+            name=str(watch.get("name") or ""),
+            complete=False,
+            error="the sweep failed; see the server log",
+        )
+    return {
+        "status": "checked",
+        "watch": rows[0] if rows else dict(watch),
+        "sweep": report.as_dict,
+    }
+
+
+@router.post("/playlists/{watch_id}/check")
+async def check_playlist_now(
+    request: Request, watch_id: int, wait: bool = FastQuery(False)
+) -> dict[str, Any]:
+    """Sweep one watch immediately, whatever its interval says.
+
+    The sweep runs as a background music job by default, so the request
+    returns as soon as the check starts; ``wait=true`` awaits the job and
+    carries its report inline.
+    """
+    cfg = request.app.state.cfg
+    db = _db(cfg)
+    try:
+        watch = db.music_watch(watch_id)
         if watch is None:
             raise HTTPException(status_code=404, detail=f"No playlist watch with id {watch_id}")
         if not watch["enabled"]:
@@ -719,15 +800,27 @@ async def check_playlist_now(request: Request, watch_id: int) -> dict[str, Any]:
                 status_code=409,
                 detail="this watch is switched off: turn it on before checking it",
             )
-        report = await service.sweep(watch_id)
-        logger.info(
-            f"Playlist watch {watch_id} checked: {len(report.downloaded)} downloaded, "
-            f"{len(report.pruned)} pruned, {len(report.failed)} failed"
-        )
-        rows = _watch_rows(service.db, watch_id)
-        return {"watch": rows[0] if rows else dict(watch), "sweep": report.as_dict}
     finally:
-        service.db.close()
+        db.close()
+    coordinator = getattr(request.app.state, "music_jobs", None)
+    if coordinator is None:
+        # No coordinator (embedded use): sweep inline, as before.
+        service = watch_service(cfg)
+        try:
+            report = await service.sweep(watch_id)
+        finally:
+            service.db.close()
+        return _checked_payload(cfg, watch_id, watch, report)
+    task = coordinator.enqueue_sweep(watch_id)
+    if wait and task is not None:
+        report = await task
+        return _checked_payload(cfg, watch_id, watch, report)
+    db = _db(cfg)
+    try:
+        rows = _watch_rows(db, watch_id)
+    finally:
+        db.close()
+    return {"status": "checking", "watch": rows[0] if rows else dict(watch)}
 
 
 @router.delete("/playlists/{watch_id}")

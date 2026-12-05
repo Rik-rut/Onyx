@@ -1,12 +1,12 @@
 // The music section: three URL-driven chart tabs, genre chips, inline
-// collection detail, search precedence and an explicitly confirmed repair.
-// Nothing here asks for a credential; one failed source costs only its tab.
+// collection detail and explicit search controls. Repair lives in Settings;
+// nothing here asks for a credential and one failed source costs only its tab.
 import { fireEvent, render } from '@testing-library/svelte';
 import { expect, test } from 'vitest';
 import MusicPage from '../src/components/MusicPage.svelte';
 import { currentPath, pathFor, route, setLocation } from '../src/lib/router.svelte';
 import { chartError, chartRows, loadStatus, searchRows, status } from '../src/lib/stores/music.svelte';
-import { answerConfirmation, clearToasts, confirmation, toasts } from '../src/lib/stores/ui.svelte';
+import { clearToasts, toasts } from '../src/lib/stores/ui.svelte';
 import { invalidate as invalidateWatchList, watches as watchedPlaylists } from '../src/lib/stores/playlists.svelte';
 
 declare const globalThis: {
@@ -75,7 +75,12 @@ const POP_PLAYLIST = { ...PLAYLIST, playlist_id: 'P132', name: 'Pop Edition' };
 
 function chartBody(kind: string, genre: string, useGenrePayload: boolean, errors: Record<string, string> = {}): Record<string, unknown> {
   const genreItems = kind === 'songs' ? [POP_TRACK] : kind === 'albums' ? [ALBUM] : [POP_PLAYLIST];
-  const globalItems = kind === 'songs' ? [TRACK_A, TRACK_B] : kind === 'albums' ? [ALBUM] : [PLAYLIST];
+  const globalItems =
+    kind === 'songs'
+      ? (chartSongsOverride ?? [TRACK_A, TRACK_B])
+      : kind === 'albums'
+        ? [ALBUM]
+        : [PLAYLIST];
   const items = genre !== '0' && useGenrePayload ? genreItems : globalItems;
   return {
     kind, genre, items,
@@ -130,8 +135,9 @@ function deferred(): Deferred {
 }
 
 let calls: string[] = [];
-let repairBodies: unknown[] = [];
 let chartDownKind: string | null = null;
+let postedBodies: unknown[] = [];
+let chartSongsOverride: Array<Record<string, unknown>> | null = null;
 let useGenrePayload = false;
 let detailDown = false;
 let detailBody: Record<string, unknown>;
@@ -139,16 +145,17 @@ let detailComplete = true;
 let trackResult: Record<string, unknown>;
 let previewResult: Record<string, unknown>;
 let downloadResult: Record<string, unknown>;
-let repairResult: Record<string, unknown>;
 let watchRows: Array<Record<string, unknown>>;
 let watchConflict = false;
 let deferredDownload: Deferred | null = null;
 let deferredWatch: Deferred | null = null;
+let deferredSearch: Deferred | null = null;
 
 function serve(): void {
   calls = [];
-  repairBodies = [];
+  postedBodies = [];
   chartDownKind = null;
+  chartSongsOverride = null;
   useGenrePayload = false;
   detailDown = false;
   detailComplete = true;
@@ -163,14 +170,6 @@ function serve(): void {
     failed: 0,
     results: DETAIL_TRACKS.map((row) => ({ title: row.title, status: 'downloaded', path: `music/${row.title}.mp3` })),
   };
-  repairResult = {
-    repaired: 2, skipped: 1, failed: 1,
-    results: [
-      { title: 'Woken', status: 'repaired', reason: '' },
-      { title: 'Old File', status: 'skipped', reason: 'paused watch' },
-      { title: 'O Holy Child', status: 'failed', reason: 'tag write failed' },
-    ],
-  };
   detailBody = {
     playlist: { ...PLAYLIST, tracks: [], complete: true },
     tracks: DETAIL_TRACKS,
@@ -179,15 +178,16 @@ function serve(): void {
   watchConflict = false;
   deferredDownload = null;
   deferredWatch = null;
+  deferredSearch = null;
   invalidateWatchList();
   setLocation('/music', '');
   globalThis.fetch = (path: string, options?: Record<string, unknown>) => {
     calls.push(path);
     if (options?.body !== undefined) {
       try {
-        repairBodies.push(JSON.parse(String(options.body)));
+        postedBodies.push(JSON.parse(String(options.body)));
       } catch {
-        repairBodies.push(options.body);
+        postedBodies.push(options.body);
       }
     }
     const [bare, queryPart = ''] = path.split('?');
@@ -199,6 +199,7 @@ function serve(): void {
       return respond(chartBody(kind, genre, useGenrePayload));
     }
     if (bare === '/api/music/search') {
+      if (deferredSearch) return deferredSearch.promise as never;
       return respond(queryPart.includes('open.spotify.com') ? linkBody : searchBody);
     }
     if (bare === '/api/music/playlist') {
@@ -210,7 +211,6 @@ function serve(): void {
     if (bare === '/api/music/playlist/download') {
       return deferredDownload ? deferredDownload.promise as never : respond(downloadResult);
     }
-    if (bare === '/api/music/repair') return respond(repairResult);
     if (bare === '/api/music/status') return respond(statusBody);
     if (bare === '/api/playlists') {
       if (String(options?.method ?? 'GET').toUpperCase() === 'POST') {
@@ -342,11 +342,15 @@ test('a playlist card opens an inline detail with its own tracks and playlist-on
   expect(rendered.container.querySelector('[data-testid="collection-detail-cover"]')?.getAttribute('src')).toBe('https://cd.al/playlist.jpg');
   expect(rendered.container.querySelector('[data-testid="collection-monitor"]')).not.toBeNull();
   expect((rendered.container.querySelector('[data-testid="collection-interval"]') as HTMLSelectElement)?.value).toBe('1440');
-  await settle(() => rendered.container.querySelectorAll('[data-testid="collection-track-row"]').length === 2);
-  expect(titles(rendered.container, '[data-testid="collection-track-row"] [data-testid="track-title"]')).toEqual(['Ascent Of Man', 'Woken']);
-  const covers = rendered.container.querySelectorAll('[data-testid="collection-track-row"] [data-testid="track-cover"]');
+  // The detail's track list is the shared Spotify-style discovery table.
+  await settle(() => rendered.container.querySelectorAll('[data-testid="discovery-track-row"]').length === 2);
+  expect(titles(rendered.container, '[data-testid="discovery-track-row"] [data-testid="discovery-track-title"]')).toEqual(['Ascent Of Man', 'Woken']);
+  expect(titles(rendered.container, '[data-testid="discovery-track-row"] [data-testid="discovery-track-number"]')).toEqual(['1', '2']);
+  expect(titles(rendered.container, '[data-testid="discovery-track-row"] [data-testid="discovery-track-album"]')).toEqual(['Hit Maker', 'Singles']);
+  expect(titles(rendered.container, '[data-testid="discovery-track-row"] [data-testid="discovery-track-time"]')).toEqual(['2:52', '3:30']);
+  const covers = rendered.container.querySelectorAll('[data-testid="discovery-track-row"] [data-testid="discovery-track-cover"]');
   expect(covers[0].getAttribute('src')).toBe('https://cd.al/ascent.jpg');
-  expect(rendered.container.querySelectorAll('[data-testid="collection-track-row"] [data-testid="track-cover-fallback"]').length).toBe(1);
+  expect(rendered.container.querySelectorAll('[data-testid="discovery-track-row"] [data-testid="discovery-track-cover-fallback"]').length).toBe(1);
 
   fireEvent.click(rendered.container.querySelector('[data-testid="collection-back"]'));
   await settle(() => rendered.container.querySelector('[data-testid="collection-detail"]') === null);
@@ -459,7 +463,7 @@ test('monitor uses the chosen interval and shows a busy state', async () => {
   });
   await settle(() => rendered.container.querySelector('[data-testid="collection-monitor-result"]') !== null);
   expect(text(rendered.container, 'collection-monitor-result')).toContain('every 360 minutes');
-  expect(repairBodies.some((body) => (body as Record<string, unknown>).interval_minutes === 360)).toBe(true);
+  expect(postedBodies.some((body) => (body as Record<string, unknown>).interval_minutes === 360)).toBe(true);
   globalThis.fetch = realFetch;
 });
 
@@ -471,7 +475,8 @@ test('a pasted link opens its own detail at the top, before the chart', async ()
 
   const field = rendered.container.querySelector('[data-testid="music-query-input"]');
   await fireEvent.input(field, { target: { value: SPOTIFY_LINK } });
-  fireEvent.change(field);
+  // The search submits on Enter now: a blur/change alone never searches.
+  await fireEvent.keyDown(field, { key: 'Enter' });
   await settle(() => searchRows().length > 0);
   await settle(() => text(rendered.container, 'collection-detail-name') === 'Today’s Top Hits');
 
@@ -536,51 +541,72 @@ test('the source strip names which sites answered', async () => {
   globalThis.fetch = realFetch;
 });
 
-test('canceling repair sends no request', async () => {
+test('the discovery header no longer offers repair: it lives in Settings', async () => {
   const rendered = await mount();
-  fireEvent.click(rendered.container.querySelector('[data-testid="music-repair"]'));
-  await settle(() => confirmation() !== null);
-  expect(confirmation()?.id).toBe('music-repair');
-  answerConfirmation(false);
-  await settle(() => confirmation() === null);
-  expect(calls.some((path) => path === '/api/music/repair')).toBe(false);
+  expect(rendered.container.querySelector('[data-testid="music-repair"]')).toBeNull();
   expect(rendered.container.querySelector('[data-testid="music-repair-report"]')).toBeNull();
+  expect(rendered.container.textContent).not.toContain('Repair existing music');
   globalThis.fetch = realFetch;
 });
 
-test('confirmed repair posts the gate and reports counts plus per-track reasons', async () => {
+test('search submits on Enter or the Search button, never on blur', async () => {
   const rendered = await mount();
-  fireEvent.click(rendered.container.querySelector('[data-testid="music-repair"]'));
-  await settle(() => confirmation() !== null);
-  answerConfirmation(true);
-  await settle(() => rendered.container.querySelector('[data-testid="music-repair-report"]') !== null);
+  await settle(() => rendered.container.querySelectorAll('[data-testid="chart-row"]').length === 2);
+  const field = rendered.container.querySelector('[data-testid="music-query-input"]') as HTMLInputElement;
 
-  expect(calls.filter((path) => path === '/api/music/repair').length).toBe(1);
-  expect(repairBodies).toContainEqual({ confirm: true });
-  expect(text(rendered.container, 'repair-count-repaired')).toBe('2 repaired');
-  expect(text(rendered.container, 'repair-count-skipped')).toBe('1 skipped');
-  expect(text(rendered.container, 'repair-count-failed')).toBe('1 failed');
-  const rows = rendered.container.querySelectorAll('[data-testid="music-repair-result"]');
-  expect(rows.length).toBe(3);
-  expect(text(rendered.container, 'music-repair-result')).toContain('Woken');
-  expect([...rows].map((row) => row.getAttribute('data-status'))).toEqual(['repaired', 'skipped', 'failed']);
-  expect(rows[1].textContent).toContain('paused watch');
-  expect(rows[2].textContent).toContain('tag write failed');
+  // Typing and leaving the field must not fire a query nobody asked for.
+  await fireEvent.input(field, { target: { value: 'Dune' } });
+  fireEvent.change(field);
+  fireEvent.blur(field);
+  await flush();
+  expect(calls.some((path) => path.startsWith('/api/music/search'))).toBe(false);
+
+  // Enter submits.
+  await fireEvent.keyDown(field, { key: 'Enter' });
+  await settle(() => calls.some((path) => path.startsWith('/api/music/search?q=Dune')));
+
+  // The Search button submits the current text; Clear empties it and resets.
+  calls = [];
+  await fireEvent.click(rendered.container.querySelector('[data-testid="music-search-submit"]'));
+  await settle(() => calls.some((path) => path.startsWith('/api/music/search?q=Dune')));
+
+  await fireEvent.click(rendered.container.querySelector('[data-testid="music-search-clear"]'));
+  await settle(() => searchRows().length === 0);
+  expect(field.value).toBe('');
+  expect(rendered.container.querySelector('[data-testid="music-search-results"]')).toBeNull();
+  expect(calls.some((path) => path.startsWith('/api/music/search'))).toBe(false);
   globalThis.fetch = realFetch;
 });
 
-test('a failed repair request reports the error and clears busy state', async () => {
-  const rendered = await mount();
-  globalThis.fetch = (path: string) => {
-    calls.push(path);
-    if (path === '/api/music/repair') return offline('repair unavailable', 503);
-    return respond(chartBody('songs', '0', false));
+test('the search field shows a loading indicator while a query is in flight', async () => {
+  const rendered = await mount('/music', '', () => {
+    deferredSearch = deferred();
+  });
+  await settle(() => rendered.container.querySelectorAll('[data-testid="chart-row"]').length === 2);
+  const field = rendered.container.querySelector('[data-testid="music-query-input"]') as HTMLInputElement;
+  await fireEvent.input(field, { target: { value: 'Dune' } });
+  await fireEvent.keyDown(field, { key: 'Enter' });
+  await settle(() => rendered.container.querySelector('[data-testid="music-search-busy"]') !== null);
+  expect((rendered.container.querySelector('[data-testid="music-search-submit"]') as HTMLButtonElement).disabled).toBe(true);
+
+  deferredSearch?.release(searchBody);
+  await settle(() => rendered.container.querySelector('[data-testid="music-search-busy"]') === null);
+  expect((rendered.container.querySelector('[data-testid="music-search-submit"]') as HTMLButtonElement).disabled).toBe(false);
+  globalThis.fetch = realFetch;
+});
+
+test('identically titled tracks never collide on a duplicate key', async () => {
+  const twin = {
+    source: 'spotify', source_id: 'T1', artist: 'Other Act', album: 'Different', title: 'Woken',
+    duration_ms: 120_000, cover: '', media_type: 'music',
   };
-  fireEvent.click(rendered.container.querySelector('[data-testid="music-repair"]'));
-  await settle(() => confirmation() !== null);
-  answerConfirmation(true);
-  await settle(() => rendered.container.querySelector('[data-testid="music-repair-error"]') !== null);
-  expect(text(rendered.container, 'music-repair-error')).toContain('repair unavailable');
-  expect(rendered.container.querySelector('[data-testid="music-repair"]')?.textContent).toContain('Repair existing music');
+  const rendered = await mount('/music', '', () => {
+    // Same source_id and title from a different source: the old key scheme
+    // (source_id || title) collided and could crash the list.
+    chartSongsOverride = [TRACK_A, twin];
+  });
+  await settle(() => rendered.container.querySelectorAll('[data-testid="chart-row"]').length === 2);
+  expect(titles(rendered.container, '[data-testid="chart-row"] [data-testid="track-title"]')).toEqual(['Woken', 'Woken']);
+  expect(titles(rendered.container, '[data-testid="chart-row"] [data-testid="track-artist"]')).toEqual(['Aurora · Singles', 'Other Act · Different']);
   globalThis.fetch = realFetch;
 });

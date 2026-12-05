@@ -85,6 +85,10 @@
         track_number: row.track_number ?? null,
         source: row.source,
         source_id: row.source_id,
+        // The row's own catalogue identity: forwarded so the downloaded file
+        // keeps its embedded cover art and album link.
+        cover: row.cover,
+        album_id: row.album_id,
       });
       previews[id] = {
         url: '',

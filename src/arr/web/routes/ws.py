@@ -39,12 +39,15 @@ async def websocket_queue(websocket: WebSocket) -> None:
             # socket keeps working with the daemon stopped, and it travels
             # beside the torrent list rather than inside it: the two groups
             # have different identities and different controls.
-            music_data = await fetch_music_queue(cfg)
+            music_data = await fetch_music_queue(
+                cfg, coordinator=getattr(websocket.app.state, "music_jobs", None)
+            )
 
             payload = {
                 "timestamp": time.time(),
                 "torrents": torrents_data,
                 "music": music_data["tracks"],
+                "music_collections": music_data["collections"],
                 "music_total": music_data["total"],
                 "music_in_flight": music_data["in_flight"],
             }

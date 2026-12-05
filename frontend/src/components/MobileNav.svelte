@@ -4,12 +4,12 @@
   import { currentPath, navigate } from '../lib/router.svelte';
   import { isNavItemActive, navTestId, NAV_SECTIONS } from '../lib/nav';
   import type { NavItem } from '../lib/nav';
-  import { queueCount } from '../lib/stores/queue.svelte';
+  import { musicInFlight, queueCount } from '../lib/stores/queue.svelte';
 
   const activePath = $derived(currentPath());
-  const activeCount = $derived(queueCount());
+  const activeCount = $derived(queueCount() + musicInFlight());
 
-  // The count a rail entry wears: the daemon's working list.
+  // The count a rail entry wears: the daemon's working list plus in-flight music tracks.
   function badgeFor(item: NavItem): number {
     return item.badge === 'queue' ? activeCount : 0;
   }

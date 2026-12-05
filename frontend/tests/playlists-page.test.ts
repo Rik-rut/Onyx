@@ -81,11 +81,31 @@ let bodies: Record<string, unknown>[] = [];
 let listBody: unknown[] = [];
 let addStatus = { ok: true, detail: '', status: 201 };
 
+// Optional gates: a held list read keeps the initial skeleton on screen, and
+// a held check response keeps the card's busy state observable. Both are
+// released by the test that installed them.
+interface Gate {
+  promise: Promise<void>;
+  release: () => void;
+}
+let listHold: Gate | null = null;
+let checkHold: Gate | null = null;
+
+function makeGate(): Gate {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
 function serve(): void {
   calls = [];
   bodies = [];
   listBody = [watchRow()];
   addStatus = { ok: true, detail: '', status: 201 };
+  listHold = null;
+  checkHold = null;
   globalThis.fetch = (path: string, options?: Record<string, unknown>) => {
     calls.push(path);
     bodies.push(JSON.parse(String(options?.body ?? '{}')) as Record<string, unknown>);
@@ -103,9 +123,29 @@ function serve(): void {
         }
         return respond({ status: 'watching', watch: listBody[0] });
       }
+      if (listHold) {
+        const held = listHold;
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: () => held.promise.then(() => JSON.stringify(listBody)),
+        };
+      }
       return respond(listBody);
     }
-    if (bare === '/api/playlists/7/check') return respond(sweepBody);
+    if (bare === '/api/playlists/7/check') {
+      if (checkHold) {
+        const held = checkHold;
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: () => held.promise.then(() => JSON.stringify(sweepBody)),
+        };
+      }
+      return respond(sweepBody);
+    }
     if (bare === '/api/playlists/7/toggle') {
       return respond({ status: 'frozen', watch: watchRow({ enabled: 0 }) });
     }
@@ -235,7 +275,9 @@ test('Check now reports what the sweep did', async () => {
   fireEvent.click(card(rendered.container, 7).querySelector('[data-testid="watch-check"]'));
   await settle(() => toasts().length > 0);
 
-  expect(calls.some((path) => path === '/api/playlists/7/check')).toBe(true);
+  // The check asks the server to wait for the sweep so the card can report
+  // it inline; the query string must not break the assertion.
+  expect(calls.some((path) => path.split('?')[0] === '/api/playlists/7/check')).toBe(true);
   // The counts come from the sweep the server just ran, not a guess.
   // Whitespace is normalized: the template breaks the sentence across lines.
   const sweepLine = text(rendered.container, 'last-sweep').replace(/\s+/g, ' ');
@@ -262,5 +304,97 @@ test('forgetting a watch asks first, then removes it', async () => {
   expect(confirmation()).toBeNull();
   expect(calls.some((path) => path === '/api/playlists/7')).toBe(true);
   invalidate();
+  globalThis.fetch = realFetch;
+});
+
+test('the initial list load shows skeletons instead of the empty state', async () => {
+  serve();
+  listHold = makeGate();
+  const held = listHold;
+  invalidate();
+  const rendered = render(PlaylistsPage);
+  // While the first list read is in flight the skeletons stand in for the
+  // cards; the empty state must not flash before the data arrives.
+  await settle(() => rendered.container.querySelector('[data-testid="playlists-loading"]') !== null);
+  expect(rendered.container.querySelector('[data-testid="no-watches"]')).toBeNull();
+  expect(rendered.container.querySelector('[data-testid="watch-grid"]')).toBeNull();
+
+  held.release();
+  listHold = null;
+  await settle(() => isLoaded() && watches().length === 1);
+  expect(rendered.container.querySelector('[data-testid="playlists-loading"]')).toBeNull();
+  expect(card(rendered.container, 7)).toBeTruthy();
+  globalThis.fetch = realFetch;
+});
+
+test('a frozen watch disables Check now', async () => {
+  serve();
+  listBody = [watchRow({ enabled: 0 })];
+  await refresh();
+  const rendered = render(PlaylistsPage);
+  await settle(() => isLoaded() && watches().length === 1);
+
+  const frozen = card(rendered.container, 7);
+  const check = frozen.querySelector('[data-testid="watch-check"]') as HTMLButtonElement;
+  expect(check.disabled).toBe(true);
+  fireEvent.click(check);
+  await flush();
+  // A disabled button that is clicked anyway must not schedule a check.
+  expect(calls.some((path) => path.split('?')[0] === '/api/playlists/7/check')).toBe(false);
+  globalThis.fetch = realFetch;
+});
+
+test('an in-flight action shows a busy indicator and locks the card', async () => {
+  serve();
+  checkHold = makeGate();
+  const held = checkHold;
+  await refresh();
+  const rendered = render(PlaylistsPage);
+  await settle(() => isLoaded() && watches().length === 1);
+
+  fireEvent.click(card(rendered.container, 7).querySelector('[data-testid="watch-check"]'));
+  await settle(() => card(rendered.container, 7).querySelector('[data-testid="watch-busy"]') !== null);
+  const busyCard = card(rendered.container, 7);
+  expect(busyCard.getAttribute('data-busy')).toBe('true');
+  const check = busyCard.querySelector('[data-testid="watch-check"]') as HTMLButtonElement;
+  expect(check.disabled).toBe(true);
+  expect(check.textContent).toContain('Checking');
+  expect((busyCard.querySelector('[data-testid="watch-toggle"]') as HTMLButtonElement).disabled).toBe(true);
+  expect((busyCard.querySelector('[data-testid="watch-forget"]') as HTMLButtonElement).disabled).toBe(true);
+
+  held.release();
+  checkHold = null;
+  await settle(() => card(rendered.container, 7).querySelector('[data-testid="watch-busy"]') === null);
+  expect(card(rendered.container, 7).getAttribute('data-busy')).toBe('false');
+  expect((card(rendered.container, 7).querySelector('[data-testid="watch-check"]') as HTMLButtonElement).disabled).toBe(
+    false,
+  );
+  globalThis.fetch = realFetch;
+});
+
+test('a card links to its library folder and hides the link without one', async () => {
+  serve();
+  listBody = [watchRow({ folder: 'Weekly Mix' })];
+  await refresh();
+  const rendered = render(PlaylistsPage);
+  await settle(() => isLoaded() && watches().length === 1);
+
+  const link = card(rendered.container, 7).querySelector(
+    '[data-testid="watch-open-library"]',
+  ) as HTMLAnchorElement | null;
+  expect(link).toBeTruthy();
+  expect(link?.getAttribute('href')).toBe('/library?kind=music&folder=Weekly%20Mix');
+  fireEvent.click(link as HTMLElement);
+  await settle(() => route()?.view === 'library');
+  expect(route()?.view).toBe('library');
+  expect(route()?.params?.kind).toBe('music');
+  expect(route()?.params?.folder).toBe('Weekly Mix');
+
+  // A watch that reports no folder has no library location: no dead link.
+  listBody = [watchRow({ id: 9, folder: '' })];
+  invalidate();
+  await refresh();
+  await settle(() => watches().length === 1 && watches()[0].id === 9);
+  expect(card(rendered.container, 9).querySelector('[data-testid="watch-open-library"]')).toBeNull();
   globalThis.fetch = realFetch;
 });

@@ -4,8 +4,7 @@
      chart pair owns its loading/error state, so one failed read costs only
      its own tab. -->
 <script lang="ts">
-  import { api } from '../lib/api';
-  import type { MusicPlaylistRow, MusicRepairPayload, MusicTrackRow } from '../lib/api';
+  import type { MusicPlaylistRow, MusicTrackRow } from '../lib/api';
   import { navigate, pathFor, route } from '../lib/router.svelte';
   import {
     chartError,
@@ -23,7 +22,6 @@
     type MusicTab,
   } from '../lib/stores/music.svelte';
   import { refreshIfStale as refreshWatches } from '../lib/stores/playlists.svelte';
-  import { askConfirmation, pushToast } from '../lib/stores/ui.svelte';
   import MusicCollectionCard from './MusicCollectionCard.svelte';
   import MusicCollectionDetail from './MusicCollectionDetail.svelte';
   import MusicTrackCard from './MusicTrackCard.svelte';
@@ -34,12 +32,9 @@
     { id: 'albums', label: 'Albums' },
   ];
 
-  const query = $state({ text: '' });
+  const query = $state({ text: '', searching: false });
   const box = $state({
     selected: null as { collection: MusicPlaylistRow; kind: 'playlist' | 'album' } | null,
-    repairing: false,
-    repairReport: null as MusicRepairPayload | null,
-    repairError: null as string | null,
   });
 
   const match = $derived(route());
@@ -90,41 +85,28 @@
     navigate(musicPath(tab, id));
   }
 
-  function submitSearch(): void {
+  // Search submits only on Enter or the Search button: a blur or an
+  // onchange never fires a query nobody asked for. The flag drives the
+  // inline loading indicator while the request is in flight.
+  async function submitSearch(): Promise<void> {
+    if (query.searching) return;
     box.selected = null;
-    void runSearch(query.text);
+    query.searching = true;
+    try {
+      await runSearch(query.text);
+    } finally {
+      query.searching = false;
+    }
+  }
+
+  function clearSearch(): void {
+    query.text = '';
+    box.selected = null;
+    void runSearch('');
   }
 
   function openCollection(collection: MusicPlaylistRow, kind: 'playlist' | 'album'): void {
     box.selected = { collection, kind };
-  }
-
-  async function repairMusic(): Promise<void> {
-    const approved = await askConfirmation({
-      id: 'music-repair',
-      title: 'Repair existing music',
-      message:
-        'Re-read source metadata and re-tag or rename tracks already in your music library. Files referenced by paused watches are skipped; this cannot be undone automatically.',
-      kind: 'danger',
-      confirmLabel: 'Repair music',
-    });
-    if (!approved) return;
-    box.repairing = true;
-    box.repairError = null;
-    box.repairReport = null;
-    try {
-      const result = await api.musicRepair(true);
-      box.repairReport = result;
-      pushToast({
-        message: `Repair complete: ${result.repaired} repaired, ${result.skipped} skipped, ${result.failed} failed`,
-        kind: result.failed > 0 ? 'error' : 'info',
-      });
-    } catch (failure) {
-      box.repairError = failure instanceof Error ? failure.message : String(failure);
-      pushToast({ message: box.repairError, kind: 'error' });
-    } finally {
-      box.repairing = false;
-    }
   }
 </script>
 
@@ -139,15 +121,6 @@
     <div class="inline-flex flex-wrap items-center gap-2">
       <button
         type="button"
-        class="rounded-xl px-4 py-2 bg-onyx-surface hover:bg-onyx-raised border border-onyx-border text-xs font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-        data-testid="music-repair"
-        disabled={box.repairing}
-        onclick={() => void repairMusic()}
-      >
-        {box.repairing ? 'Repairing…' : 'Repair existing music'}
-      </button>
-      <button
-        type="button"
         class="rounded-xl px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
         data-testid="music-watches-link"
         onclick={() => navigate('/playlists')}
@@ -156,27 +129,6 @@
       </button>
     </div>
   </header>
-
-  {#if box.repairError !== null}
-    <div class="rounded-xl px-4 py-3 bg-rose-950/40 border border-rose-800/50 text-rose-300 text-xs" data-testid="music-repair-error" role="status">
-      Repair failed: {box.repairError}
-    </div>
-  {/if}
-  {#if box.repairReport}
-    <div class="rounded-xl px-4 py-3 bg-onyx-surface border border-onyx-border text-xs flex flex-col gap-2" data-testid="music-repair-report" role="status">
-      <p class="font-semibold text-slate-200">
-        Repair complete:
-        <span data-testid="repair-count-repaired">{box.repairReport.repaired} repaired</span>,
-        <span data-testid="repair-count-skipped">{box.repairReport.skipped} skipped</span>,
-        <span data-testid="repair-count-failed">{box.repairReport.failed} failed</span>
-      </p>
-      {#each box.repairReport.results as result (result.title)}
-        <p class="text-slate-400" data-testid="music-repair-result" data-status={result.status}>
-          {result.title} · {result.status}{result.reason ? ` · ${result.reason}` : ''}
-        </p>
-      {/each}
-    </div>
-  {/if}
 
   <!-- Search field: free text, or a pasted source link -->
   <div class="flex flex-wrap items-center gap-3 rounded-2xl p-3 bg-onyx-surface/70 border border-onyx-border" data-testid="music-search">
@@ -190,11 +142,31 @@
       onkeydown={(event: KeyboardEvent) => {
         if (event.key === 'Enter') {
           event.preventDefault();
-          submitSearch();
+          void submitSearch();
         }
       }}
-      onchange={submitSearch}
     />
+    <button
+      type="button"
+      class="rounded-lg px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+      data-testid="music-search-submit"
+      disabled={query.searching}
+      onclick={() => void submitSearch()}
+    >
+      Search
+    </button>
+    <button
+      type="button"
+      class="rounded-lg px-3 py-1.5 bg-onyx-raised hover:bg-onyx-border border border-onyx-border text-slate-300 hover:text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+      data-testid="music-search-clear"
+      disabled={query.searching || query.text === ''}
+      onclick={() => clearSearch()}
+    >
+      Clear
+    </button>
+    {#if query.searching}
+      <span class="text-[11px] text-indigo-300" data-testid="music-search-busy" role="status">Searching...</span>
+    {/if}
   </div>
 
   {#if query.text.trim() !== ''}
@@ -207,13 +179,10 @@
           kind={openedPlaylist.kind === 'album' ? 'album' : 'playlist'}
           initialTracks={openedPlaylist.tracks}
           initialComplete={openedPlaylist.complete}
-          onBack={() => {
-            query.text = '';
-            void runSearch('');
-          }}
+          onBack={() => clearSearch()}
         />
       {:else}
-        <h2 class="text-base sm:text-lg font-bold text-white">“{query.text.trim()}”</h2>
+        <h2 class="text-base sm:text-lg font-bold text-white">"{query.text.trim()}"</h2>
       {/if}
       {#if searchError() !== null}
         <div
@@ -227,7 +196,7 @@
       {/if}
       {#if found.length > 0}
         <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4" data-testid="search-grid">
-          {#each found as row (String(row.source_id) || row.title)}
+          {#each found as row, i (`${row.source}:${row.source_id}:${row.title}:${i}`)}
             <div data-testid="music-search-row" data-kind="track">
               <MusicTrackCard track={row} testIdPrefix="search" />
             </div>
@@ -327,7 +296,7 @@
       {:else if tab === 'songs'}
         {#if trackRows.length > 0}
           <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 sm:gap-5" data-testid="music-chart-grid">
-            {#each trackRows as track (String(track.source_id) || track.title)}
+            {#each trackRows as track, i (`${track.source}:${track.source_id}:${track.title}:${i}`)}
               <div data-testid="chart-row" data-source={track.source}>
                 <MusicTrackCard {track} />
               </div>
@@ -338,7 +307,7 @@
         {/if}
       {:else if collectionRows.length > 0}
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4" data-testid="music-chart-grid">
-          {#each collectionRows as collection (String(collection.playlist_id) || collection.name)}
+            {#each collectionRows as collection, i (`${collection.source}:${collection.playlist_id}:${collection.name}:${i}`)}
             <div data-testid="chart-row" data-kind={collection.kind}>
               <MusicCollectionCard
                 {collection}

@@ -206,15 +206,15 @@ async def search_candidates(
         else:
             if not q.tmdb_id and not q.imdb_id and not anime:
                 tvm = TvmazeClient(cfg)
-                s = tvm.search_tv(query)
-                if s:
-                    q.tmdb_id = s.get("id")
-                    q.title = s.get("name")
-                    ext = s.get("externals") or {}
+                hit = tvm.search_tv(query)
+                if hit:
+                    q.tmdb_id = hit.get("id")
+                    q.title = hit.get("name")
+                    ext = hit.get("externals") or {}
                     q.imdb_id = ext.get("imdb")
                     q.anime = q.anime or any(
                         str(g).strip().lower() == "anime"
-                        for g in (s.get("genres") or [])
+                        for g in (hit.get("genres") or [])
                     )
     except (TvmazeError, ImdbError) as e:
         if media_type == MediaType.MOVIE:

@@ -13,10 +13,17 @@ import pytest
 from starlette.testclient import TestClient
 
 from arr.config.settings import DEFAULTS, Config
-from arr.core.models import MusicKind, MusicPlaylist, MusicSource, MusicTrack
+from arr.core.models import (
+    DownloadState,
+    MusicKind,
+    MusicPlaylist,
+    MusicSource,
+    MusicTrack,
+)
 from arr.db import DB
 from arr.music.errors import MusicSourceError
 from arr.music.fetcher import Fetched
+from arr.music.jobs import SingleJob
 from arr.music.sources import ChartData, MusicGenre, SearchBuckets
 from arr.web.routes import music as music_routes
 from arr.web.routes import search as search_routes
@@ -61,6 +68,18 @@ class FakeReader:
             tracks=list(self.holder["tracks"]),
             complete=bool(self.holder.get("complete", True)),
         )
+
+    async def enrich(self, source: str, track: MusicTrack) -> None:
+        # The same best-effort fill the real sources do: only blanks are filled,
+        # and the call is recorded so a test can prove it happened.
+        self.holder.setdefault("enrich_calls", []).append(
+            (source, track.source_id, track.album, track.cover)
+        )
+        if not track.album:
+            track.album = "Enriched Album"
+            track.album_id = "ALB9"
+        if not track.cover:
+            track.cover = "https://c/enriched.jpg"
 
 
 class StubFetcher:
@@ -120,11 +139,23 @@ class StubFetcher:
         library_root: Path,
         backfill=False,
         folder: str | None = None,
+        on_start=None,
+        on_finish=None,
     ):
-        return [
-            await self.fetch_one(t, staging=staging, library_root=library_root, folder=folder)
-            for t in tracks
-        ]
+        # The live per-track callbacks _sync passes: fire them around each
+        # fetch exactly as the real fetcher does, so a sweep here settles
+        # rows one by one instead of only at the end.
+        out = []
+        for index, t in enumerate(tracks):
+            if on_start is not None:
+                on_start(index, t)
+            result = await self.fetch_one(
+                t, staging=staging, library_root=library_root, folder=folder
+            )
+            out.append(result)
+            if on_finish is not None:
+                on_finish(index, t, result)
+        return out
 
 
 class FakeSources:
@@ -257,14 +288,29 @@ def music_cfg(tmp_path: Path) -> Config:
 
 
 @pytest.fixture
-def client(music_cfg: Config, tmp_path: Path) -> TestClient:
+def client(music_cfg: Config, tmp_path: Path, monkeypatch) -> TestClient:
     from arr.web.app import create_app
 
     app = create_app(music_cfg, auth_path=tmp_path / "auth.toml")
-    made = TestClient(app)
-    # Every /api/* route is session-gated; log in with the seeded account.
-    made.post("/api/auth/login", json={"username": "admin", "password": "1234"})
-    return made
+    # The context manager keeps one event loop alive for the whole test, so a
+    # background music job a route started keeps running until the test drains
+    # it.  The poller must never reach for a real Transmission daemon.
+    from unittest.mock import patch
+
+    # The poller's own music timers stay out of these tests: every sweep and
+    # purge they would fire is one the test starts and drains explicitly.
+    monkeypatch.setattr("arr.web.app.MUSIC_SWEEP_INTERVAL_SECONDS", 3600.0)
+    monkeypatch.setattr("arr.web.app.MUSIC_PURGE_INTERVAL_SECONDS", 3600.0)
+    with patch("arr.pipeline.ensure_daemon", return_value=None):
+        with TestClient(app) as made:
+            # Every /api/* route is session-gated; log in with the seeded account.
+            made.post("/api/auth/login", json={"username": "admin", "password": "1234"})
+            yield made
+
+
+def drain(client: TestClient) -> None:
+    """Wait for the background music jobs a route started to settle."""
+    client.portal.call(client.app.state.music_jobs.drain)
 
 
 @pytest.fixture
@@ -275,7 +321,7 @@ def sources(monkeypatch) -> FakeSources:
 
 
 @pytest.fixture
-def watches(monkeypatch, music_cfg: Config) -> dict:
+def watches(monkeypatch, music_cfg: Config, client: TestClient) -> dict:
     """Patch the watch seam: a real service, a real database, a fake reader.
 
     The holder is the test's dial: what the playlist lists, whether the fetcher
@@ -287,7 +333,7 @@ def watches(monkeypatch, music_cfg: Config) -> dict:
 
     holder: dict = {"tracks": [track(1), track(2)], "fail": False, "complete": True, "error": ""}
 
-    def factory(cfg: Config) -> WatchService:
+    def make_service() -> WatchService:
         return WatchService(
             music_cfg,
             DB(str(music_cfg.get("db_path"))),
@@ -295,7 +341,10 @@ def watches(monkeypatch, music_cfg: Config) -> dict:
             fetcher=StubFetcher(holder),
         )
 
-    monkeypatch.setattr(music_routes, "watch_service", factory)
+    monkeypatch.setattr(music_routes, "watch_service", lambda cfg: make_service())
+    # The routes' background jobs (first sweep, check, manual download, retry)
+    # build their service through the coordinator, not through the module seam.
+    client.app.state.music_jobs.make_service = make_service
     return holder
 
 
@@ -514,7 +563,11 @@ def test_adding_a_watch_files_its_tracks_and_reports_the_watch(
     watch = resp.json()["watch"]
     assert watch["name"] == "Today's Top Hits", "the row is real, not a placeholder"
     assert watch["source"] == "spotify" and watch["interval_minutes"] == 60
-    assert watch["done"] == 2, "its tracks began downloading at once"
+    # The first sweep is a background job: the response returns with the watch
+    # row and the tracks settle behind it, streaming to the Queue view.
+    drain(client)
+    row = client.get("/api/playlists").json()[0]
+    assert row["done"] == 2, "its tracks began downloading at once"
     for name in ("Artist One - Track 1.mp3", "Artist One - Track 2.mp3"):
         assert filed(tmp_path, name)[0].is_file()
 
@@ -523,6 +576,7 @@ def test_adding_the_same_link_twice_surfaces_the_existing_watch(
     client: TestClient, watches: dict
 ) -> None:
     assert client.post("/api/playlists", json={"url": PLAYLIST_URL}).status_code == 200
+    drain(client)
     second = client.post("/api/playlists", json={"url": PLAYLIST_URL})
     assert second.status_code == 409
     assert "already watched" in second.json()["detail"]
@@ -542,15 +596,18 @@ def test_the_watch_list_carries_counts_and_the_exported_file_name(
     client: TestClient, watches: dict
 ) -> None:
     client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
     row = client.get("/api/playlists").json()[0]
     assert row["track_count"] == 2 and row["done"] == 2 and row["failed"] == 0
     assert row["playlist_file"] == "Todays Top Hits.m3u"
+    assert row["folder"] == "Todays Top Hits", "the card can link to its library folder"
 
 
 def test_toggling_freezes_the_watch_and_keeps_its_interval(
     client: TestClient, watches: dict
 ) -> None:
     client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
     off = client.post("/api/playlists/1/toggle")
     assert off.status_code == 200
     watch = off.json()["watch"]
@@ -562,7 +619,7 @@ def test_toggling_freezes_the_watch_and_keeps_its_interval(
     watches["tracks"] = [track(1), track(2), track(3)]
     on = client.post("/api/playlists/1/toggle", json={"enabled": True})
     assert on.json()["status"] == "enabled"
-    synced = client.post("/api/playlists/1/check")
+    synced = client.post("/api/playlists/1/check?wait=true")
     assert synced.status_code == 200
     assert synced.json()["sweep"]["downloaded"] == ["Track 3"], "re-enabling re-syncs"
 
@@ -571,13 +628,14 @@ def test_checking_now_downloads_only_what_is_new(
     client: TestClient, watches: dict, tmp_path: Path
 ) -> None:
     client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
     watches["tracks"] = [track(1), track(2), track(3)]
-    sweep = client.post("/api/playlists/1/check").json()["sweep"]
+    sweep = client.post("/api/playlists/1/check?wait=true").json()["sweep"]
     assert sweep["downloaded"] == ["Track 3"], "an unchanged track is not fetched again"
     assert sweep["complete"] is True
 
     watches["tracks"] = [track(1), track(2), track(3)]
-    again = client.post("/api/playlists/1/check").json()["sweep"]
+    again = client.post("/api/playlists/1/check?wait=true").json()["sweep"]
     assert again["downloaded"] == [] and again["checked_at"] > 0, "nothing new: nothing fetched"
 
 
@@ -585,8 +643,9 @@ def test_a_pruned_track_leaves_the_watch_and_the_exported_file(
     client: TestClient, watches: dict, tmp_path: Path
 ) -> None:
     client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
     watches["tracks"] = [track(2)]
-    sweep = client.post("/api/playlists/1/check").json()["sweep"]
+    sweep = client.post("/api/playlists/1/check?wait=true").json()["sweep"]
     assert sweep["pruned"] == ["Track 1"]
     assert not filed(tmp_path, "Artist One - Track 1.mp3")[0].exists()
     exported = tmp_path / "downloads" / "music" / "Todays Top Hits" / "Todays Top Hits.m3u"
@@ -598,9 +657,10 @@ def test_a_partial_read_downloads_but_retires_nothing(
     client: TestClient, watches: dict, tmp_path: Path
 ) -> None:
     client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
     watches["tracks"] = [track(2)]
     watches["complete"] = False
-    sweep = client.post("/api/playlists/1/check").json()["sweep"]
+    sweep = client.post("/api/playlists/1/check?wait=true").json()["sweep"]
     assert sweep["pruned"] == [], "absent from a partial read means nothing"
     assert filed(tmp_path, "Artist One - Track 1.mp3")[0].is_file()
 
@@ -611,6 +671,7 @@ def test_a_failed_track_is_recorded_as_failed_not_misfiled(
     watches["fail"] = True
     resp = client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
     assert resp.status_code == 200
+    drain(client)
     row = client.get("/api/playlists").json()[0]
     assert row["done"] == 0 and row["failed"] == 2
     assert not filed(tmp_path, "Artist One - Track 1.mp3")[0].exists(), "nothing was filed"
@@ -628,6 +689,7 @@ def test_removing_a_watch_forgets_it_and_keeps_its_files(
     client: TestClient, watches: dict, tmp_path: Path
 ) -> None:
     client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
     assert client.delete("/api/playlists/1").status_code == 200
     assert client.get("/api/playlists").json() == []
     assert filed(tmp_path, "Artist One - Track 1.mp3")[0].is_file(), "forgetting is not deleting"
@@ -669,7 +731,7 @@ def test_a_track_with_no_matching_audio_stays_a_retry(
 
 
 def test_a_sparse_row_is_enriched_before_the_fetcher_sees_it(
-    client: TestClient, watches: dict, sources: FakeSources
+    client: TestClient, watches: dict
 ) -> None:
     resp = client.post(
         "/api/music/track",
@@ -687,11 +749,11 @@ def test_a_sparse_row_is_enriched_before_the_fetcher_sees_it(
     assert wanted["album"] == "Enriched Album"
     assert wanted["album_id"] == "ALB9"
     assert wanted["cover"] == "https://c/enriched.jpg"
-    assert sources.enrich_calls == [("spotify", "TRK1", "", "")]
+    assert watches["enrich_calls"] == [("spotify", "TRK1", "", "")]
 
 
 def test_the_selected_rows_cover_and_album_id_survive_enrichment(
-    client: TestClient, watches: dict, sources: FakeSources
+    client: TestClient, watches: dict
 ) -> None:
     resp = client.post(
         "/api/music/track",
@@ -711,7 +773,7 @@ def test_the_selected_rows_cover_and_album_id_survive_enrichment(
     assert wanted["cover"] == "https://c/row.jpg"
     assert wanted["album_id"] == "ALB7"
     assert wanted["album"] == "Album One"
-    assert sources.enrich_calls == [("deezer", "TRK1", "Album One", "https://c/row.jpg")]
+    assert watches["enrich_calls"] == [("deezer", "TRK1", "Album One", "https://c/row.jpg")]
 
 
 # ---------------------------------------------------------------------------
@@ -721,7 +783,7 @@ def test_the_selected_rows_cover_and_album_id_survive_enrichment(
 def test_a_pasted_playlist_downloads_whole_without_becoming_a_watch(
     client: TestClient, sources: FakeSources, watches: dict, tmp_path: Path, music_cfg: Config
 ) -> None:
-    resp = client.post("/api/music/playlist/download", json={"url": PLAYLIST_URL})
+    resp = client.post("/api/music/playlist/download?wait=true", json={"url": PLAYLIST_URL})
     assert resp.status_code == 200
     payload = resp.json()
     assert payload["status"] == "done"
@@ -759,8 +821,12 @@ def test_a_pasted_playlist_downloads_whole_without_becoming_a_watch(
 def test_repeating_a_manual_download_reuses_the_collection(
     client: TestClient, sources: FakeSources, watches: dict, music_cfg: Config
 ) -> None:
-    first = client.post("/api/music/playlist/download", json={"url": PLAYLIST_URL}).json()
-    second = client.post("/api/music/playlist/download", json={"url": PLAYLIST_URL}).json()
+    first = client.post(
+        "/api/music/playlist/download?wait=true", json={"url": PLAYLIST_URL}
+    ).json()
+    second = client.post(
+        "/api/music/playlist/download?wait=true", json={"url": PLAYLIST_URL}
+    ).json()
     assert second["watch_id"] == first["watch_id"]
     assert second["downloaded"] == 2 and second["failed"] == 0
     db = DB(str(music_cfg.get("db_path")))
@@ -777,8 +843,11 @@ def test_manual_download_does_not_change_an_existing_watch(
     added = client.post(
         "/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 45}
     ).json()
+    drain(client)
     watch_id = int(added["watch"]["id"])
-    manual = client.post("/api/music/playlist/download", json={"url": PLAYLIST_URL}).json()
+    manual = client.post(
+        "/api/music/playlist/download?wait=true", json={"url": PLAYLIST_URL}
+    ).json()
     assert manual["watch_id"] == watch_id
     db = DB(str(music_cfg.get("db_path")))
     try:
@@ -794,12 +863,38 @@ def test_a_failed_track_of_a_batch_is_reported_not_swallowed(
     client: TestClient, sources: FakeSources, watches: dict
 ) -> None:
     watches["fail"] = True
-    resp = client.post("/api/music/playlist/download", json={"url": PLAYLIST_URL})
+    resp = client.post("/api/music/playlist/download?wait=true", json={"url": PLAYLIST_URL})
     assert resp.status_code == 200
     payload = resp.json()
     assert payload["downloaded"] == 0 and payload["failed"] == 2
     assert all(row["status"] == "failed" and row["reason"] for row in payload["results"])
     assert payload["watch_id"], "a partial batch is still a persisted collection"
+
+
+def test_a_manual_download_starts_promptly_and_reports_when_asked(
+    client: TestClient, sources: FakeSources, watches: dict, tmp_path: Path
+) -> None:
+    """The default answer says the job started; the queue shows it live."""
+    resp = client.post("/api/music/playlist/download", json={"url": PLAYLIST_URL})
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["status"] == "started"
+    assert payload["playlist"]["name"] == "Today's Top Hits"
+    drain(client)
+    assert filed(tmp_path, "Artist One - Track 1.mp3")[0].is_file()
+
+
+def test_a_check_starts_promptly_and_reports_when_asked(
+    client: TestClient, watches: dict, tmp_path: Path
+) -> None:
+    client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
+    watching = client.post("/api/playlists/1/check")
+    assert watching.status_code == 200
+    assert watching.json()["status"] == "checking"
+    drain(client)
+    row = client.get("/api/playlists").json()[0]
+    assert row["done"] == 2
 
 
 def test_a_batch_link_onyx_cannot_read_is_refused(
@@ -810,6 +905,145 @@ def test_a_batch_link_onyx_cannot_read_is_refused(
     )
     assert resp.status_code == 400
     assert "no keyless reader" in resp.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# the music queue: manual collections, single jobs, retry and clear
+
+
+def test_the_music_queue_carries_display_fields_and_collection_counts(
+    client: TestClient, sources: FakeSources, watches: dict
+) -> None:
+    """A one-shot collection is queue work: it groups with cover, folder, counts."""
+    client.post("/api/music/playlist/download?wait=true", json={"url": PLAYLIST_URL})
+    payload = client.get("/api/queue/music").json()
+    assert payload["total"] == 2 and payload["in_flight"] == 0
+    row = payload["tracks"][0]
+    assert row["cover"] == "https://c/1.jpg"
+    assert row["folder"] == "Todays Top Hits"
+    assert row["manual_only"] is True
+    assert row["kind"] == "playlist"
+    assert row["updated_at"] > 0
+    collection = payload["collections"][0]
+    assert collection["watch_id"] == row["watch_id"]
+    assert collection["name"] == "Today's Top Hits"
+    assert collection["done"] == 2 and collection["total"] == 2
+    assert collection["failed"] == 0 and collection["in_flight"] == 0
+    assert collection["folder"] == "Todays Top Hits"
+
+
+def test_clear_done_hides_settled_rows_without_touching_files(
+    client: TestClient, sources: FakeSources, watches: dict, tmp_path: Path
+) -> None:
+    client.post("/api/music/playlist/download?wait=true", json={"url": PLAYLIST_URL})
+    cleared = client.post("/api/queue/music/clear", json={})
+    assert cleared.status_code == 200
+    assert cleared.json()["hidden"] == 2
+    payload = client.get("/api/queue/music").json()
+    assert payload["tracks"] == [] and payload["total"] == 0
+    assert payload["collections"] == [], "a fully cleared collection leaves the group"
+    assert filed(tmp_path, "Artist One - Track 1.mp3")[0].is_file(), "clearing is not deleting"
+
+
+def test_clearing_never_hides_work_in_flight(
+    client: TestClient, watches: dict, music_cfg: Config
+) -> None:
+    db = DB(str(music_cfg.get("db_path")))
+    try:
+        watch_id, _created = db.add_music_watch(
+            link_key="deezer:playlist:Q1",
+            source="deezer",
+            kind="playlist",
+            ref="Q1",
+            url="https://www.deezer.com/playlist/1",
+            name="Queued One",
+        )
+        db.add_music_watch_track(
+            watch_id, match_key="a|fetching", state=DownloadState.DOWNLOADING.value
+        )
+        db.add_music_watch_track(
+            watch_id, match_key="b|done", state=DownloadState.COMPLETED.value
+        )
+    finally:
+        db.close()
+    cleared = client.post("/api/queue/music/clear", json={})
+    assert cleared.json()["hidden"] == 1, "only the settled row is hidden"
+    payload = client.get("/api/queue/music").json()
+    assert [row["state"] for row in payload["tracks"]] == [DownloadState.DOWNLOADING.value]
+    assert payload["in_flight"] == 1
+
+
+def test_retry_requeues_failed_watch_tracks_and_fetches_them_again(
+    client: TestClient, watches: dict, tmp_path: Path
+) -> None:
+    watches["fail"] = True
+    client.post("/api/playlists", json={"url": PLAYLIST_URL, "interval_minutes": 60})
+    drain(client)
+    queue = client.get("/api/queue/music").json()
+    assert queue["in_flight"] == 0 and queue["total"] == 2
+    assert all(row["state"] == DownloadState.FAILED.value for row in queue["tracks"])
+
+    watches["fail"] = False
+    retry = client.post("/api/queue/music/retry", json={"watch_id": 1})
+    assert retry.status_code == 200
+    assert retry.json()["requeued"] == 2
+    # The retry re-entered the queued rows and swept the collection again.
+    drain(client)
+    row = client.get("/api/playlists").json()[0]
+    assert row["done"] == 2 and row["failed"] == 0
+    assert filed(tmp_path, "Artist One - Track 1.mp3")[0].is_file()
+
+
+def test_retry_reruns_a_failed_single_track_job(
+    client: TestClient, watches: dict, tmp_path: Path
+) -> None:
+    watches["fail"] = True
+    first = client.post(
+        "/api/music/track",
+        json={"artist": "Artist One", "title": "Track 1", "source": "deezer", "source_id": "S1"},
+    )
+    assert first.json()["status"] == "failed"
+
+    watches["fail"] = False
+    retry = client.post("/api/queue/music/retry", json={"key": "single:deezer:S1"})
+    assert retry.status_code == 200
+    drain(client)
+    payload = client.get("/api/queue/music").json()
+    single = next(row for row in payload["tracks"] if row.get("single"))
+    assert single["state"] == "completed"
+    assert single["artist"] == "Artist One" and single["title"] == "Track 1"
+
+
+def test_retry_of_an_unknown_single_key_is_a_404(client: TestClient) -> None:
+    resp = client.post("/api/queue/music/retry", json={"key": "single:deezer:nope"})
+    assert resp.status_code == 404
+    assert client.post("/api/queue/music/retry", json={"key": "watch:1:x"}).status_code == 400
+
+
+def test_single_track_jobs_ride_the_queue_feed_while_running(
+    client: TestClient, watches: dict
+) -> None:
+    coordinator = client.app.state.music_jobs
+    job = SingleJob(
+        key="single:deezer:Q9", artist="Artist", title="Track", state="downloading"
+    )
+    coordinator.begin_single(job)
+    try:
+        payload = client.get("/api/queue/music").json()
+        single = next(row for row in payload["tracks"] if row.get("single"))
+        assert single["state"] == "downloading"
+        assert single["watch_name"] == "Single tracks"
+        assert payload["in_flight"] == 1
+    finally:
+        coordinator.drop_single(job.key)
+
+
+def test_clearing_forgets_settled_single_jobs(client: TestClient) -> None:
+    coordinator = client.app.state.music_jobs
+    coordinator.begin_single(SingleJob(key="single:deezer:C1", state="completed"))
+    cleared = client.post("/api/queue/music/clear", json={})
+    assert cleared.json()["singles_forgotten"] == 1
+    assert coordinator.single("single:deezer:C1") is None
 
 
 # ---------------------------------------------------------------------------
@@ -1152,3 +1386,48 @@ def test_an_unknown_api_path_stays_a_json_404(client: TestClient) -> None:
     assert resp.status_code == 404
     assert resp.headers["content-type"].startswith("application/json")
     assert resp.json() == {"detail": "Not Found"}
+
+
+# ---------------------------------------------------------------------------
+# the music settings on PUT /api/config
+
+
+def test_music_settings_round_trip_and_lossless_rejection(client: TestClient) -> None:
+    from unittest.mock import patch
+
+    with patch("arr.web.routes.config.save_config"):
+        resp = client.put(
+            "/api/config",
+            json={
+                "music_format": "320",
+                "music_trash_days": 7,
+                "music_write_m3u": False,
+                "cookies_file": "C:/onyx/cookies.txt",
+            },
+        )
+    assert resp.status_code == 200
+    saved = resp.json()["config"]
+    assert saved["music_format"] == "320"
+    assert saved["music_trash_days"] == 7
+    assert saved["music_write_m3u"] is False
+    assert saved["cookies_file"] == "C:/onyx/cookies.txt"
+
+    with patch("arr.web.routes.config.save_config"):
+        bad = client.put("/api/config", json={"music_format": "flac"})
+    assert bad.status_code == 400
+    assert (
+        client.get("/api/config").json()["music_format"] == "320"
+    ), "a refused format leaves the saved configuration unchanged"
+
+    with patch("arr.web.routes.config.save_config"):
+        negative = client.put("/api/config", json={"music_trash_days": -1})
+    assert negative.status_code == 400
+    assert client.get("/api/config").json()["music_trash_days"] == 7
+
+    with patch("arr.web.routes.config.save_config"):
+        zero = client.put(
+            "/api/config", json={"music_trash_days": 0, "music_format": "best"}
+        )
+    assert zero.status_code == 200
+    assert zero.json()["config"]["music_trash_days"] == 0
+    assert zero.json()["config"]["music_format"] == "best"

@@ -9,7 +9,7 @@
   import { navigate } from '../lib/router.svelte';
   import { add as addWatch, watches } from '../lib/stores/playlists.svelte';
   import { pushToast } from '../lib/stores/ui.svelte';
-  import MusicTrackCard from './MusicTrackCard.svelte';
+  import MusicDiscoveryTrackRow from './MusicDiscoveryTrackRow.svelte';
 
   interface Props {
     collection: MusicPlaylistRow;
@@ -270,10 +270,23 @@
     <p class="text-xs font-semibold text-slate-300" data-testid="collection-track-count">
       {view.tracks.length} track(s) listed in chart order
     </p>
-    {#each view.tracks as track (String(track.source_id) || track.title)}
-      <div class="flex items-start gap-3 border-t border-onyx-border/60 pt-3" data-testid="collection-track-row">
-        <MusicTrackCard {track} variant="row" />
-      </div>
-    {/each}
+    <div class="overflow-x-auto">
+      <table class="w-full border-collapse" data-testid="collection-track-table" aria-label={`Tracks of ${collection.name}`}>
+        <thead>
+          <tr class="border-b border-onyx-border text-left" data-testid="collection-track-columns">
+            <th class="py-2 pr-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">#</th>
+            <th class="py-2 pr-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">Title</th>
+            <th class="py-2 pr-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">Album</th>
+            <th class="py-2 pr-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">Time</th>
+            <th class="py-2" aria-label="Actions"></th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-onyx-border/60">
+          {#each view.tracks as track, i (`${track.source}:${track.source_id}:${track.title}:${i}`)}
+            <MusicDiscoveryTrackRow {track} index={track.order ?? i + 1} />
+          {/each}
+        </tbody>
+      </table>
+    </div>
   </div>
 </section>

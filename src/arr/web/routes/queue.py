@@ -173,21 +173,31 @@ async def get_queue(request: Request) -> list[dict[str, Any]]:
     return await fetch_merged_queue(cfg)
 
 
-async def fetch_music_queue(cfg: Any, *, limit: int = 25) -> dict[str, Any]:
-    """Music jobs and settled tracks, read from the watch tables.
+async def fetch_music_queue(
+    cfg: Any, *, limit: int = 25, coordinator: Any = None
+) -> dict[str, Any]:
+    """Music jobs and settled tracks, read from the watch tables and jobs.
 
     A track has no infohash and no daemon-side identity, so the Queue view's
     music group cannot come from ``rpc.list_torrents()``: it comes from the
-    state a watch keeps about its own list.  That is also why this read works
-    with Transmission stopped, unreachable or not installed.
+    state a watch keeps about its own list, plus the in-memory single-track
+    jobs the coordinator tracks.  That is also why this read works with
+    Transmission stopped, unreachable or not installed.
 
     The group is capped rather than exhaustive.  ``tracks`` holds the work
     nearest the front of each playlist plus the ``limit`` most recent
-    settled rows, while ``total`` and ``in_flight`` count everything the
-    watches know, so a hundred-track list costs the view a bounded number of
-    rows and still tells the truth about how much is left.
+    settled rows, while ``collections`` carries every collection's exact
+    done/failed/in-flight/total counts, so a hundred-track list costs the
+    view a bounded number of rows and its progress bars still tell the truth.
+
+    ``manual_only=1`` collections ride along: a one-shot download is queue
+    work exactly like a watch sweep.  Settled rows dismissed with "Clear done"
+    (``queue_hidden``) drop out of ``tracks`` and the counts, but an in-flight
+    row is never hidden while it is still work.
     """
     from arr.core.models import DownloadState
+    from arr.importer.layout import playlist_stem
+    from arr.music.watches import DONE_STATES
 
     working = {
         DownloadState.QUEUED.value,
@@ -198,20 +208,72 @@ async def fetch_music_queue(cfg: Any, *, limit: int = 25) -> dict[str, Any]:
 
     pending: list[dict[str, Any]] = []
     settled: list[dict[str, Any]] = []
+    collections: list[dict[str, Any]] = []
     total = 0
     in_flight = 0
+
+    # Single-track jobs first: they are the newest thing the person started,
+    # and they live only in this process, so the cap must not push them out.
+    if coordinator is not None:
+        try:
+            for job in coordinator.singles():
+                data = job.as_dict()
+                row = {
+                    "key": data["key"],
+                    "watch_id": None,
+                    "watch_name": "Single tracks",
+                    "state": data["state"],
+                    "title": data["title"],
+                    "artist": data["artist"],
+                    "album": data["album"],
+                    "track_number": data.get("track_number"),
+                    "position": 0,
+                    "destination": data["path"],
+                    "reason": data["reason"],
+                    "cover": data["cover"],
+                    "folder": "",
+                    "kind": "single",
+                    "manual_only": False,
+                    "updated_at": 0.0,
+                    "single": True,
+                    "source": data["source"],
+                    "source_id": data["source_id"],
+                    "duration_ms": data["duration_ms"],
+                    "media_type": "music",
+                }
+                total += 1
+                if data["state"] in working:
+                    in_flight += 1
+                    pending.append(row)
+                else:
+                    settled.append(row)
+        except Exception as exc:  # a job-read failure never costs the DB rows
+            logger.debug(f"Single-track queue jobs unavailable: {exc}")
+
     try:
         with _db(cfg) as db:
-            for watch in db.list_music_watches():
+            for watch in db.list_music_watches(include_manual=True):
                 watch_id = int(watch["id"])
-                watch_name = str(watch.get("name") or "")
+                name = str(watch.get("name") or "")
+                kind = str(watch.get("kind") or "playlist")
+                cover = str(watch.get("cover") or "")
+                manual = bool(watch.get("manual_only"))
+                # One stem names both the library folder and the exported m3u,
+                # so the "Open in Library" link can never drift from the files.
+                folder = playlist_stem(name, kind)
+                shown = done = failed = flight = 0
                 for track in db.music_watch_tracks(watch_id):
-                    total += 1
                     state = str(track.get("state") or "")
+                    if track.get("queue_hidden") and state not in working:
+                        # "Clear done" hid this settled row from the view; the
+                        # membership, path and file all stay exactly as they were.
+                        continue
+                    shown += 1
+                    total += 1
                     row = {
                         "key": f"{watch_id}:{track.get('match_key') or ''}",
                         "watch_id": watch_id,
-                        "watch_name": watch_name,
+                        "watch_name": name,
                         "state": state,
                         "title": str(track.get("title") or ""),
                         "artist": str(track.get("artist") or ""),
@@ -222,10 +284,19 @@ async def fetch_music_queue(cfg: Any, *, limit: int = 25) -> dict[str, Any]:
                         "position": int(track.get("order_index") or 0) + 1,
                         "destination": str(track.get("path") or ""),
                         "reason": str(track.get("reason") or ""),
+                        # Display fields the grouped Queue view groups by:
+                        # the collection's art, the library folder a settled
+                        # track lives in, and when the row last moved.
+                        "cover": cover,
+                        "folder": folder,
+                        "kind": kind,
+                        "manual_only": manual,
+                        "updated_at": float(track.get("updated_at") or 0.0),
                         "media_type": "music",
                     }
                     if state in working:
                         in_flight += 1
+                        flight += 1
                         # Emitted in playlist order, so the cap keeps the work
                         # nearest the front rather than an arbitrary slice.
                         pending.append(row)
@@ -234,19 +305,40 @@ async def fetch_music_queue(cfg: Any, *, limit: int = 25) -> dict[str, Any]:
                         # so they share the recency-capped half of the group
                         # and a fresh failure stays visible as long as a fresh
                         # acquisition would.
-                        settled.append({**row, "settled_at": float(track.get("updated_at") or 0.0)})
+                        if state in DONE_STATES:
+                            done += 1
+                        elif state == DownloadState.FAILED.value:
+                            failed += 1
+                        settled.append(row)
+                if shown:
+                    # Exact per-collection counts, so a progress bar stays
+                    # correct even while ``tracks`` itself is capped.
+                    collections.append(
+                        {
+                            "watch_id": watch_id,
+                            "name": name,
+                            "cover": cover,
+                            "folder": folder,
+                            "kind": kind,
+                            "manual_only": manual,
+                            "done": done,
+                            "failed": failed,
+                            "in_flight": flight,
+                            "total": shown,
+                        }
+                    )
     except Exception as exc:
         logger.warning(f"Music queue rows unavailable: {exc}")
-        return {"tracks": [], "total": 0, "in_flight": 0}
+        return {"tracks": [], "collections": [], "total": 0, "in_flight": 0}
 
-    settled.sort(key=lambda row: row["settled_at"], reverse=True)
-    # The sort key is an internal detail of this read: the payload carries
-    # only what a row needs to be displayed.
-    tracks = [
-        {key: value for key, value in row.items() if key != "settled_at"}
-        for row in pending[:limit] + settled[:limit]
-    ]
-    return {"tracks": tracks, "total": total, "in_flight": in_flight}
+    settled.sort(key=lambda row: row.get("updated_at") or 0.0, reverse=True)
+    tracks = pending[:limit] + settled[:limit]
+    return {
+        "tracks": tracks,
+        "collections": collections,
+        "total": total,
+        "in_flight": in_flight,
+    }
 
 
 @router.get("/music")
@@ -255,7 +347,88 @@ async def get_queue_music(request: Request) -> dict[str, Any]:
     # torrents, so nothing that addresses a daemon id has to learn that a
     # track might turn up in it.
     cfg = request.app.state.cfg
-    return await fetch_music_queue(cfg)
+    return await fetch_music_queue(
+        cfg, coordinator=getattr(request.app.state, "music_jobs", None)
+    )
+
+
+class MusicRetryRequest(BaseModel):
+    """What to retry: one single job by ``key``, watch tracks by scope."""
+
+    watch_id: int | None = None
+    match_key: str = ""
+    key: str = ""
+
+
+@router.post("/music/retry")
+async def retry_music_queue(request: Request, body: MusicRetryRequest) -> dict[str, Any]:
+    """Re-enter failed music work into the Queued -> Fetching lifecycle.
+
+    A single-track job is retried by its in-memory ``key``; watch rows are
+    requeued by scope (one track, one collection, or everything failed) and
+    their collections are swept again so the requeued rows are fetched.  No
+    file is ever deleted here: a retry only ever adds work.
+    """
+    cfg = request.app.state.cfg
+    coordinator = getattr(request.app.state, "music_jobs", None)
+    if body.key:
+        if not body.key.startswith("single:"):
+            raise HTTPException(status_code=400, detail="unknown music queue key")
+        if coordinator is None:
+            raise HTTPException(status_code=404, detail="no such single-track job")
+        job = coordinator.single(body.key)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such single-track job")
+        if coordinator.retry_single(job) is None:
+            raise HTTPException(status_code=409, detail="the server is shutting down")
+        logger.info(f"Retrying single-track music job {body.key}")
+        return {"status": "retrying", "key": body.key}
+
+    scope_ids: list[int] = []
+    with _db(cfg) as db:
+        if body.watch_id is not None:
+            scope_ids = [body.watch_id]
+        elif body.match_key:
+            # A bare track retry: find the collection that owns the row so the
+            # sweep that refetches it is the right one.
+            for watch in db.list_music_watches(include_manual=True):
+                if db.find_music_watch_track(int(watch["id"]), match_key=body.match_key):
+                    scope_ids = [int(watch["id"])]
+                    body.watch_id = scope_ids[0]
+                    break
+        else:
+            scope_ids = [int(watch["id"]) for watch in db.list_music_watches(include_manual=True)]
+        requeued = db.requeue_failed_music_tracks(
+            watch_id=body.watch_id, match_key=body.match_key
+        )
+    if requeued and coordinator is not None:
+        for watch_id in scope_ids:
+            coordinator.enqueue_sweep(watch_id)
+    logger.info(f"Music retry requeued {requeued} track(s) in {len(scope_ids)} collection(s)")
+    return {"status": "retrying", "requeued": requeued, "watch_ids": scope_ids}
+
+
+class MusicClearRequest(BaseModel):
+    """Scope of a "Clear done": one collection, or every settled row."""
+
+    watch_id: int | None = None
+
+
+@router.post("/music/clear")
+async def clear_music_queue(request: Request, body: MusicClearRequest) -> dict[str, Any]:
+    """Dismiss settled music rows from the Queue view.
+
+    A view operation, never a library one: hidden rows keep their membership,
+    paths, files and M3U exports, and in-flight rows are never hidden.  The
+    in-memory single-track jobs are forgotten the same way once settled.
+    """
+    cfg = request.app.state.cfg
+    with _db(cfg) as db:
+        hidden = db.hide_settled_music_queue_tracks(watch_id=body.watch_id)
+    coordinator = getattr(request.app.state, "music_jobs", None)
+    forgotten = coordinator.forget_settled_singles() if coordinator is not None else 0
+    logger.info(f"Music queue clear: {hidden} row(s) hidden, {forgotten} single job(s) forgotten")
+    return {"status": "cleared", "hidden": hidden, "singles_forgotten": forgotten}
 
 
 @router.post("/{torrent_id}/pause")

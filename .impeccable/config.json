@@ -1,0 +1,28 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "gradient-text",
+        "value": "*",
+        "files": [
+          "frontend/src/components/Sidebar.svelte"
+        ],
+        "createdAt": "2026-12-05T18:20:24.315Z",
+        "reason": "Intentional ONYX brand wordmark lockup, identical gradient shared with LoginPage.svelte and TopBar.svelte; existing brand identity, not decorative metric text"
+      },
+      {
+        "rule": "ai-color-palette",
+        "value": "*",
+        "files": [
+          "frontend/src/components/MusicCollectionCard.svelte",
+          "frontend/src/components/MusicTrackCard.svelte",
+          "frontend/src/components/PlaylistsPage.svelte"
+        ],
+        "createdAt": "2026-12-05T19:23:16.983Z",
+        "reason": "Agent triage, evidence-verified: pre-existing Onyx brand palette - indigo-300 heading hover (flagged at MusicCollectionCard L75, MusicTrackCard L148, PlaylistsPage L391) is in HEAD and is the interactive-title convention across 30+ components; these files were only flagged because this session touched them; rule has no extractable value so file-scope is the narrowest supported ignore"
+      }
+    ]
+  }
+}

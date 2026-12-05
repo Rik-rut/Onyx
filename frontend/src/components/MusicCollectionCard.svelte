@@ -14,6 +14,10 @@
   let { collection, onOpen }: Props = $props();
 
   let broken = $state(false);
+  // The count the source reported (a card's nb_tracks) or a full read's
+  // length. 0/absent means the source said nothing: the card then shows the
+  // source alone, never a "0 tracks" or "list still loading" placeholder.
+  const trackCount = $derived(Number(collection.track_count) || 0);
   const watching = $derived(
     watches().find(
       (row) =>
@@ -72,9 +76,7 @@
         {collection.name}
       </h3>
       <p class="text-[11px] text-slate-400" data-testid="playlist-meta">
-        {sourceLabel(collection.source)} · {collection.tracks?.length ?? 0} tracks{collection.complete === false
-          ? ' · list still loading'
-          : ''}
+        {sourceLabel(collection.source)}{#if trackCount > 0}<span data-testid="playlist-track-count"> · {trackCount} tracks</span>{/if}
       </p>
       <span class="text-[11px] text-indigo-300">Open tracks</span>
     </div>

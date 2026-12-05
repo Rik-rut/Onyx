@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -28,13 +29,13 @@ class BrowserSession:
         self._browser = None  # type: ignore[assignment]
         self._context = None  # type: ignore[assignment]
         self._closed = False
-        self._pw = None  # keep reference to Playwright context manager
+        self._pw: Any = None  # keep reference to Playwright context manager
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = asyncio.Lock()
 
     # -- public API --------------------------------------------------------
 
-    async def get_context(self) -> object:
+    async def get_context(self) -> Any:
         """Return the browser context, lazy-initialising if needed."""
         if self._closed:
             raise RuntimeError("BrowserSession has been closed")
@@ -42,7 +43,7 @@ class BrowserSession:
             if self._context is not None:
                 return self._context
             await self._launch()
-            return self._context  # type: ignore[return-value]
+            return self._context
 
     async def close(self) -> None:
         """Close the browser and release resources."""

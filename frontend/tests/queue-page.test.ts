@@ -56,6 +56,18 @@ const settle = async (done: () => boolean, tries: number = 24) => {
     await flush();
   }
 };
+// Action buttons disable while their request is in flight and re-enable only
+// after the follow-up refresh re-renders them. A synchronous first check can
+// observe the pre-click DOM (the disabled re-render is still a pending
+// microtask), so waits between chained actions settle on macrotasks and only
+// check after the first boundary: every pending microtask, including
+// Svelte's re-renders, has run by then.
+const settleActions = async (done: () => boolean, tries: number = 40) => {
+  for (let attempt = 0; attempt < tries; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (done()) return;
+  }
+};
 
 const activeRow = {
   id: 7,
@@ -139,12 +151,19 @@ let calls: string[] = [];
 let posts: Array<{ path: string; body: unknown }> = [];
 
 // The music group's rows and counts, as the server caps them. Empty by
-// default so the torrent assertions above stay about torrents.
-let musicPayload: { tracks: Array<Record<string, unknown>>; total: number; in_flight: number } = {
+// default so the torrent assertions above stay about torrents. The torrent
+// rows are swappable so one test can exercise the music-only page.
+let musicPayload: {
+  tracks: Array<Record<string, unknown>>;
+  collections?: Array<Record<string, unknown>>;
+  total: number;
+  in_flight: number;
+} = {
   tracks: [],
   total: 0,
   in_flight: 0,
 };
+let torrentRows: Array<Record<string, unknown>> = allRows;
 
 const resetMock = () => {
   failing = false;
@@ -152,6 +171,7 @@ const resetMock = () => {
   calls = [];
   posts = [];
   musicPayload = { tracks: [], total: 0, in_flight: 0 };
+  torrentRows = allRows;
 };
 
 const ok = (payload: unknown): Fetched => ({
@@ -169,9 +189,11 @@ function serve(path: string, options?: FetchOptions): Fetched {
   }
   if (failing) return { ok: false, status: 503, statusText: 'down', text: async () => '' };
   if (bare === '/api/queue') {
-    return ok(allRows.filter((row) => !removedIds.includes(Number(row.id))));
+    return ok(torrentRows.filter((row) => !removedIds.includes(Number(row.id))));
   }
   if (bare === '/api/queue/music') return ok(musicPayload);
+  if (bare === '/api/queue/music/retry') return ok({ status: 'retrying', requeued: 1 });
+  if (bare === '/api/queue/music/clear') return ok({ status: 'cleared', hidden: 2, singles_forgotten: 0 });
   if (/^\/api\/queue\/\d+\/(pause|resume|priority\/up|priority\/down)$/.test(bare)) return ok({ status: 'ok' });
   if (bare === '/api/queue/download/magnet') return ok({ status: 'queued' });
   if (bare === '/api/queue/import') return ok({ status: 'imported' });
@@ -413,102 +435,375 @@ test('row clicks jump to the match route', async () => {
   globalThis.fetch = realFetch;
 });
 
-test('a music track sits in its own group, and the torrent controls stay on torrent rows', async () => {
+// Two watched/manual collections plus one in-memory single-track job, with
+// a failed row in each collection and one finished manual collection. The
+// row list stays capped while the collection counts stay exact.
+const deepCutsCollection = {
+  watch_id: 1,
+  name: 'Deep Cuts',
+  cover: '',
+  folder: 'Aurora/Singles',
+  kind: 'playlist',
+  manual_only: false,
+  done: 1,
+  failed: 1,
+  in_flight: 1,
+  total: 3,
+};
+
+const nightDriveCollection = {
+  watch_id: 2,
+  name: 'Night Drive',
+  cover: '',
+  folder: 'VA/Night Drive',
+  kind: 'playlist',
+  manual_only: true,
+  done: 1,
+  failed: 0,
+  in_flight: 0,
+  total: 1,
+};
+
+const musicTrack = (overrides: Record<string, unknown>): Record<string, unknown> => ({
+  watch_name: 'Deep Cuts',
+  state: 'queued',
+  title: 'Untitled',
+  artist: 'Aurora',
+  album: 'Singles',
+  track_number: 1,
+  position: 1,
+  destination: '',
+  reason: '',
+  media_type: 'music',
+  ...overrides,
+});
+
+const mixedMusicPayload = (): typeof musicPayload => ({
+  tracks: [
+    musicTrack({ key: '1:T1', watch_id: 1, state: 'downloading', title: 'Nomad', folder: 'Aurora/Singles' }),
+    musicTrack({
+      key: '1:T2',
+      watch_id: 1,
+      state: 'completed',
+      title: 'Woken',
+      destination: 'Aurora/Singles/02 - Woken.m4a',
+      folder: 'Aurora/Singles',
+    }),
+    musicTrack({
+      key: '1:T3',
+      watch_id: 1,
+      state: 'failed',
+      title: 'Missed One',
+      reason: 'no audio within 3s of the expected 3:00',
+      folder: 'Aurora/Singles',
+    }),
+    musicTrack({
+      key: '2:T1',
+      watch_id: 2,
+      watch_name: 'Night Drive',
+      state: 'completed',
+      title: 'Midlane',
+      artist: 'Various',
+      album: 'Night Drive',
+      destination: 'VA/Night Drive/01 - Midlane.m4a',
+      folder: 'VA/Night Drive',
+    }),
+    musicTrack({
+      key: 'single:youtube:abc',
+      watch_id: null,
+      watch_name: '',
+      single: true,
+      state: 'failed',
+      title: 'Lone Single',
+      artist: 'Nobody',
+      album: '',
+      track_number: null,
+      position: 0,
+      reason: 'video unavailable',
+    }),
+  ],
+  collections: [deepCutsCollection, nightDriveCollection],
+  total: 5,
+  in_flight: 1,
+});
+
+const cellText = (scope: ParentNode, testid: string): string =>
+  scope.querySelector(`[data-testid="${testid}"]`)?.textContent?.trim() ?? '';
+const collectionNodes = (container: HTMLElement): Element[] =>
+  Array.from(container.querySelectorAll('[data-testid="queue-music-collection"]'));
+const rowTitles = (container: HTMLElement): string[] =>
+  Array.from(container.querySelectorAll('[data-testid="queue-music-row"]')).map((node) =>
+    cellText(node, 'queue-music-name'),
+  );
+const viewTab = (container: HTMLElement, view: string): HTMLButtonElement =>
+  container.querySelector(`[data-testid="queue-view-tab"][data-view="${view}"]`) as HTMLButtonElement;
+
+// Render the page with the mixed music fixture and wait for the grouped
+// view to paint: the music group is a second source, so one flush is never
+// assumed to be enough for two requests.
+const renderWithMusic = async () => {
   globalThis.fetch = (path: string, options?: FetchOptions) => serve(path, options);
   resetMock();
-  musicPayload = {
-    tracks: [
-      {
-        key: '1:TRK2',
-        watch_id: 1,
-        watch_name: 'Deep Cuts',
-        state: 'downloading',
-        title: 'Nomad',
-        artist: 'Aurora',
-        album: 'Singles',
-        track_number: 4,
-        position: 4,
-        destination: '',
-        reason: '',
-        media_type: 'music',
-      },
-      {
-        key: '1:TRK1',
-        watch_id: 1,
-        watch_name: 'Deep Cuts',
-        state: 'completed',
-        title: 'Woken',
-        artist: 'Aurora',
-        album: 'Singles',
-        track_number: 3,
-        position: 3,
-        destination: 'Aurora/Singles/03 - Woken.m4a',
-        reason: '',
-        media_type: 'music',
-      },
-      {
-        key: '1:TRK3',
-        watch_id: 1,
-        watch_name: 'Deep Cuts',
-        state: 'failed',
-        title: 'Missed One',
-        artist: 'Aurora',
-        album: 'Singles',
-        track_number: 5,
-        position: 5,
-        destination: '',
-        reason: 'no audio within 3s of the expected 3:00',
-        media_type: 'music',
-      },
-    ],
-    total: 98,
-    in_flight: 1,
-  };
+  musicPayload = mixedMusicPayload();
   const rendered = render(QueuePage);
   await refreshFromRest();
-  // The group is a second source on the same page, so wait for it to render
-  // rather than assuming one flush was enough for two requests.
-  await settle(() => rendered.container.querySelector('[data-testid="queue-music-group"]') !== null);
+  await settle(() => rendered.container.querySelector('[data-testid="queue-music-collection"]') !== null);
+  return rendered;
+};
+
+test('the view switcher focuses All, Torrents, or Music', async () => {
+  const rendered = await renderWithMusic();
   const container = rendered.container;
 
-  // A track is listed as itself, in a group a person can tell apart from the
-  // daemon's list, and a finished one says where it landed: this is the page
-  // where the download was started.
-  const group = container.querySelector('[data-testid="queue-music-group"]') as HTMLElement;
-  expect(group.querySelector('[data-testid="queue-music-title"]')?.textContent?.trim()).toBe('Music');
-  const trackNodes = Array.from(group.querySelectorAll('[data-testid="queue-music-row"]'));
-  expect(trackNodes.map((node) => node.getAttribute('data-state'))).toEqual([
-    'downloading',
-    'completed',
-    'failed',
-  ]);
-  expect(trackNodes[1].querySelector('[data-testid="queue-music-destination"]')?.textContent?.trim()).toBe(
-    'music/Aurora/Singles/03 - Woken.m4a',
-  );
-  expect(trackNodes[2].querySelector('[data-testid="queue-music-reason"]')?.textContent).toContain('no audio within 3s');
-  expect(
-    trackNodes.map((node) => node.querySelector('[data-testid="queue-music-state"]')?.textContent?.trim()),
-  ).toEqual(['Fetching', 'Acquired', 'Refused']);
-  // The header counts what exists, not merely what is on screen.
-  expect(group.querySelector('[data-testid="queue-music-count"]')?.textContent?.trim()).toBe('3 of 98 tracks');
-  expect(group.querySelector('[data-testid="queue-music-in-flight"]')?.textContent?.trim()).toBe('1 being fetched');
-  expect(musicTotal()).toBe(98);
-  expect(musicInFlight()).toBe(1);
+  const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-testid="queue-view-tab"]'));
+  expect(tabs.map((tab) => tab.getAttribute('data-view'))).toEqual(['all', 'torrents', 'music']);
+  expect(viewTab(container, 'all').getAttribute('data-active')).toBe('true');
+  expect(viewTab(container, 'all').textContent).toContain('All');
+  expect(viewTab(container, 'torrents').textContent).toContain('Torrents');
+  expect(viewTab(container, 'music').textContent).toContain('Music');
 
-  // None of the daemon's controls are offered on a music row, because a
-  // track has no daemon id to answer to: the group says so in words as well.
-  for (const node of trackNodes) {
-    for (const testid of ['queue-pause', 'queue-resume', 'priority-up', 'priority-down', 'delete-torrent']) {
-      expect(node.querySelector(`[data-testid="${testid}"]`)).toBeNull();
-    }
-  }
-  expect(group.querySelector('[data-testid="queue-music-note"]')?.textContent).toContain('pause, priority and removal');
-  // The separation belongs to the group, not the page: torrents keep their
-  // controls, and the track never joined their list.
+  // All keeps both sources on one page.
+  expect(container.querySelector('[data-testid="queue-list"]')).toBeTruthy();
+  expect(container.querySelector('[data-testid="queue-music-group"]')).toBeTruthy();
+
+  // Music focuses the music source: the daemon controls step aside.
+  viewTab(container, 'music').click();
+  flushSync(() => {});
+  expect(container.querySelector('[data-testid="queue-list"]')).toBeNull();
+  expect(container.querySelector('[data-testid="magnet-bar"]')).toBeNull();
+  expect(container.querySelector('[data-testid="queue-music-group"]')).toBeTruthy();
+  expect(rowTitles(container)).toContain('Lone Single');
+
+  // Torrents focuses the daemon list: the music group steps aside and the
+  // torrent list is unchanged by the music's presence.
+  viewTab(container, 'torrents').click();
+  flushSync(() => {});
+  expect(rowIds(container)).toEqual(['7', '8', '9', '10', '11']);
+  expect(container.querySelector('[data-testid="queue-music-group"]')).toBeNull();
+
+  viewTab(container, 'all').click();
+  flushSync(() => {});
+  expect(container.querySelector('[data-testid="queue-music-group"]')).toBeTruthy();
+  globalThis.fetch = realFetch;
+});
+
+test('music rows group by collection with exact progress and library links', async () => {
+  const rendered = await renderWithMusic();
+  const container = rendered.container;
+
+  // Collections first in server order, single-track jobs grouped last.
+  const groups = collectionNodes(container);
+  expect(groups.map((node) => node.getAttribute('data-watch-id'))).toEqual(['1', '2', '']);
+  expect(groups.map((node) => cellText(node, 'queue-music-collection-name'))).toEqual([
+    'Deep Cuts',
+    'Night Drive',
+    'Single tracks',
+  ]);
+
+  // A manual one-shot groups like a watch, and says so.
+  expect(cellText(groups[1], 'queue-music-manual')).toBe('Manual');
+  expect(groups[0].querySelector('[data-testid="queue-music-manual"]')).toBeNull();
+
+  // No artwork: the header falls back to initials, never to a broken image.
+  expect(cellText(groups[0], 'queue-music-collection-cover-fallback')).toBe('DC');
+  expect(groups[0].querySelector('[data-testid="queue-music-collection-cover"]')).toBeNull();
+
+  // The collection's exact counts drive progress even though the row list
+  // is capped: Deep Cuts is 1 of 3 done with 1 failed and 1 fetching.
+  const fill = groups[0].querySelector('[data-testid="queue-music-progress-fill"]');
+  expect(fill.getAttribute('data-progress')).toBe('33');
+  expect(fill.getAttribute('data-done')).toBe('1');
+  expect(fill.getAttribute('data-total')).toBe('3');
+  expect(fill.getAttribute('style')).toContain('width: 33%');
+  const progressLabel = cellText(groups[0], 'queue-music-collection-progress-label');
+  expect(progressLabel).toContain('1/3 acquired');
+  expect(progressLabel).toContain('1 failed');
+  expect(progressLabel).toContain('1 fetching');
+
+  // The finished manual collection links to its library folder.
+  const openLink = groups[1].querySelector('[data-testid="queue-music-open-library"]') as HTMLAnchorElement;
+  expect(openLink.getAttribute('href')).toBe(`/library?kind=music&folder=${encodeURIComponent('VA/Night Drive')}`);
+
+  // An unfinished collection does not offer the group link; its acquired
+  // row still says where the track landed. Row links live inside the row
+  // list, so the group-level check excludes them.
+  const groupLevelLinks = Array.from(
+    groups[0].querySelectorAll('[data-testid="queue-music-open-library"]'),
+  ).filter((node) => !node.closest('[data-testid="queue-music-rows"]'));
+  expect(groupLevelLinks).toHaveLength(0);
+  const acquiredRow = groups[0].querySelector('[data-testid="queue-music-row"][data-state="completed"]');
+  const rowLink = acquiredRow.querySelector('[data-testid="queue-music-open-library"]') as HTMLAnchorElement;
+  expect(rowLink.getAttribute('href')).toBe(`/library?kind=music&folder=${encodeURIComponent('Aurora/Singles')}`);
+  expect(cellText(acquiredRow, 'queue-music-destination')).toBe('music/Aurora/Singles/02 - Woken.m4a');
+
+  // Rows keep the track's own state vocabulary.
+  expect(
+    Array.from(groups[0].querySelectorAll('[data-testid="queue-music-row"]')).map((node) =>
+      cellText(node, 'queue-music-state'),
+    ),
+  ).toEqual(['Fetching', 'Acquired', 'Failed']);
+  expect(cellText(groups[0].querySelector('[data-state="failed"]'), 'queue-music-reason')).toContain(
+    'no audio within 3s',
+  );
+
+  // The section header counts what exists, not merely what is on screen.
+  expect(cellText(container, 'queue-music-count')).toBe('5 tracks');
+  expect(cellText(container, 'queue-music-in-flight')).toBe('1 being fetched');
+  expect(musicTotal()).toBe(5);
+  expect(musicInFlight()).toBe(1);
+  globalThis.fetch = realFetch;
+});
+
+test('music status pills filter the grouped rows', async () => {
+  const rendered = await renderWithMusic();
+  const container = rendered.container;
+
+  const pills = Array.from(
+    container.querySelectorAll<HTMLButtonElement>('[data-testid="queue-music-filter-pill"]'),
+  );
+  expect(pills.map((pill) => pill.getAttribute('data-filter'))).toEqual(['all', 'active', 'acquired', 'failed']);
+  expect(pills.map((pill) => pill.textContent)).toEqual(['All', 'Active', 'Acquired', 'Failed']);
+  expect(pills[0].getAttribute('data-active')).toBe('true');
+
+  // Failed: only the two failed rows, and only the groups that hold them.
+  pills[3].click();
+  flushSync(() => {});
+  expect(rowTitles(container)).toEqual(['Missed One', 'Lone Single']);
+  expect(collectionNodes(container).map((node) => node.getAttribute('data-watch-id'))).toEqual(['1', '']);
+
+  // Acquired: the two finished rows.
+  pills[2].click();
+  flushSync(() => {});
+  expect(rowTitles(container)).toEqual(['Woken', 'Midlane']);
+  expect(collectionNodes(container).map((node) => node.getAttribute('data-watch-id'))).toEqual(['1', '2']);
+
+  // Active: the one fetching row.
+  pills[1].click();
+  flushSync(() => {});
+  expect(rowTitles(container)).toEqual(['Nomad']);
+  expect(collectionNodes(container).map((node) => node.getAttribute('data-watch-id'))).toEqual(['1']);
+
+  // All brings every row back.
+  pills[0].click();
+  flushSync(() => {});
+  expect(rowTitles(container)).toHaveLength(5);
+  expect(container.querySelector('[data-testid="queue-music-empty"]')).toBeNull();
+  globalThis.fetch = realFetch;
+});
+
+test('retry posts the row key, the match key, or the watch id and refreshes the group', async () => {
+  const rendered = await renderWithMusic();
+  const container = rendered.container;
+  const retryPosts = () => posts.filter((post) => post.path === '/api/queue/music/retry');
+  const musicGets = () => calls.filter((call) => call === '/api/queue/music').length;
+  // The busy guard disables every music action while a retry is in flight;
+  // the next click only lands once the refresh has re-enabled them.
+  const retryControlsReady = () =>
+    Array.from(
+      container.querySelectorAll('[data-testid="queue-music-retry"], [data-testid="queue-music-retry-failed"]'),
+    ).every((node) => !(node as HTMLButtonElement).disabled);
+
+  // A failed single-track row retries by its in-memory key.
+  const singles = collectionNodes(container).find((node) => node.getAttribute('data-watch-id') === '');
+  singles.querySelector('[data-testid="queue-music-retry"]').click();
+  await settleActions(() => retryPosts().length === 1 && retryControlsReady());
+  expect(retryPosts()[0].body).toEqual({ key: 'single:youtube:abc' });
+
+  // A failed row inside a collection retries by its match key.
+  const deepCuts = collectionNodes(container).find((node) => node.getAttribute('data-watch-id') === '1');
+  deepCuts.querySelector('[data-state="failed"] [data-testid="queue-music-retry"]').click();
+  await settleActions(() => retryPosts().length === 2 && retryControlsReady());
+  expect(retryPosts()[1].body).toEqual({ match_key: '1:T3' });
+
+  // The group's Retry failed requeues every failed watch track at once.
+  collectionNodes(container)
+    .find((node) => node.getAttribute('data-watch-id') === '1')
+    .querySelector('[data-testid="queue-music-retry-failed"]')
+    .click();
+  await settleActions(() => retryPosts().length === 3 && retryControlsReady());
+  expect(retryPosts()[2].body).toEqual({ watch_id: 1 });
+
+  // The finished manual collection has nothing failed to retry.
+  const nightDrive = collectionNodes(container).find((node) => node.getAttribute('data-watch-id') === '2');
+  expect(nightDrive.querySelector('[data-testid="queue-music-retry-failed"]')).toBeNull();
+  globalThis.fetch = realFetch;
+});
+
+test('Clear done is a view-only operation, scoped per group or global', async () => {
+  const rendered = await renderWithMusic();
+  const container = rendered.container;
+  const clearPosts = () => posts.filter((post) => post.path === '/api/queue/music/clear');
+  const clearControlsReady = () =>
+    Array.from(
+      container.querySelectorAll('[data-testid="queue-music-clear-all"], [data-testid="queue-music-clear-done"]'),
+    ).every((node) => !(node as HTMLButtonElement).disabled);
+
+  // The global button clears every settled row.
+  const clearAll = container.querySelector('[data-testid="queue-music-clear-all"]') as HTMLButtonElement;
+  expect(clearAll.textContent).toBe('Clear done');
+  expect(clearAll.getAttribute('title')).toContain('Queue view only');
+  clearAll.click();
+  await settleActions(() => clearPosts().length === 1 && clearControlsReady());
+  expect(clearPosts()[0].body).toEqual({});
+
+  // A group's button scopes the clear to that collection only.
+  collectionNodes(container)
+    .find((node) => node.getAttribute('data-watch-id') === '2')
+    .querySelector('[data-testid="queue-music-clear-done"]')
+    .click();
+  await settleActions(() => clearPosts().length === 2 && clearControlsReady());
+  expect(clearPosts()[1].body).toEqual({ watch_id: 2 });
+
+  // The single-track group has no per-group clear of its own; the global
+  // button covers it, because a single job is not a collection.
+  const singles = collectionNodes(container).find((node) => node.getAttribute('data-watch-id') === '');
+  expect(singles.querySelector('[data-testid="queue-music-clear-done"]')).toBeNull();
+
+  // The copy makes the view-only nature explicit: no files are deleted.
+  expect(cellText(container, 'queue-music-note')).toContain('never deletes library files');
+  globalThis.fetch = realFetch;
+});
+
+test('All suppresses the empty-torrent placeholder when only music is queued', async () => {
+  globalThis.fetch = (path: string, options?: FetchOptions) => serve(path, options);
+  resetMock();
+  torrentRows = [];
+  musicPayload = mixedMusicPayload();
+  const rendered = render(QueuePage);
+  await refreshFromRest();
+  await settle(() => rendered.container.querySelector('[data-testid="queue-music-collection"]') !== null);
+  const container = rendered.container;
+
+  // The music queue leads the page: no apology above it in All.
+  expect(container.querySelector('[data-testid="queue-empty"]')).toBeNull();
+  expect(rowIds(container)).toEqual([]);
+  expect(container.querySelector('[data-testid="queue-music-group"]')).toBeTruthy();
+
+  // The Torrents tab still explains an empty list on its own.
+  viewTab(container, 'torrents').click();
+  flushSync(() => {});
+  expect(container.querySelector('[data-testid="queue-empty"]')).toBeTruthy();
+  expect(container.querySelector('[data-testid="queue-music-group"]')).toBeNull();
+  globalThis.fetch = realFetch;
+});
+
+test('daemon controls stay on torrent rows; music rows offer only music actions', async () => {
+  const rendered = await renderWithMusic();
+  const container = rendered.container;
+
+  // Torrents keep every daemon control and the list is unchanged by music.
   const torrentRow = container.querySelector('[data-testid="queue-row"][data-id="7"]') as HTMLElement;
   expect(torrentRow.querySelector('[data-testid="queue-pause"]')).toBeTruthy();
   expect(torrentRow.querySelector('[data-testid="delete-torrent"]')).toBeTruthy();
   expect(rowIds(container)).toEqual(['7', '8', '9', '10', '11']);
 
+  // None of the daemon's controls are offered on a music row, because a
+  // track has no daemon id to answer to: the group says so in words too.
+  for (const node of container.querySelectorAll('[data-testid="queue-music-row"]')) {
+    for (const testid of ['queue-pause', 'queue-resume', 'priority-up', 'priority-down', 'delete-torrent']) {
+      expect(node.querySelector(`[data-testid="${testid}"]`)).toBeNull();
+    }
+  }
+  expect(cellText(container, 'queue-music-note')).toContain('pause, priority and removal');
   globalThis.fetch = realFetch;
 });

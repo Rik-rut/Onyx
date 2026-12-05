@@ -2,7 +2,7 @@
 // Transmission every second and pushes a snapshot), aggregate transfer rates,
 // reconnect backoff (1s -> 15s), and a REST fallback poll.
 import { api, queueSocketUrl } from '../../lib/api';
-import type { MusicQueueRow, QueueItem } from '../../lib/api';
+import type { MusicQueueCollection, MusicQueueRow, QueueItem } from '../../lib/api';
 import { authStatus, fetchStatus } from './auth.svelte';
 
 declare const globalThis: {
@@ -28,6 +28,8 @@ const transfer = $state({
   // Music jobs ride beside the torrents but answer to a different source, so
   // they keep their own rows and their own counts.
   music: [] as MusicQueueRow[],
+  // Per-collection summaries: the rows are capped, the counts are exact.
+  musicCollections: [] as MusicQueueCollection[],
   musicTotal: 0,
   musicInFlight: 0,
   receivedAt: 0,
@@ -42,6 +44,10 @@ export function torrents(): QueueItem[] {
 
 export function music(): MusicQueueRow[] {
   return transfer.music;
+}
+
+export function musicCollections(): MusicQueueCollection[] {
+  return transfer.musicCollections;
 }
 
 export function musicTotal(): number {
@@ -99,6 +105,9 @@ export function acceptMessage(payload: string): void {
   // older server leaves the previous rows alone instead of clearing a
   // group the server never said anything about.
   if (Array.isArray(parsed.music)) transfer.music = parsed.music;
+  if (Array.isArray(parsed.music_collections)) {
+    transfer.musicCollections = parsed.music_collections;
+  }
   if (typeof parsed.music_total === 'number') transfer.musicTotal = parsed.music_total;
   if (typeof parsed.music_in_flight === 'number') transfer.musicInFlight = parsed.music_in_flight;
   transfer.receivedAt = Number(parsed.timestamp) * 1000;
@@ -184,6 +193,7 @@ export async function refreshFromRest(): Promise<void> {
   try {
     const scanned = await api.queueMusic();
     transfer.music = scanned.tracks;
+    transfer.musicCollections = scanned.collections ?? [];
     transfer.musicTotal = scanned.total;
     transfer.musicInFlight = scanned.in_flight;
   } catch (failure) {

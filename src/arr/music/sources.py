@@ -172,6 +172,14 @@ def _id(value: Any) -> str:
     return value.strip() if isinstance(value, str) else str(value)
 
 
+def _count(value: Any) -> int:
+    """A source-reported track count, or 0 when it reports none or junk."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _text(value: Any) -> str:
     """Read a field that may be a string, a nested artist object, or a list of them."""
     if isinstance(value, str):
@@ -577,6 +585,9 @@ class SpotifyClient:
             url=f"https://open.spotify.com/{kind.value}/{ref}",
             kind=kind,
             tracks=_numbered(tracks),
+            # A full read knows its length exactly; a partial one claims
+            # nothing rather than the tranche it happened to see.
+            track_count=len(tracks) if complete else 0,
             complete=complete,
         )
 
@@ -769,6 +780,9 @@ class DeezerClient:
             cover=_cover(row.get("cover_big") or row.get("picture_big") or row.get("cover")),
             url=_text(row.get("link")),
             kind=kind,
+            # The card's own reported size: a chart card can state its track
+            # count without anyone opening (or fetching) the list behind it.
+            track_count=_count(row.get("nb_tracks")),
             complete=False,
         )
 
@@ -800,6 +814,7 @@ class DeezerClient:
                 url=track.url,
                 kind=MusicKind.TRACK,
                 tracks=[track],
+            track_count=1,
                 complete=True,
             )
         path = kind.value  # "playlist" | "album"
@@ -822,6 +837,9 @@ class DeezerClient:
             url=_text(identity.get("link")) or f"https://www.deezer.com/{path}/{ref}",
             kind=kind,
             tracks=_numbered([self._track(row) for row in rows]),
+            # A full read knows its length exactly; a partial one claims
+            # nothing rather than the slice it happened to see.
+            track_count=len(rows) if complete else 0,
             complete=complete,
         )
 
@@ -857,6 +875,7 @@ class DeezerClient:
             url=f"https://www.deezer.com/artist/{ref}",
             kind=MusicKind.ARTIST,
             tracks=_numbered(tracks),
+            track_count=len(tracks) if complete else 0,
             complete=complete,
         )
 
@@ -954,6 +973,7 @@ class YouTubeClient:
             ),
             kind=kind,
             tracks=_numbered(tracks),
+            track_count=len(tracks),
             # --flat-playlist reads the whole list rather than a tranche, so
             # this read is complete and a prune against it is safe.
             complete=True,

@@ -45,6 +45,15 @@ def _music_path_key(path: object) -> str:
     return str(path or "").replace("\\", "/").lower()
 
 
+# The Queue view treats a track as *settled* once it has stopped moving: it
+# was acquired, refused, or skipped, and is only worth showing as history.
+# *In-flight* states are the ones a background job is still working, so they
+# stay visible and are the ones a crash leaves stranded.  Plain strings, since
+# that is what sqlite stores and what a state read comes back as.
+MUSIC_SETTLED_STATES = ("completed", "imported", "failed", "skipped")
+MUSIC_IN_FLIGHT_STATES = ("queued", "added", "downloading", "retry_pending")
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS downloads (
     infohash TEXT PRIMARY KEY,
@@ -249,6 +258,16 @@ class DB:
                 self._conn.execute(
                     "ALTER TABLE music_watch_tracks ADD COLUMN "
                     "deleted INTEGER NOT NULL DEFAULT 0"
+                )
+            # A settled track can be dismissed from the Queue view without
+            # deleting anything: the flag is additive (default 0), so every
+            # existing row stays visible and no file on disk is touched.  This
+            # ALTER is the migration for every database, new or old, because
+            # ``_migrate()`` runs on open no matter how the table was made.
+            if "queue_hidden" not in track_cols:
+                self._conn.execute(
+                    "ALTER TABLE music_watch_tracks ADD COLUMN "
+                    "queue_hidden INTEGER NOT NULL DEFAULT 0"
                 )
             self._conn.commit()
         except sqlite3.OperationalError:
@@ -876,3 +895,92 @@ class DB:
         sql += " ORDER BY t.watch_id, t.order_index"
         rows = self._conn.execute(sql, (str(state),)).fetchall()
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # queue view state: dismiss, recover, retry
+    #
+    # These three helpers are the Queue-view lifecycle that is not a download:
+    # hiding settled rows, recovering rows a crash stranded, and returning
+    # failed rows to the queue.  None of them touches a file, an ``.m3u``, or a
+    # membership: they only move the recorded state.
+
+    def hide_settled_music_queue_tracks(
+        self, watch_id: int | None = None, match_key: str = ""
+    ) -> int:
+        """Mark settled tracks dismissed from the Queue view.
+
+        "Clear done" is a view operation, never a library one: the row keeps
+        its membership, path and tombstone state, and only ``queue_hidden``
+        flips so the Queue view stops showing it.  Library files, ``.m3u``
+        exports and watch memberships are untouched.  Scoped to one collection
+        by ``watch_id``, to one track by ``match_key``, or to every settled row
+        when neither is given.  In-flight rows are never hidden here, so a
+        track still downloading stays visible however this is called.
+        """
+        placeholders = ", ".join("?" for _ in MUSIC_SETTLED_STATES)
+        clauses = ["deleted = 0", f"state IN ({placeholders})"]
+        params: list = list(MUSIC_SETTLED_STATES)
+        if watch_id is not None:
+            clauses.append("watch_id = ?")
+            params.append(int(watch_id))
+        if match_key:
+            clauses.append("match_key = ?")
+            params.append(match_key)
+        cur = self._conn.execute(
+            "UPDATE music_watch_tracks SET queue_hidden = 1, updated_at = ? "
+            f"WHERE {' AND '.join(clauses)}",
+            [time.time(), *params],
+        )
+        self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    def reset_stale_in_flight_music_tracks(
+        self, reason: str = "Interrupted by server restart"
+    ) -> int:
+        """Fail tracks a previous process left stranded mid-fetch.
+
+        A row in an in-flight state whose fetch died with the process can never
+        progress on its own, so on startup it is marked failed with a reason and
+        becomes cleanly retryable instead of hanging in "Fetching" forever.
+        Nothing on disk is touched: this only corrects the recorded state.
+        """
+        placeholders = ", ".join("?" for _ in MUSIC_IN_FLIGHT_STATES)
+        cur = self._conn.execute(
+            "UPDATE music_watch_tracks SET state = ?, reason = ?, updated_at = ? "
+            f"WHERE deleted = 0 AND state IN ({placeholders})",
+            [DownloadState.FAILED.value, reason, time.time(), *MUSIC_IN_FLIGHT_STATES],
+        )
+        self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    def requeue_failed_music_tracks(
+        self, watch_id: int | None = None, match_key: str = ""
+    ) -> int:
+        """Return failed track(s) to the queue so a retry job can pick them up.
+
+        The row's reason is cleared, its state goes back to queued and
+        ``queue_hidden`` is reset, so it reappears in the Queue view.  With a
+        ``match_key`` the named track is requeued whatever its current state (a
+        retry is only ever offered on a failed row); with only a ``watch_id``
+        every failed track in that collection is requeued; with neither, every
+        failed track everywhere.  No file is fetched or moved here.
+        """
+        clauses = ["deleted = 0"]
+        params: list = []
+        if watch_id is not None:
+            clauses.append("watch_id = ?")
+            params.append(int(watch_id))
+        if match_key:
+            clauses.append("match_key = ?")
+            params.append(match_key)
+        else:
+            # A bulk requeue only touches rows that actually failed.
+            clauses.append("state = ?")
+            params.append(DownloadState.FAILED.value)
+        cur = self._conn.execute(
+            "UPDATE music_watch_tracks SET state = ?, reason = '', queue_hidden = 0, "
+            f"updated_at = ? WHERE {' AND '.join(clauses)}",
+            [DownloadState.QUEUED.value, time.time(), *params],
+        )
+        self._conn.commit()
+        return int(cur.rowcount or 0)

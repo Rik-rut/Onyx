@@ -186,6 +186,7 @@ def test_spotify_playlist_maps_the_embed_shape():
     assert first.duration_ms == 181_000  # Spotify speaks milliseconds
     assert first.url == "https://open.spotify.com/track/TRK001"
     assert [t.order for t in playlist.tracks] == [1, 2]  # the export follows this order
+    assert playlist.track_count == 2, "a full read knows its length exactly"
 
 
 def test_spotify_walks_cursors_and_translates_an_api_url_to_the_embed_page():
@@ -210,6 +211,7 @@ def test_spotify_walks_cursors_and_translates_an_api_url_to_the_embed_page():
         requested = [str(call.request.url) for call in respx.calls]
     assert len(playlist.tracks) == 60 and playlist.complete is True
     assert requested == [f"{EMBED}/playlist/XYZ", f"{EMBED}/playlist/XYZ?offset=50"], requested
+    assert playlist.track_count == 60
 
 
 def test_spotify_a_full_tranche_with_no_cursor_is_reported_incomplete():
@@ -229,6 +231,7 @@ def test_spotify_a_full_tranche_with_no_cursor_is_reported_incomplete():
         )
     assert len(playlist.tracks) == 50
     assert playlist.complete is False
+    assert playlist.track_count == 0, "a partial read claims no count, not its tranche"
 
 
 def test_spotify_a_short_tranche_is_the_end_of_the_list():
@@ -376,6 +379,7 @@ def test_deezer_playlist_read_is_complete_once_the_cursor_ends():
     assert playlist.name == "My Playlist"
     assert playlist.cover == "https://cd.al/playlist.jpg", "the playlist's own cover"
     assert playlist.url == "https://www.deezer.com/playlist/7983699971"
+    assert playlist.track_count == 3
     assert [t.order for t in playlist.tracks] == [1, 2, 3]
     assert [t.cover for t in playlist.tracks] == [f"https://cd.al/{i}.jpg" for i in (1, 2, 3)]
     assert urls == [
@@ -400,6 +404,62 @@ def test_deezer_a_search_card_is_a_pointer_not_a_read():
     assert playlists == []
     assert cards[0].name == "The Album" and cards[0].kind is MusicKind.ALBUM
     assert cards[0].complete is False and cards[0].tracks == []
+    assert cards[0].track_count == 0, "a card that reports no count claims nothing"
+
+
+def test_a_deezer_card_carries_the_track_count_the_source_reports():
+    """The chart card states its size without anyone opening the list behind it."""
+    albums = {"data": [
+        {"id": 1153563571, "title": "The Album",
+         "link": "https://www.deezer.com/album/1153563571",
+         "cover_big": "https://cd.al/alb.jpg", "nb_tracks": 12},
+        {"id": 1153563572, "title": "Odd Card",
+         "link": "https://www.deezer.com/album/1153563572",
+         "cover_big": "https://cd.al/alb2.jpg", "nb_tracks": "junk"},
+    ], "next": ""}
+    with respx.mock:
+        respx.get(f"{API}/search/album").mock(return_value=httpx.Response(200, json=albums))
+        respx.get(f"{API}/search/playlist").mock(
+            return_value=httpx.Response(200, json={"data": [], "next": ""})
+        )
+        cards, _ = asyncio.run(
+            DeezerClient(cfg(), http=httpx.AsyncClient()).search_cards("the album", 8)
+        )
+    assert cards[0].track_count == 12
+    assert cards[1].track_count == 0, "junk counts as no count, never as a crash"
+
+
+def test_a_partial_deezer_read_claims_no_track_count():
+    """A read that hits its page cap without the cursor ending stays partial."""
+    identity = {"id": 7983699971, "title": "My Playlist", "cover_xl": "", "link": ""}
+    state = {"page": 0}
+
+    def endless_page(request):
+        # Every answer names a fresh cursor, so the reader keeps paging until
+        # it hits its cap: a long list that never reported its end.
+        state["page"] += 1
+        first = state["page"] * 100 + 1
+        return httpx.Response(
+            200,
+            json={
+                "data": [chart_row(first + i) for i in range(100)],
+                "next": (
+                    "https://api.deezer.com/playlist/7983699971/tracks"
+                    f"?index={first + 100}&limit=100"
+                ),
+            },
+        )
+
+    with respx.mock:
+        respx.get(f"{API}/playlist/7983699971").mock(
+            return_value=httpx.Response(200, json=identity)
+        )
+        respx.get(f"{API}/playlist/7983699971/tracks").mock(side_effect=endless_page)
+        playlist = asyncio.run(
+            DeezerClient(cfg(), http=httpx.AsyncClient()).read(MusicKind.PLAYLIST, "7983699971")
+        )
+    assert playlist.complete is False
+    assert playlist.track_count == 0, "a slice of the list is not its length"
 
 
 def test_deezer_an_error_payload_becomes_the_reason_the_source_failed():

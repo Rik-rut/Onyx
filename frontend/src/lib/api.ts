@@ -235,7 +235,8 @@ export interface MusicQueueRow {
    * controls can be honored on it.
    */
   key: string;
-  watch_id: number;
+  /** Null for an in-memory single-track job: it belongs to no collection. */
+  watch_id: number | null;
   watch_name: string;
   state: string;
   title: string;
@@ -246,11 +247,40 @@ export interface MusicQueueRow {
   destination: string;
   reason: string;
   media_type: 'music';
+  // Display fields for the grouped Queue view.  Optional so an older server's
+  // rows still type-check; the view falls back cleanly when they are absent.
+  cover?: string;
+  folder?: string;
+  kind?: string;
+  manual_only?: boolean;
+  updated_at?: number;
+  /** True for single-track jobs, which group under "Single tracks". */
+  single?: boolean;
+  source?: string;
+  source_id?: string;
+  duration_ms?: number;
+}
+
+export interface MusicQueueCollection {
+  /** One collection's exact counts, so a capped row list still shows true progress. */
+  watch_id: number;
+  name: string;
+  cover?: string;
+  /** The library folder under /library?kind=music this collection files into. */
+  folder?: string;
+  kind?: string;
+  manual_only?: boolean;
+  done: number;
+  failed: number;
+  in_flight: number;
+  total: number;
 }
 
 export interface MusicQueuePayload {
   /** The group's rows, capped; the two counts carry what exists overall. */
   tracks: MusicQueueRow[];
+  /** Per-collection summaries; optional for an older server's payload. */
+  collections?: MusicQueueCollection[];
   total: number;
   in_flight: number;
 }
@@ -449,6 +479,9 @@ export interface MusicTrackRow {
   url?: string;
   order?: number;
   media_type?: 'music';
+  /** The row's own album id, forwarded on downloads so the file keeps its
+   * catalogue identity alongside the cover. */
+  album_id?: string;
 }
 
 export interface MusicPlaylistRow {
@@ -460,6 +493,9 @@ export interface MusicPlaylistRow {
   kind: 'playlist' | 'album' | 'artist' | 'track';
   tracks: MusicTrackRow[];
   complete?: boolean;
+  /** The track count the source reports (a card's nb_tracks) or a full
+   * read's length; 0/absent means the source reported nothing. */
+  track_count?: number;
 }
 
 export interface MusicTrendingPayload {
@@ -567,6 +603,8 @@ export interface PlaylistWatchRow {
   url: string;
   name: string;
   cover?: string;
+  /** The library folder (relative to the music root) this collection files into. */
+  folder?: string;
   interval_minutes: number;
   enabled: number;
   last_checked_at?: number | null;
@@ -638,6 +676,13 @@ export interface ConfigValues {
   subtitles_forced_only: boolean;
   max_download_speed_kbps: number | null;
   max_upload_speed_kbps: number | null;
+  // The Music section of Settings.  Optional in the type so an older saved
+  // config (or a test literal) still type-checks; the server defaults them.
+  music_format?: string;
+  music_trash_days?: number;
+  music_write_m3u?: boolean;
+  /** A cookies file *path* for YouTube sign-in recovery - never a secret here. */
+  cookies_file?: string;
 }
 
 export type DownloadProfileResolution = 'any' | '2160p' | '1080p' | '720p';
@@ -861,6 +906,33 @@ export const api = {
     return (await request('GET', `${BASE}/queue/music`)) as MusicQueuePayload;
   },
 
+  async retryMusicQueue(body: {
+    watch_id?: number | null;
+    match_key?: string;
+    key?: string;
+  }): Promise<{ status: string; requeued?: number; watch_ids?: number[]; key?: string }> {
+    // A single-track job is retried by its in-memory `key`; watch rows by
+    // scope.  Either way the retry only ever adds work: no file is removed.
+    return (await request('POST', `${BASE}/queue/music/retry`, body)) as {
+      status: string;
+      requeued?: number;
+      watch_ids?: number[];
+      key?: string;
+    };
+  },
+
+  async clearMusicQueue(body?: {
+    watch_id?: number | null;
+  }): Promise<{ status: string; hidden: number; singles_forgotten: number }> {
+    // "Clear done": dismiss settled rows from the Queue view.  A view
+    // operation only - library files and watch memberships are untouched.
+    return (await request('POST', `${BASE}/queue/music/clear`, body ?? {})) as {
+      status: string;
+      hidden: number;
+      singles_forgotten: number;
+    };
+  },
+
   async queueAction(id: number | string, action: string): Promise<Record<string, unknown>> {
     // Normalize legacy underscore names to the actual FastAPI paths (/priority/up, /priority/down).
     const normalized =
@@ -1007,6 +1079,10 @@ export const api = {
     track_number?: number | null;
     source?: string;
     source_id?: string;
+    // The selected row's own catalogue identity: forwarded so a downloaded
+    // single keeps its embedded cover art and album link.
+    album_id?: string;
+    cover?: string;
   }): Promise<MusicTrackResult> {
     return (await request('POST', `${BASE}/music/track`, payload)) as MusicTrackResult;
   },
@@ -1014,8 +1090,14 @@ export const api = {
   // One-shot download of a pasted playlist's whole track list: no watch is
   // created, the batch runs at backfill pacing server-side, and the response
   // reports each track's outcome so a partial download is visible.
-  async musicPlaylistDownload(url: string): Promise<MusicPlaylistDownloadPayload> {
-    return (await request('POST', `${BASE}/music/playlist/download`, { url })) as MusicPlaylistDownloadPayload;
+  // `wait` keeps the inline per-track verdict: the endpoint itself starts the
+  // job in the background by default and only reports when asked to wait.
+  async musicPlaylistDownload(url: string, wait = true): Promise<MusicPlaylistDownloadPayload> {
+    return (await request(
+      'POST',
+      `${BASE}/music/playlist/download${wait ? '?wait=true' : ''}`,
+      { url },
+    )) as MusicPlaylistDownloadPayload;
   },
 
   async searchMusic(q: string, limit = 20): Promise<MusicSearchPayload> {
@@ -1044,9 +1126,11 @@ export const api = {
   },
 
   async checkPlaylist(id: number): Promise<PlaylistSweepPayload> {
+    // `wait=true` (the default) keeps the inline sweep report the watch cards
+    // show; the endpoint itself starts the sweep in the background by default.
     return (await request(
       'POST',
-      `${BASE}/playlists/${encodeURIComponent(String(id))}/check`,
+      `${BASE}/playlists/${encodeURIComponent(String(id))}/check?wait=true`,
     )) as PlaylistSweepPayload;
   },
 

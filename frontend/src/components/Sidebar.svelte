@@ -6,18 +6,27 @@
   import { isNavItemActive, navTestId, NAV_SECTIONS } from '../lib/nav';
   import type { NavItem } from '../lib/nav';
   import { formatSpeed } from '../lib/api';
-  import { queueCount, totalDownloadRate, totalUploadRate, wsConnected } from '../lib/stores/queue.svelte';
+  import {
+    musicInFlight,
+    queueCount,
+    totalDownloadRate,
+    totalUploadRate,
+    wsConnected,
+  } from '../lib/stores/queue.svelte';
   import { sidebarCollapsed, setSidebarCollapsed } from '../lib/stores/ui.svelte';
 
   const collapsed = $derived(sidebarCollapsed());
   const activePath = $derived(currentPath());
-  const activeCount = $derived(queueCount());
+  // The badge is everything still in motion: the daemon's working list plus
+  // the music fetches that are actively running. Settled music rows are not
+  // "in flight", so they never inflate the count.
+  const activeCount = $derived(queueCount() + musicInFlight());
   const downRate = $derived(totalDownloadRate());
   const upRate = $derived(totalUploadRate());
   const live = $derived(wsConnected());
 
-  // The count a rail entry wears: the daemon's working list. Downloaded
-  // music has no badge of its own; the Library view shows it.
+  // The count a rail entry wears: active torrents plus in-flight music.
+  // Downloaded music has no badge of its own; the Library view shows it.
   function badgeFor(item: NavItem): number {
     return item.badge === 'queue' ? activeCount : 0;
   }

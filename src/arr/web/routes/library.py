@@ -8,11 +8,11 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 from arr.db import DB
-from arr.importer.layout import audio_files, playlist_stem
+from arr.importer.layout import AUDIO_EXTS, audio_files, playlist_stem
 from arr.log import get_logger
 from arr.metadata.matching import pick_match
 from arr.metadata.posters import PosterResolver
@@ -521,6 +521,41 @@ async def music_library_cover(request: Request, path: str) -> Response:
     if not data:
         raise HTTPException(status_code=404, detail="No embedded cover art found.")
     return Response(content=data, media_type=mime or "image/jpeg")
+
+
+# The same audio MIME map the preview clip route serves, minus video: a
+# library stream is a file Onyx already owns, never a remote candidate.
+_STREAM_MEDIA = {
+    ".webm": "audio/webm",
+    ".m4a": "audio/mp4",
+    ".m4b": "audio/mp4",
+    ".opus": "audio/ogg",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".mka": "audio/x-matroska",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+}
+
+
+@router.get("/library/music/stream")
+async def music_library_stream(request: Request, path: str) -> FileResponse:
+    """Stream an owned audio file from the music root, with range support.
+
+    Playing a downloaded track stays local: the browser gets a plain file
+    response it can seek inside, so nothing contacts YouTube or runs yt-dlp
+    for a file Onyx already owns.  Only real audio files under the music root
+    are served - a traversal, a directory, or any non-audio file is a 404.
+    """
+    cfg = request.app.state.cfg
+    music_root = _music_root(cfg)
+    payload = _resolve_music_path(music_root, path)
+    if payload is None or not payload.is_file():
+        raise HTTPException(status_code=404, detail="No such music file.")
+    suffix = payload.suffix.lower()
+    if suffix not in AUDIO_EXTS:
+        raise HTTPException(status_code=404, detail="Not a playable audio file.")
+    return FileResponse(payload, media_type=_STREAM_MEDIA.get(suffix, "audio/mpeg"))
 
 
 @router.get("/library/music")

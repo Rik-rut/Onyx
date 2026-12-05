@@ -1,6 +1,8 @@
 <!-- One downloaded track in the folder-first Library's row table. Its cover is
      its own (embedded picture first, then the stored URL), and initials appear
-     only when this row has no art — never another song's picture. -->
+     only when this row has no art - never another song's picture. Every row
+     here is an owned file: Play streams it from the local music library
+     endpoint and there is no re-download button. -->
 <script lang="ts">
   import { api } from '../lib/api';
   import type { LibraryMusic, MusicDeletionPayload } from '../lib/api';
@@ -19,12 +21,14 @@
   const state = $state({
     brokenCover: false,
     deleting: false,
-    downloading: false,
-    preview: null as { url: string; reason: string } | null,
+    playing: false,
   });
 
   const hasCover = $derived(Boolean(song.cover) && !state.brokenCover);
   const duration = $derived(durationLabel(song.duration_ms ?? 0));
+  // An owned file plays from the music library root with range support; it
+  // never contacts YouTube or yt-dlp for a track already on disk.
+  const streamUrl = $derived(`/api/library/music/stream?path=${encodeURIComponent(song.path)}`);
 
   // An older tree payload has no added_at; the column stays honestly empty
   // rather than claiming a date the backend never supplied.
@@ -82,50 +86,8 @@
     }
   }
 
-  async function hear(): Promise<void> {
-    try {
-      const result = await api.musicPreview({
-        artist: song.artist,
-        title: song.title,
-        album: song.album,
-        duration_ms: song.duration_ms,
-        source: song.source,
-        source_id: song.source_id,
-      });
-      state.preview =
-        result.status === 'ready' && result.url
-          ? { url: result.url, reason: '' }
-          : { url: '', reason: result.reason || 'no preview came back for this track' };
-    } catch (failure) {
-      state.preview = { url: '', reason: describe(failure) };
-    }
-  }
-
-  async function download(): Promise<void> {
-    if (state.downloading) return;
-    state.downloading = true;
-    try {
-      const result = await api.musicTrack({
-        artist: song.artist,
-        title: song.title,
-        album: song.album,
-        duration_ms: song.duration_ms,
-        track_number: song.track_number || null,
-        source: song.source,
-        source_id: song.source_id,
-      });
-      pushToast({
-        message:
-          result.status === 'downloaded'
-            ? `${song.artist} - ${song.title} is in the music library`
-            : result.reason || 'no matching audio',
-        kind: result.status === 'downloaded' ? 'info' : 'error',
-      });
-    } catch (failure) {
-      pushToast({ message: describe(failure), kind: 'error' });
-    } finally {
-      state.downloading = false;
-    }
+  function togglePlay(): void {
+    state.playing = !state.playing;
   }
 </script>
 
@@ -182,18 +144,11 @@
       <button
         class="rounded-lg px-2 py-1 bg-onyx-raised hover:bg-onyx-border border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
         type="button"
-        data-testid="music-song-preview"
-        aria-label={`Hear ${song.title} before downloading`}
-        onclick={() => void hear()}
-      >Hear it</button>
-      <button
-        class="rounded-lg px-2 py-1 bg-indigo-600/20 hover:bg-indigo-600 border border-indigo-500/35 text-indigo-200 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
-        type="button"
-        data-testid="music-song-download"
-        aria-label={`Download ${song.title}`}
-        disabled={state.downloading}
-        onclick={() => void download()}
-      >{state.downloading ? 'Downloading…' : 'Download'}</button>
+        data-testid="music-song-play"
+        aria-label={`${state.playing ? 'Stop' : 'Play'} ${song.title}`}
+        aria-pressed={state.playing}
+        onclick={() => togglePlay()}
+      >{state.playing ? 'Stop' : 'Play'}</button>
       <button
         class="rounded-lg px-2 py-1 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
         type="button"
@@ -203,19 +158,15 @@
         onclick={() => void deleteSong()}
       >Delete</button>
     </div>
-    {#if state.preview?.url}
+    {#if state.playing}
       <audio
         class="w-full h-8 mt-1"
         controls
         preload="none"
-        src={state.preview.url}
+        src={streamUrl}
         data-testid="music-song-audio"
-        aria-label={`Preview of ${song.title}`}
+        aria-label={`${song.title} from the music library`}
       ></audio>
-    {:else if state.preview}
-      <p class="text-[11px] text-slate-500 mt-1" data-testid="music-song-preview-unavailable" role="status">
-        {state.preview.reason}
-      </p>
     {/if}
   </td>
 </tr>

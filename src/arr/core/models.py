@@ -232,6 +232,10 @@ class MusicPlaylist(BaseModel):
     kind: MusicKind = MusicKind.PLAYLIST
     tracks: list[MusicTrack] = Field(default_factory=list)
     complete: bool = True
+    # The track count the source itself reports (a card's ``nb_tracks``), or
+    # the length of a full read.  Stays 0 when neither exists, so a card never
+    # claims "0 tracks" it does not know: the view hides a zero count.
+    track_count: int = 0
 
 
 @runtime_checkable

@@ -1,6 +1,10 @@
-<!-- Transfer queue view (/queue): live header summary, magnet ingestion +
-     manual import controls, status filter pills (All / Active / Seeding / Paused),
-     real progress bars, priority/pause/resume controls, and confirmed delete. -->
+<!-- Transfer queue view (/queue): live header summary, an All / Torrents /
+     Music view switcher, magnet ingestion + manual import controls, torrent
+     status filter pills (All / Active / Seeding / Paused), real progress
+     bars, priority/pause/resume controls, and confirmed delete. Music jobs
+     group by collection with cover art, exact progress, music status
+     filters (All / Active / Acquired / Failed), retry, view-only clear, and
+     Open in Library links; daemon-only controls never appear on music. -->
 <script lang="ts">
   import { api, ApiError, formatBytes, formatEta, formatSpeed } from '../lib/api';
   import { navigate, pathFor } from '../lib/router.svelte';
@@ -13,6 +17,7 @@
     statusGroup,
     torrents,
     music,
+    musicCollections,
     musicInFlight,
     musicTotal,
     totalDownloadRate,
@@ -20,7 +25,7 @@
     wsConnected,
   } from '../lib/stores/queue.svelte';
   import { askConfirmation, pushToast } from '../lib/stores/ui.svelte';
-  import type { MusicQueueRow, QueueItem } from '../lib/api';
+  import type { MusicQueueCollection, MusicQueueRow, QueueItem } from '../lib/api';
 
   interface QueueRow extends QueueItem {
     seeds?: number | null;
@@ -64,6 +69,210 @@
     paused: rows.filter((row) => statusGroup(row) === 'paused').length,
   });
 
+  // Top-level view switcher: All keeps both sources on one page; Torrents
+  // and Music focus a single source each.
+  type ViewKey = 'all' | 'torrents' | 'music';
+  let viewMode = $state<ViewKey>('all');
+
+  const VIEW_TABS: Array<{ key: ViewKey; label: string }> = [
+    { key: 'all', label: 'All' },
+    { key: 'torrents', label: 'Torrents' },
+    { key: 'music', label: 'Music' },
+  ];
+
+  // The music group's own status pills: a track is never active, seeding
+  // nor paused in the daemon's sense, so it gets its own vocabulary.
+  type MusicFilterKey = 'all' | 'active' | 'acquired' | 'failed';
+  let musicFilter = $state<MusicFilterKey>('all');
+
+  const MUSIC_FILTERS: Array<{ key: MusicFilterKey; label: string }> = [
+    { key: 'all', label: 'All' },
+    { key: 'active', label: 'Active' },
+    { key: 'acquired', label: 'Acquired' },
+    { key: 'failed', label: 'Failed' },
+  ];
+
+  const hasMusicActivity = $derived(musicRows.length > 0 || musicTotal() > 0);
+
+  function musicStateGroup(state: string): 'active' | 'acquired' | 'failed' | 'skipped' {
+    if (state === 'completed' || state === 'imported') return 'acquired';
+    if (state === 'failed') return 'failed';
+    if (state === 'skipped') return 'skipped';
+    return 'active';
+  }
+
+  interface MusicGroup {
+    key: string;
+    watchId: number | null;
+    name: string;
+    cover: string;
+    folder: string;
+    manualOnly: boolean;
+    done: number;
+    failed: number;
+    inFlight: number;
+    total: number;
+    progress: number;
+    settled: number;
+    completed: boolean;
+    rows: MusicQueueRow[];
+  }
+
+  // Rows group by the collection they came from; the group's counts come
+  // from the server's exact per-collection summaries, so a capped row list
+  // still shows true progress. Single-track jobs (no watch id) group under
+  // "Single tracks", last.
+  const musicGroups = $derived.by((): MusicGroup[] => {
+    const byId = new Map<number, MusicQueueCollection>();
+    for (const entry of musicCollections()) byId.set(entry.watch_id, entry);
+    const groups: MusicGroup[] = [];
+    const index = new Map<string, MusicGroup>();
+    const ensure = (key: string, watchId: number | null, fallbackName: string): MusicGroup => {
+      const existing = index.get(key);
+      if (existing) return existing;
+      const created: MusicGroup = {
+        key,
+        watchId,
+        name: fallbackName,
+        cover: '',
+        folder: '',
+        manualOnly: false,
+        done: 0,
+        failed: 0,
+        inFlight: 0,
+        total: 0,
+        progress: 0,
+        settled: 0,
+        completed: false,
+        rows: [],
+      };
+      index.set(key, created);
+      groups.push(created);
+      return created;
+    };
+    for (const row of musicRows) {
+      const watchId = row.watch_id;
+      if (row.single === true || watchId === null) {
+        const group = ensure('singles', null, 'Single tracks');
+        group.rows.push(row);
+        if (!group.cover && row.cover) group.cover = row.cover;
+      } else {
+        const group = ensure(`watch:${watchId}`, watchId, row.watch_name || `Watch ${watchId}`);
+        group.rows.push(row);
+        const entry = byId.get(watchId);
+        if (entry) {
+          if (entry.name) group.name = entry.name;
+          group.cover = entry.cover ?? '';
+          group.folder = entry.folder ?? '';
+          group.manualOnly = entry.manual_only === true;
+        }
+      }
+    }
+    for (const group of groups) {
+      const entry = group.watchId === null ? undefined : byId.get(group.watchId);
+      if (entry) {
+        group.done = entry.done;
+        group.failed = entry.failed;
+        group.inFlight = entry.in_flight;
+        group.total = entry.total;
+      } else {
+        group.done = group.rows.filter((row) => musicStateGroup(row.state) === 'acquired').length;
+        group.failed = group.rows.filter((row) => musicStateGroup(row.state) === 'failed').length;
+        group.inFlight = group.rows.filter((row) => musicStateGroup(row.state) === 'active').length;
+        group.total = group.rows.length;
+      }
+      const skipped = group.rows.filter((row) => musicStateGroup(row.state) === 'skipped').length;
+      group.settled = group.done + group.failed + skipped;
+      group.progress = group.total > 0 ? Math.round((group.done / group.total) * 100) : 0;
+      group.completed = group.folder !== '' && group.total > 0 && group.done >= group.total;
+    }
+    // Stable sort: single-track jobs always sit after the collections.
+    groups.sort((a, b) => Number(a.key === 'singles') - Number(b.key === 'singles'));
+    return groups;
+  });
+
+  const musicFilterEmpty = $derived(
+    musicFilter !== 'all' &&
+      musicGroups.every((group) => !group.rows.some((row) => musicStateGroup(row.state) === musicFilter)),
+  );
+
+  const musicHasSettled = $derived(musicGroups.some((group) => group.settled > 0 || group.failed > 0));
+
+  function initialsOf(name: string): string {
+    return name
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((word) => word.charAt(0).toUpperCase())
+      .join('');
+  }
+
+  function musicLibraryHref(folder: string): string {
+    return pathFor('library', { kind: 'music', folder });
+  }
+
+  const musicBusy = $state({ retry: false, clear: false });
+
+  // A failed row retries by its own key: an in-memory single-track job by
+  // `key`, a watch row by `match_key`. Either way the retry only adds work.
+  async function retryMusicRow(row: MusicQueueRow): Promise<void> {
+    if (musicBusy.retry) return;
+    const single = row.single === true || row.watch_id === null;
+    musicBusy.retry = true;
+    try {
+      await api.retryMusicQueue(single ? { key: row.key } : { match_key: row.key });
+      pushToast({ message: `Retrying "${row.title}"`, kind: 'success' });
+      await refreshFromRest();
+    } catch (failure) {
+      pushToast({
+        message: `Retry failed: ${failure instanceof ApiError ? failure.detail : String(failure)}`,
+        kind: 'error',
+      });
+    } finally {
+      musicBusy.retry = false;
+    }
+  }
+
+  async function retryCollection(group: MusicGroup): Promise<void> {
+    if (musicBusy.retry || group.watchId === null) return;
+    musicBusy.retry = true;
+    try {
+      await api.retryMusicQueue({ watch_id: group.watchId });
+      pushToast({ message: `Requeuing failed tracks for "${group.name}"`, kind: 'success' });
+      await refreshFromRest();
+    } catch (failure) {
+      pushToast({
+        message: `Retry failed: ${failure instanceof ApiError ? failure.detail : String(failure)}`,
+        kind: 'error',
+      });
+    } finally {
+      musicBusy.retry = false;
+    }
+  }
+
+  // "Clear done" is a view operation: it hides settled rows from the Queue
+  // view only. Library files, .m3u exports and watch memberships are never
+  // touched, and the copy on the buttons says so.
+  async function clearMusicSettled(watchId?: number): Promise<void> {
+    if (musicBusy.clear) return;
+    musicBusy.clear = true;
+    try {
+      const res = await api.clearMusicQueue(watchId === undefined ? undefined : { watch_id: watchId });
+      pushToast({
+        message: `Cleared ${res.hidden} settled ${res.hidden === 1 ? 'row' : 'rows'} from the Queue view; no files were deleted`,
+        kind: 'info',
+      });
+      await refreshFromRest();
+    } catch (failure) {
+      pushToast({
+        message: `Could not clear the music queue: ${failure instanceof ApiError ? failure.detail : String(failure)}`,
+        kind: 'error',
+      });
+    } finally {
+      musicBusy.clear = false;
+    }
+  }
+
   const addedLabel = (createdAt: number | null | undefined): string => {
     if (createdAt === null || createdAt === undefined) return '—';
     const stamp = new Date(Number(createdAt) * 1000);
@@ -71,17 +280,18 @@
     return `${stamp.getUTCFullYear()}-${pad(stamp.getUTCMonth() + 1)}-${pad(stamp.getUTCDate())} ${pad(stamp.getUTCHours())}:${pad(stamp.getUTCMinutes())}`;
   };
 
-  // A track's own vocabulary. It is fetched rather than transferred, and
-  // refused rather than failed-while-seeding, so the labels say what the
-  // watch recorded instead of borrowing the daemon's status names.
+  // A track's own vocabulary. It is fetched rather than transferred, so the
+  // labels say what the watch recorded instead of borrowing the daemon's
+  // status names.
   function musicStateLabel(state: string): string {
     const labels: Record<string, string> = {
       queued: 'Queued',
+      added: 'Queued',
       retry_pending: 'Retrying',
       downloading: 'Fetching',
       completed: 'Acquired',
       imported: 'Acquired',
-      failed: 'Refused',
+      failed: 'Failed',
       skipped: 'Skipped',
     };
     return labels[state] ?? state;
@@ -306,6 +516,40 @@
     {/if}
   </header>
 
+  <!-- Top-level view switcher: All keeps both sources on one page, Torrents
+       and Music focus a single source each. -->
+  <div
+    class="flex flex-wrap items-center gap-2"
+    role="tablist"
+    aria-label="Queue sources"
+    data-testid="queue-view-tabs"
+  >
+    {#each VIEW_TABS as tab (tab.key)}
+      {@const active = viewMode === tab.key}
+      {@const tabCount =
+        tab.key === 'torrents'
+          ? rows.length
+          : tab.key === 'music'
+            ? musicTotal() || musicRows.length
+            : rows.length + (musicTotal() || musicRows.length)}
+      <button
+        class="rounded-full px-4 py-1.5 text-xs sm:text-sm font-semibold border transition-colors cursor-pointer {active
+          ? 'bg-indigo-600 text-white border-indigo-500 shadow-sm shadow-indigo-950/50'
+          : 'bg-onyx-surface text-slate-300 border-onyx-border hover:border-slate-500 hover:text-white'}"
+        type="button"
+        role="tab"
+        aria-selected={active}
+        data-testid="queue-view-tab"
+        data-view={tab.key}
+        data-active={active}
+        onclick={() => (viewMode = tab.key)}
+      >
+        {tab.label} <span class="font-mono text-[11px] opacity-75" data-testid="queue-view-tab-count">{tabCount}</span>
+      </button>
+    {/each}
+  </div>
+
+  {#if viewMode !== 'music'}
   <!-- Magnet Bar + Run Import -->
   <div
     class="rounded-2xl p-4 bg-onyx-surface border border-onyx-border/80 flex flex-col md:flex-row items-stretch md:items-center gap-3"
@@ -455,18 +699,25 @@
         </div>
       </div>
     {:else}
+      <!-- In All, music activity leads the page: with zero torrents but a
+           music queue alive, the empty-torrent placeholder would push the
+           music group below an apology. Every other case still explains
+           itself. -->
+      {#if !(viewMode === 'all' && rows.length === 0 && hasMusicActivity)}
       <div class="rounded-2xl py-16 px-6 bg-onyx-surface/70 border border-onyx-border text-center text-sm text-slate-400" data-testid="queue-empty">
         No torrents match this filter.
       </div>
+      {/if}
     {/each}
   </div>
+  {/if}
 
   <!-- Music gets its own labelled group rather than extra rows in the list
        above: a track has no infohash, no transfer rate and no daemon id, so
        pause, priority and removal cannot be honored on it. It still lives
        on this page because this is where a download is started, and where a
        person expects to see it finish. -->
-  {#if musicRows.length > 0 || musicTotal() > 0}
+  {#if viewMode !== 'torrents' && (musicRows.length > 0 || musicTotal() > 0 || musicCollections().length > 0)}
     <section
       class="flex flex-col gap-3 rounded-2xl p-4 bg-onyx-surface/40 border border-dashed border-onyx-border/70"
       data-testid="queue-music-group"
@@ -486,57 +737,233 @@
             {musicInFlight()} being fetched
           </span>
         {/if}
-        <button
-          class="ml-auto rounded-lg px-2.5 py-1 bg-onyx-raised hover:bg-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
-          type="button"
-          data-testid="queue-music-watches"
-          aria-label="Open the watched playlists these tracks came from"
-          title="The watches that fetched these tracks"
-          onclick={() => navigate(pathFor('playlists'))}
-        >
-          Watches
-        </button>
-      </div>
-      <div class="flex flex-col gap-2" data-testid="queue-music-list">
-        {#each musicRows as row (row.key)}
-          <div
-            class="flex items-center gap-3 rounded-xl border border-onyx-border/70 bg-onyx-surface/70 px-3 py-2"
-            data-testid="queue-music-row"
-            data-state={row.state}
-          >
-            <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="flex items-baseline gap-2">
-                <span class="truncate text-sm font-semibold text-white" data-testid="queue-music-name">
-                  {row.title}
-                </span>
-                <span class="truncate text-[11px] text-slate-400">
-                  {row.artist}{row.album ? ` · ${row.album}` : ''}{row.position > 0 ? ` · #${row.position}` : ''}
-                </span>
-              </div>
-              {#if row.destination}
-                <!-- The destination is the proof a finished track is really
-                     here, and the address a person would go look for it. -->
-                <span class="block truncate font-mono text-[10px] text-slate-500" data-testid="queue-music-destination">
-                  music/{row.destination}
-                </span>
-              {/if}
-              {#if row.reason}
-                <span class="block truncate text-[10px] text-rose-300" data-testid="queue-music-reason">{row.reason}</span>
-              {/if}
-            </div>
-            <span
-              class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide {musicStateTone(
-                row.state,
-              )}"
-              data-testid="queue-music-state"
+        <div class="ml-auto flex items-center gap-1.5">
+          {#if musicHasSettled}
+            <button
+              class="rounded-lg px-2.5 py-1 bg-onyx-raised hover:bg-onyx-border border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+              type="button"
+              data-testid="queue-music-clear-all"
+              title="Hides settled rows from the Queue view only. Library files and playlist memberships are untouched."
+              disabled={musicBusy.clear}
+              onclick={() => void clearMusicSettled()}
             >
-              {musicStateLabel(row.state)}
-            </span>
-          </div>
+              Clear done
+            </button>
+          {/if}
+          <button
+            class="rounded-lg px-2.5 py-1 bg-onyx-raised hover:bg-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
+            type="button"
+            data-testid="queue-music-watches"
+            aria-label="Open the watched playlists these tracks came from"
+            title="The watches that fetched these tracks"
+            onclick={() => navigate(pathFor('playlists'))}
+          >
+            Watches
+          </button>
+        </div>
+      </div>
+
+      <!-- Music status filter pills: the track's own state vocabulary,
+           never the daemon's active/seeding/paused buckets. -->
+      <div
+        class="flex flex-wrap items-center gap-2"
+        role="group"
+        aria-label="Filter music rows by status"
+        data-testid="queue-music-filters"
+      >
+        {#each MUSIC_FILTERS as filter (filter.key)}
+          {@const active = musicFilter === filter.key}
+          <button
+            class="rounded-full px-3.5 py-1.5 text-xs font-semibold border transition-colors cursor-pointer {active
+              ? 'bg-indigo-600 text-white border-indigo-500 shadow-sm shadow-indigo-950/50'
+              : 'bg-onyx-surface text-slate-300 border-onyx-border hover:border-slate-500 hover:text-white'}"
+            type="button"
+            data-testid="queue-music-filter-pill"
+            data-filter={filter.key}
+            data-active={active}
+            aria-pressed={active}
+            onclick={() => (musicFilter = filter.key)}
+          >{filter.label}</button>
         {/each}
       </div>
+      <div class="flex flex-col gap-3" data-testid="queue-music-collections">
+        {#each musicGroups as group (group.key)}
+          {@const shownRows =
+            musicFilter === 'all'
+              ? group.rows
+              : group.rows.filter((row) => musicStateGroup(row.state) === musicFilter)}
+          {#if shownRows.length > 0}
+            <div
+              class="rounded-2xl border border-onyx-border/70 bg-onyx-surface/70 p-3.5 space-y-3"
+              data-testid="queue-music-collection"
+              data-watch-id={group.watchId === null ? '' : String(group.watchId)}
+              data-singles={group.watchId === null}
+            >
+              <!-- Group header: cover art, name, the collection's exact
+                   completion progress, and the group's own actions. -->
+              <div class="flex flex-wrap items-center gap-3">
+                {#if group.cover}
+                  <img
+                    class="w-10 h-10 rounded-lg object-cover border border-onyx-border/60 shrink-0"
+                    src={group.cover}
+                    alt={`Cover for ${group.name}`}
+                    loading="lazy"
+                    data-testid="queue-music-collection-cover"
+                  />
+                {:else}
+                  <span
+                    class="w-10 h-10 rounded-lg shrink-0 flex items-center justify-center bg-gradient-to-br from-slate-800 via-onyx-surface to-indigo-950/70 border border-onyx-border/60 text-[11px] font-black tracking-wider text-slate-400"
+                    role="img"
+                    aria-label={`No artwork for ${group.name}`}
+                    data-testid="queue-music-collection-cover-fallback"
+                  >
+                    {initialsOf(group.name) || '?'}
+                  </span>
+                {/if}
+                <div class="min-w-0 flex-1 space-y-1.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="truncate text-sm font-bold text-white" data-testid="queue-music-collection-name">
+                      {group.name}
+                    </span>
+                    {#if group.manualOnly}
+                      <span
+                        class="rounded-full border border-onyx-border px-1.5 py-px text-[9px] font-semibold uppercase tracking-wide text-slate-400"
+                        data-testid="queue-music-manual"
+                        title="A manual one-shot download, grouped like any watch"
+                      >
+                        Manual
+                      </span>
+                    {/if}
+                    <span class="text-[11px] font-mono text-slate-400" data-testid="queue-music-collection-progress-label">
+                      {group.done}/{group.total} acquired{group.failed > 0 ? ` · ${group.failed} failed` : ''}{group.inFlight > 0
+                        ? ` · ${group.inFlight} fetching`
+                        : ''}
+                    </span>
+                  </div>
+                  <div
+                    class="h-1.5 rounded-full bg-onyx-obsidian overflow-hidden border border-onyx-border/60"
+                    data-testid="queue-music-progress"
+                  >
+                    <div
+                      class="block h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-[width] duration-300"
+                      style={`width: ${group.progress}%`}
+                      data-testid="queue-music-progress-fill"
+                      data-progress={group.progress}
+                      data-done={group.done}
+                      data-total={group.total}
+                    ></div>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {#if group.failed > 0 && group.watchId !== null}
+                    <button
+                      class="rounded-lg px-2.5 py-1 bg-amber-500/15 hover:bg-amber-600 border border-amber-500/35 text-amber-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      type="button"
+                      data-testid="queue-music-retry-failed"
+                      disabled={musicBusy.retry}
+                      onclick={() => void retryCollection(group)}
+                    >
+                      Retry failed
+                    </button>
+                  {/if}
+                  {#if group.settled > 0 && group.watchId !== null}
+                    <button
+                      class="rounded-lg px-2.5 py-1 bg-onyx-raised hover:bg-onyx-border border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      type="button"
+                      data-testid="queue-music-clear-done"
+                      title="Hides settled rows from the Queue view only. Library files and playlist memberships are untouched."
+                      disabled={musicBusy.clear}
+                      onclick={() => void clearMusicSettled(group.watchId ?? undefined)}
+                    >
+                      Clear done
+                    </button>
+                  {/if}
+                  {#if group.completed}
+                    <a
+                      class="rounded-lg px-2.5 py-1 bg-indigo-500/15 hover:bg-indigo-600 border border-indigo-500/35 text-indigo-300 hover:text-white text-[11px] font-semibold transition-colors"
+                      href={musicLibraryHref(group.folder)}
+                      data-testid="queue-music-open-library"
+                    >
+                      Open in Library
+                    </a>
+                  {/if}
+                </div>
+              </div>
+              <div class="flex flex-col gap-2" data-testid="queue-music-rows">
+                {#each shownRows as row (row.key)}
+                  <div
+                    class="flex items-center gap-3 rounded-xl border border-onyx-border/70 bg-onyx-surface/70 px-3 py-2"
+                    data-testid="queue-music-row"
+                    data-state={row.state}
+                  >
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <div class="flex items-baseline gap-2">
+                        <span class="truncate text-sm font-semibold text-white" data-testid="queue-music-name">
+                          {row.title}
+                        </span>
+                        <span class="truncate text-[11px] text-slate-400">
+                          {row.artist}{row.album ? ` · ${row.album}` : ''}{row.position > 0 ? ` · #${row.position}` : ''}
+                        </span>
+                      </div>
+                      {#if row.destination}
+                        <!-- The destination is the proof a finished track is really
+                             here, and the address a person would go look for it. -->
+                        <span class="block truncate font-mono text-[10px] text-slate-500" data-testid="queue-music-destination">
+                          music/{row.destination}
+                        </span>
+                      {/if}
+                      {#if row.reason}
+                        <span class="block truncate text-[10px] text-rose-300" data-testid="queue-music-reason">{row.reason}</span>
+                      {/if}
+                    </div>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      {#if musicStateGroup(row.state) === 'failed'}
+                        <button
+                          class="rounded-lg px-2.5 py-1 bg-amber-500/15 hover:bg-amber-600 border border-amber-500/35 text-amber-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                          type="button"
+                          data-testid="queue-music-retry"
+                          disabled={musicBusy.retry}
+                          onclick={() => void retryMusicRow(row)}
+                        >
+                          Retry
+                        </button>
+                      {/if}
+                      {#if musicStateGroup(row.state) === 'acquired' && row.folder}
+                        <a
+                          class="rounded-lg px-2.5 py-1 bg-indigo-500/15 hover:bg-indigo-600 border border-indigo-500/35 text-indigo-300 hover:text-white text-[11px] font-semibold transition-colors"
+                          href={musicLibraryHref(row.folder)}
+                          data-testid="queue-music-open-library"
+                        >
+                          Open in Library
+                        </a>
+                      {/if}
+                      <span
+                        class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide {musicStateTone(
+                          row.state,
+                        )}"
+                        data-testid="queue-music-state"
+                      >
+                        {musicStateLabel(row.state)}
+                      </span>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        {/each}
+        {#if musicFilterEmpty}
+          <div
+            class="rounded-2xl py-10 px-6 bg-onyx-surface/70 border border-onyx-border text-center text-sm text-slate-400"
+            data-testid="queue-music-empty"
+          >
+            No music rows match this filter.
+          </div>
+        {/if}
+      </div>
       <p class="text-[11px] text-slate-500" data-testid="queue-music-note">
-        Fetched without Transmission: pause, priority and removal belong to the torrents above.
+        Fetched without Transmission: pause, priority and removal belong to the torrents above. Clear done
+        only hides settled rows from this view; it never deletes library files or playlist memberships.
       </p>
     </section>
   {/if}

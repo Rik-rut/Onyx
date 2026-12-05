@@ -127,6 +127,40 @@ test('footer shows live transfer rates without a refresh', async () => {
   expect(rendered.container.querySelector('[data-testid="connection-dot"]')?.getAttribute('data-connected')).toBe('false');
 });
 
+test('the Queue badge sums active torrents with in-flight music', async () => {
+  // The badge counts everything still in motion: the daemon's working list
+  // plus the music fetches that are actively running. Settled music rows
+  // (acquired, failed, skipped) never inflate it.
+  acceptMessage(JSON.stringify({
+    timestamp: 1_700_000_000,
+    torrents: [
+      { rate_download: 250, rate_upload: 0 },
+      { rate_download: 0, rate_upload: 40 },
+      { rate_download: 10, rate_upload: 0 },
+    ],
+    music: [{ key: '1:T1' }, { key: '1:T2' }],
+    music_in_flight: 2,
+  }));
+  const rendered = render(AppShell);
+  await shellReady();
+  const badge = rendered.container.querySelector('[data-testid="queue-count"]');
+  expect(badge.textContent.trim()).toBe('5');
+  expect(badge.getAttribute('aria-label')).toBe('Queue: 5');
+  // With nothing in flight the badge is the plain torrent count again.
+  acceptMessage(JSON.stringify({
+    timestamp: 1_700_000_001,
+    torrents: [
+      { rate_download: 250, rate_upload: 0 },
+      { rate_download: 0, rate_upload: 40 },
+      { rate_download: 10, rate_upload: 0 },
+    ],
+    music: [],
+    music_in_flight: 0,
+  }));
+  await null;
+  expect(rendered.container.querySelector('[data-testid="queue-count"]').textContent.trim()).toBe('3');
+});
+
 test('a dead backend raises the stale-data banner and grows the backoff', async () => {
   globalThis.fetch = authenticatedFetch(() => ({
     ok: false,

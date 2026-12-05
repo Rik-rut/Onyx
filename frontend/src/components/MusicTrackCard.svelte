@@ -24,6 +24,8 @@
   });
 
   const hasCover = $derived(Boolean(track.cover) && !state.broken);
+  // Zero duration means the source reported none: no empty badge over the art.
+  const duration = $derived(durationLabel(track.duration_ms));
   const searchIds = $derived(testIdPrefix === 'search');
   const coverId = $derived(searchIds ? 'search-cover' : 'track-cover');
   const fallbackId = $derived(searchIds ? 'search-cover-fallback' : 'track-cover-fallback');
@@ -65,6 +67,10 @@
         track_number: track.track_number ?? null,
         source: track.source,
         source_id: track.source_id,
+        // The row's own catalogue identity: forwarded so the downloaded file
+        // keeps its embedded cover art and album link.
+        cover: track.cover,
+        album_id: track.album_id,
       });
       if (result.status === 'downloaded') {
         pushToast({ message: `${track.artist} - ${track.title} is in the music library`, kind: 'info' });
@@ -128,12 +134,14 @@
         <span class="text-2xl font-black tracking-wider text-slate-500/80">{initialsOf(track.title)}</span>
       </div>
     {/if}
-    <span
-      class="absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-mono text-slate-200"
-      data-testid="track-duration"
-    >
-      {durationLabel(track.duration_ms)}
-    </span>
+    {#if duration}
+      <span
+        class="absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-mono text-slate-200"
+        data-testid="track-duration"
+      >
+        {duration}
+      </span>
+    {/if}
   </div>
 
   <div class="space-y-0.5">

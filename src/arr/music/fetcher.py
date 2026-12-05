@@ -118,6 +118,21 @@ def _format_needs_ffmpeg(cfg: Config) -> bool:
     return (cfg.get("music_format") or "best").strip().lower() == "320"
 
 
+async def _fire(callback: Callable[..., Any] | None, *args: Any) -> None:
+    """Call an optional per-track progress callback, awaiting it if needed.
+
+    The ``on_start`` / ``on_finish`` observers a caller supplies are allowed to
+    be plain functions (a quick database update) or coroutines; both are
+    honored, and a ``None`` callback is a no-op, so a batch never has to know
+    whether anyone is watching.
+    """
+    if callback is None:
+        return
+    produced = callback(*args)
+    if inspect.isawaitable(produced):
+        await produced
+
+
 @dataclass
 class Fetcher:
     """Turn wanted tracks into files, with the audio source kept injectable.
@@ -381,6 +396,8 @@ class Fetcher:
         library_root: Path,
         backfill: bool = False,
         folder: str | None = None,
+        on_start: Callable[[int, MusicTrack], Any] | None = None,
+        on_finish: Callable[[int, MusicTrack, Fetched], Any] | None = None,
     ) -> list[Fetched]:
         """Fetch a batch at one of two paces, and never let one track stop another.
 
@@ -390,6 +407,12 @@ class Fetcher:
         ``music_backfill_concurrency`` in flight.  Later sweeps found two new
         tracks, not two hundred, so they use the ordinary ``music_delay_seconds``
         one at a time.  ``folder`` is where the collection files its tracks.
+
+        ``on_start(index, track)`` and ``on_finish(index, track, result)`` are
+        optional observers fired as each track begins and settles, so a live
+        view can stream ``queued`` -> ``downloading`` -> ``completed``/``failed``
+        without waiting for the whole batch.  They never affect the returned
+        results: a batch is the same outcome whether or not anyone is watching.
         """
         if not tracks:
             return []
@@ -407,6 +430,10 @@ class Fetcher:
             if index:
                 await sleep(index * pace)
             async with gate:
+                # The track is starting its download now: tell the observer
+                # before the audio source is touched, so a live view shows the
+                # transition the moment it happens rather than at the end.
+                await _fire(on_start, index, track)
                 # In-flight is counted so pacing tests can see the cap is real
                 # rather than implied by a delay that happens to be long.
                 self.in_flight += 1
@@ -422,6 +449,11 @@ class Fetcher:
                     results[index] = Fetched(reason=f"{type(exc).__name__}: {exc}")
                 finally:
                     self.in_flight -= 1
+            # The outcome is known: report it outside the gate, so an observer's
+            # bookkeeping never holds a concurrency slot from the next track.
+            outcome = results[index]
+            if outcome is not None:
+                await _fire(on_finish, index, track, outcome)
 
         await asyncio.gather(*(one(i, t) for i, t in enumerate(tracks)))
         return [r if r is not None else Fetched(reason="not attempted") for r in results]

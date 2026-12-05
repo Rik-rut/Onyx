@@ -692,7 +692,7 @@ test('a loose root song is deleted path-only without a watch_id', async () => {
   globalThis.fetch = realFetch;
 });
 
-test('row actions reuse the existing preview and download calls', async () => {
+test('owned rows play from the local stream endpoint with no download button', async () => {
   resetMusicFixtures();
   navigate('/library?kind=music&folder=Late%20Night');
   calls = [];
@@ -701,14 +701,76 @@ test('row actions reuse the existing preview and download calls', async () => {
   await settle(() => songRows(rendered.container).length === 2, 24);
   const container = rendered.container;
 
-  songRows(container)[0].querySelector('[data-testid="music-song-preview"]').click();
-  await settle(() => calls.some((path) => path.startsWith('/api/music/preview')), 24);
-  await settle(() => container.querySelector('[data-testid="music-song-audio"]') !== null, 24);
-  songRows(container)[0].querySelector('[data-testid="music-song-download"]').click();
-  await settle(() => calls.includes('/api/music/track'), 24);
-  expect(calls.some((path) => path.startsWith('/api/music/preview'))).toBe(true);
-  expect(calls).toContain('/api/music/track');
-  expect(route()?.params?.folder).toBe('Late Night');
+  // An owned file is already on disk: no re-download button and no YouTube
+  // preview action to fetch one.
+  expect(container.querySelector('[data-testid="music-song-preview"]')).toBeNull();
+  expect(container.querySelector('[data-testid="music-song-download"]')).toBeNull();
+
+  const play = songRows(container)[0].querySelector('[data-testid="music-song-play"]');
+  play.click();
+  flushSync();
+  const audio = container.querySelector('[data-testid="music-song-audio"]') as HTMLAudioElement | null;
+  expect(audio).toBeTruthy();
+  expect(audio?.getAttribute('src')).toBe(
+    `/api/library/music/stream?path=${encodeURIComponent('Late Night/01 - Woken.m4a')}`,
+  );
+  expect(play?.getAttribute('aria-pressed')).toBe('true');
+  // Playing a local file never contacts the music preview or download path.
+  expect(calls.some((path) => path.startsWith('/api/music/'))).toBe(false);
+
+  play.click();
+  flushSync();
+  expect(container.querySelector('[data-testid="music-song-audio"]')).toBeNull();
+  expect(play?.getAttribute('aria-pressed')).toBe('false');
+
+  globalThis.fetch = realFetch;
+});
+
+test('the Music pill syncs ?kind=music into the address and All clears it', async () => {
+  resetMusicFixtures();
+  navigate('/library');
+  calls = [];
+  const rendered = render(LibraryPage);
+  await settle(() => isCached() && libraryCount() === 4, 24);
+  await flush();
+  const container = rendered.container;
+
+  // The Music filter writes its state into the address, so a reload or
+  // Back/Forward keeps the view instead of dropping back to All.
+  pill(container, 'Music').click();
+  flushSync();
+  expect(route()?.view).toBe('library');
+  expect(route()?.params?.kind).toBe('music');
+
+  pill(container, 'All').click();
+  flushSync();
+  expect(route()?.view).toBe('library');
+  expect(route()?.params?.kind).toBeUndefined();
+
+  globalThis.fetch = realFetch;
+});
+
+test('downloaded songs stay out of the All poster grid', async () => {
+  resetMusicFixtures();
+  // The library payload carries the track row; All must still show only
+  // movies and shows, with music behind the Music filter's folder view.
+  musicRows = [{ ...collectedSong }];
+  navigate('/library');
+  calls = [];
+  const rendered = render(LibraryPage);
+  await settle(() => isCached() && libraryCount() === 4, 24);
+  await flush();
+  const container = rendered.container;
+
+  expect(container.querySelectorAll('[data-testid="library-row"][data-kind="music"]')).toHaveLength(0);
+  expect(rowTitles(container)).not.toContain('Woken');
+  expect(rowTitles(container)).toContain('Heat');
+
+  // The same track is still reachable through the Music filter.
+  pill(container, 'Music').click();
+  flushSync();
+  await settle(() => musicFolders(container).length === 1, 24);
+  expect(musicFolders(container)[0].getAttribute('data-name')).toBe('Late Night');
 
   globalThis.fetch = realFetch;
 });

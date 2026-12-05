@@ -16,9 +16,9 @@ export interface NavItem {
   shortLabel: string;
   path: string;
   icon: NavIconKey;
-  /** The live count this entry carries: the daemon's list. Downloaded music
-   * is reached from the Library view, not its own rail entry.
-   */
+  /** The live count this entry carries: active torrents plus in-flight
+  * music fetches. Downloaded music is reached from the Library view.
+  */
   badge?: 'queue';
 }
 
@@ -44,7 +44,7 @@ export const NAV_SECTIONS: Array<{
     items: [
       { label: 'Library', shortLabel: 'Library', path: '/library', icon: 'library' },
       { label: 'Monitored', shortLabel: 'Tracked', path: '/monitored', icon: 'monitored' },
-      { label: 'Queue', shortLabel: 'Queue', path: '/queue', icon: 'queue' },
+      { label: 'Queue', shortLabel: 'Queue', path: '/queue', icon: 'queue', badge: 'queue' },
     ],
   },
   {

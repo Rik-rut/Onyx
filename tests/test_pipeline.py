@@ -8,8 +8,8 @@ import asyncio
 from arr import pipeline
 from arr.config.settings import DEFAULTS, Config
 from arr.core.models import Episode, MediaType, Release, Season, Series
-from arr.metadata.tvmaze import TvmazeError
 from arr.db import DB
+from arr.metadata.tvmaze import TvmazeError
 
 
 def make_cfg(tmp_path, **over):

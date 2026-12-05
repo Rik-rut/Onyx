@@ -9,7 +9,6 @@
     isCached,
     isSyncing,
     libraryCount,
-    music,
     musicCount,
     movies,
     refresh,
@@ -18,7 +17,7 @@
     shows,
     storageInfo,
   } from '../lib/stores/library.svelte';
-  import type { LibraryMovie, LibraryMusic, LibraryShow, MediaItem } from '../lib/api';
+import type { LibraryMovie, LibraryShow, MediaItem } from '../lib/api';
   import MusicLibraryTree from './MusicLibraryTree.svelte';
 
   type FilterKey = 'all' | 'movies' | 'tv' | 'music' | 'seeding';
@@ -91,46 +90,6 @@
     };
   }
 
-  function musicRow(item: LibraryMusic): LibraryRow {
-    /* A track is listed with what a person scans for: who performed it,
-     * which album it sat on, and the position it held in the list it came
-     * from.  A one-shot download has no watch behind it, so the position and
-     * playlist lines appear only when the layout the folder names them carries
-     * them — never as a guess.  The artwork is the watch's own, and the card
-     * points at the watch page, because that is where a track's actions live:
-     * a track has no seeding, no tracking and no daemon to remove.
-     */
-    const detail = [item.artist, item.album];
-    if (item.watch_name) {
-      detail.push(item.track_number ? `#${item.track_number} in ${item.watch_name}` : item.watch_name);
-    } else if (item.track_number) {
-      detail.push(`#${item.track_number}`);
-    }
-    detail.push(formatBytes(item.size_mb * 1_000_000));
-    return {
-      key: `music:${item.watch_id}:${item.path || item.source_id || item.title}`,
-      kind: 'music',
-      name: item.watch_name || item.name,
-      title: item.title,
-      artist: item.artist,
-      album: item.album,
-      year: null,
-      imdb_id: null,
-      tmdb_id: null,
-      seeded: false,
-      tracked: false,
-      missingCount: 0,
-      sizeMb: item.size_mb,
-      detail: detail.filter(Boolean).join(' · '),
-      badge: null,
-      poster: item.cover || item.poster || '',
-      // A track a watch filed points at the watch page, where its actions
-      // live.  A one-shot download has no such page, so its card is plain
-      // rather than a dead link.
-      link: item.watch_name ? pathFor('playlists', {}) : null,
-    };
-  }
-
   const FILTERS: Array<{ key: FilterKey; label: string }> = [
     { key: 'all', label: 'All' },
     { key: 'movies', label: 'Movies' },
@@ -175,10 +134,11 @@
     }
   });
 
+  // The poster grid is movies and TV shows only: individual songs live behind
+  // the Music filter's folder-first view, never flooding the All grid.
   const allRows = $derived([
     ...movies().map(movieRow),
     ...shows().map(showRow),
-    ...music().map(musicRow),
   ]);
   const searchQuery = $derived(route()?.params?.q ?? '');
 
@@ -192,8 +152,21 @@
     const kind = collectionKind;
     if (kind === appliedKind) return;
     appliedKind = kind;
-    pageState.filter = kind === 'music' ? 'music' : 'all';
+    if (kind === 'music') pageState.filter = 'music';
+    else if (pageState.filter === 'music') pageState.filter = 'all';
   });
+
+  // A pill click writes the route too: the Music filter's `?kind=music`
+  // survives reload and Back/Forward, and leaving Music clears it. The active
+  // q stays in the address so the filter box is not silently emptied.
+  function selectFilter(key: FilterKey): void {
+    pageState.filter = key;
+    const params: Record<string, string> = {};
+    const q = route()?.params?.q ?? '';
+    if (q) params.q = q;
+    if (key === 'music') params.kind = 'music';
+    navigate(pathFor('library', params));
+  }
 
   function matchesFilter(row: LibraryRow): boolean {
     if (pageState.filter === 'movies') return row.kind === 'movie';
@@ -484,7 +457,7 @@
             data-testid="library-filter-pill"
             data-filter={filterItem.key}
             data-active={active}
-            onclick={() => (pageState.filter = filterItem.key)}
+            onclick={() => selectFilter(filterItem.key)}
           >{filterItem.label}</button>
         {/each}
       </nav>

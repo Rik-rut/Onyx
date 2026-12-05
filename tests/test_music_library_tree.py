@@ -163,6 +163,47 @@ def test_cover_endpoint_rejects_a_path_outside_music_root(
     assert good.exists()
 
 
+def test_stream_endpoint_serves_an_owned_audio_file(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """Playback of a downloaded track is a local file response, seekable."""
+    payload = write_loose(test_cfg, "Aurora/Singles/03 - Woken.m4a")
+    resp = client.get(
+        "/api/library/music/stream", params={"path": "Aurora/Singles/03 - Woken.m4a"}
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("audio/mp4")
+    assert resp.headers.get("accept-ranges") == "bytes"
+    assert resp.content == payload.read_bytes()
+
+    partial = client.get(
+        "/api/library/music/stream",
+        params={"path": "Aurora/Singles/03 - Woken.m4a"},
+        headers={"Range": "bytes=0-9"},
+    )
+    assert partial.status_code == 206
+    assert partial.content == b"z" * 10
+
+
+def test_stream_endpoint_refuses_traversals_and_non_audio(
+    client: TestClient, test_cfg: Config
+) -> None:
+    """Only real audio files under the music root are ever streamed."""
+    root = Path(str(test_cfg.get("library_root")))
+    root.mkdir(parents=True, exist_ok=True)
+    victim = root / "secret.txt"
+    victim.write_bytes(b"not a record")
+
+    outside = client.get("/api/library/music/stream", params={"path": "../secret.txt"})
+    assert outside.status_code == 404
+    absolute = client.get("/api/library/music/stream", params={"path": str(victim)})
+    assert absolute.status_code == 404
+
+    write_loose(test_cfg, "notes.txt")
+    wrong = client.get("/api/library/music/stream", params={"path": "notes.txt"})
+    assert wrong.status_code == 404, "a file that is not audio is not streamed"
+
+
 def test_root_tree_groups_playlists_and_loose_songs(
     client: TestClient, test_cfg: Config
 ) -> None:

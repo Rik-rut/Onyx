@@ -857,3 +857,105 @@ def test_lyrics_requests_are_serialized_across_a_batch(tmp_path: Path):
     )
     assert all(r.ok for r in results), results
     assert lyrics.peak == 1, "one LRCLIB request at a time, even at backfill concurrency"
+
+
+# ---------------------------------------------------------------------------
+# polish-music-queue-and-playlists 1.2: per-track progress callbacks
+#
+# ``fetch_batch`` may be handed ``on_start`` / ``on_finish`` observers so a live
+# view can stream a track's state as it runs.  They must fire for every track â€”
+# including one that fails â€” and never change the batch's outcome.
+
+
+def test_fetch_batch_announces_each_track_as_it_starts_and_settles(tmp_path: Path):
+    starts: list[tuple[int, str]] = []
+    finishes: list[tuple[int, str, bool]] = []
+
+    def on_start(index: int, track: MusicTrack) -> None:
+        starts.append((index, track.title))
+
+    def on_finish(index: int, track: MusicTrack, result) -> None:
+        finishes.append((index, track.title, result.ok))
+
+    fetcher = Fetcher(
+        cfg(),
+        candidates=found(candidate(1, 180_000)),
+        download=download_arrived,
+    )
+    results = asyncio.run(
+        fetcher.fetch_batch(
+            [wanted(1), wanted(2)],
+            staging=tmp_path / "s",
+            library_root=tmp_path / "l",
+            on_start=on_start,
+            on_finish=on_finish,
+        )
+    )
+    assert len(results) == 2 and all(r.ok for r in results)
+    # Every track announced its start and settled with a result, in batch order.
+    assert sorted(starts) == [(0, "Track 1"), (1, "Track 2")]
+    assert sorted(finishes) == [(0, "Track 1", True), (1, "Track 2", True)]
+
+
+def test_a_track_that_cannot_be_matched_still_reports_its_failure(tmp_path: Path):
+    seen: list[tuple[int, bool, str]] = []
+
+    def on_finish(index: int, track: MusicTrack, result) -> None:
+        seen.append((index, result.ok, result.reason))
+
+    fetcher = Fetcher(
+        cfg(),
+        # A 30s candidate cannot stand in for a 180s track: no match, no download.
+        candidates=found(candidate(1, 30_000)),
+        download=download_arrived,
+    )
+    results = asyncio.run(
+        fetcher.fetch_batch(
+            [wanted(1)],
+            staging=tmp_path / "s",
+            library_root=tmp_path / "l",
+            on_finish=on_finish,
+        )
+    )
+    assert results[0].ok is False
+    assert seen and seen[0][0] == 0 and seen[0][1] is False
+    assert "no audio within" in seen[0][2]
+
+
+def test_callbacks_are_optional_and_async_observers_are_awaited(tmp_path: Path):
+    order: list[str] = []
+
+    async def on_start(index: int, track: MusicTrack) -> None:
+        order.append(f"start:{track.title}")
+
+    async def on_finish(index: int, track: MusicTrack, result) -> None:
+        order.append(f"finish:{track.title}:{result.ok}")
+
+    fetcher = Fetcher(
+        cfg(),
+        candidates=found(candidate(1, 180_000)),
+        download=download_arrived,
+    )
+    results = asyncio.run(
+        fetcher.fetch_batch(
+            [wanted(1)],
+            staging=tmp_path / "s",
+            library_root=tmp_path / "l",
+            on_start=on_start,
+            on_finish=on_finish,
+        )
+    )
+    assert results[0].ok is True
+    # An async observer is awaited, so the batch never races ahead of it.
+    assert order == ["start:Track 1", "finish:Track 1:True"]
+    # With no callbacks at all the batch is unchanged.
+    plain = asyncio.run(
+        Fetcher(
+            cfg(),
+            candidates=found(candidate(1, 180_000)),
+            download=download_arrived,
+        ).fetch_batch(
+            [wanted(1)], staging=tmp_path / "s2", library_root=tmp_path / "l2"
+        )
+    )
+    assert plain[0].ok is True

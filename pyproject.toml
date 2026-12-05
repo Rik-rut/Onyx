@@ -54,6 +54,12 @@ extend-exclude = ["logs", ".venv", "/arr"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "W"]
 
+[tool.ruff.lint.per-file-ignores]
+# settings.py embeds the user-facing TOML template: TOML 1.0 inline tables
+# must stay on a single line and tests pin their substrings, so E501 is
+# waived for this file.
+"src/arr/config/settings.py" = ["E501"]
+
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"

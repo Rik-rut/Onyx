@@ -138,48 +138,59 @@ class StubFetcher:
         self.seen: list[str] = []
         self.paces: list[bool] = []
 
-    async def fetch_batch(self, tracks, *, staging, library_root, backfill=False, folder=None):
+    async def fetch_batch(
+        self,
+        tracks,
+        *,
+        staging,
+        library_root,
+        backfill=False,
+        folder=None,
+        on_start=None,
+        on_finish=None,
+    ):
         from arr.importer.layout import playlist_track_dest, track_dest
 
         self.seen.extend(t.title for t in tracks)
         self.paces.append(backfill)
         out = []
-        for track in tracks:
+        for index, track in enumerate(tracks):
+            if on_start is not None:
+                on_start(index, track)
             if track.title in self.fail:
-                out.append(
-                    Fetched(
-                        reason=(
-                            f"no audio within 3s of the expected 180s for "
-                            f"{track.artist} - {track.title}"
-                        ),
-                        source_id=track.source_id,
-                        duration_ms=track.duration_ms,
-                    )
-                )
-                continue
-            if folder:
-                dest = playlist_track_dest(
-                    library_root, folder, track.artist, track.title, ".mp3"
+                result = Fetched(
+                    reason=(
+                        f"no audio within 3s of the expected 180s for "
+                        f"{track.artist} - {track.title}"
+                    ),
+                    source_id=track.source_id,
+                    duration_ms=track.duration_ms,
                 )
             else:
-                dest = track_dest(
-                    library_root,
-                    track.artist,
-                    track.album,
-                    track.track_number,
-                    track.title,
-                    ".mp3",
-                )
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(b"audio")
-            out.append(
-                Fetched(
+                if folder:
+                    dest = playlist_track_dest(
+                        library_root, folder, track.artist, track.title, ".mp3"
+                    )
+                else:
+                    dest = track_dest(
+                        library_root,
+                        track.artist,
+                        track.album,
+                        track.track_number,
+                        track.title,
+                        ".mp3",
+                    )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"audio")
+                result = Fetched(
                     ok=True,
                     path=dest,
                     source_id=self.source_id or track.source_id,
                     duration_ms=track.duration_ms,
                 )
-            )
+            out.append(result)
+            if on_finish is not None:
+                on_finish(index, track, result)
         return out
 
 
@@ -892,3 +903,162 @@ def test_a_file_outside_the_music_root_is_never_moved_to_trash(tmp_path: Path):
     assert service._to_trash(outside) == outside
     assert outside.is_file() and sidecar.is_file()
     assert not trash_root(tmp_path).exists() or not any(trash_root(tmp_path).rglob("*"))
+
+
+# ---------------------------------------------------------------------------
+# polish-music-queue-and-playlists 1.1: the queue-view state helpers
+#
+# These move only the recorded state of a membership row: a dismissed row, a
+# stranded row, or a failed row back to the queue.  None of them may touch a
+# file, an ``.m3u``, or remove a membership.
+
+
+def test_the_queue_hidden_column_is_added_by_the_migration(tmp_path: Path):
+    db = DB(tmp_path / "arr.db")
+    columns = {
+        row["name"] for row in db._conn.execute("PRAGMA table_info(music_watch_tracks)")
+    }
+    assert "queue_hidden" in columns, "the additive queue-view column is migrated in"
+
+
+def _watch(db: DB, ref: str) -> int:
+    watch_id, _created = db.add_music_watch(
+        link_key=f"k{ref}", source="deezer", kind="playlist", ref=ref, url="u", name=f"N{ref}"
+    )
+    return watch_id
+
+
+def test_settled_tracks_hide_without_losing_membership_and_requeue_brings_them_back(
+    tmp_path: Path,
+):
+    db = DB(tmp_path / "arr.db")
+    watch_id = _watch(db, "1")
+    db.add_music_watch_track(
+        watch_id, match_key="done", title="Done", state="completed", path="a/b.mp3"
+    )
+    db.add_music_watch_track(
+        watch_id, match_key="bad", title="Bad", state="failed", reason="no audio"
+    )
+    db.add_music_watch_track(watch_id, match_key="work", title="Work", state="queued")
+
+    # "Clear done" hides the settled rows only; the in-flight row stays visible.
+    assert db.hide_settled_music_queue_tracks(watch_id) == 2
+    assert db.music_watch_track(watch_id, "done")["queue_hidden"] == 1
+    assert db.music_watch_track(watch_id, "bad")["queue_hidden"] == 1
+    assert db.music_watch_track(watch_id, "work")["queue_hidden"] == 0
+    # Hiding never removes membership, a path, or a tombstone.
+    assert db.music_watch_track(watch_id, "done")["path"] == "a/b.mp3"
+    assert len(db.music_watch_tracks(watch_id)) == 3
+
+    # A retry returns the failed track to the queue and un-hides it.
+    assert db.requeue_failed_music_tracks(watch_id) == 1
+    bad = db.music_watch_track(watch_id, "bad")
+    assert bad["state"] == "queued" and bad["reason"] == "" and bad["queue_hidden"] == 0
+
+
+def test_reset_stale_in_flight_tracks_fails_only_stranded_rows(tmp_path: Path):
+    db = DB(tmp_path / "arr.db")
+    watch_id = _watch(db, "2")
+    db.add_music_watch_track(watch_id, match_key="a", title="A", state="downloading")
+    db.add_music_watch_track(
+        watch_id, match_key="b", title="B", state="completed", path="x.mp3"
+    )
+    db.add_music_watch_track(watch_id, match_key="c", title="C", state="failed", reason="old")
+
+    assert db.reset_stale_in_flight_music_tracks() == 1
+    assert db.music_watch_track(watch_id, "a")["state"] == "failed"
+    assert db.music_watch_track(watch_id, "a")["reason"] == "Interrupted by server restart"
+    # Completed and already-failed rows are left exactly as they were.
+    assert db.music_watch_track(watch_id, "b")["state"] == "completed"
+    assert db.music_watch_track(watch_id, "c")["reason"] == "old"
+
+
+def test_requeue_can_target_a_single_track_or_every_failure(tmp_path: Path):
+    db = DB(tmp_path / "arr.db")
+    watch_id = _watch(db, "3")
+    db.add_music_watch_track(watch_id, match_key="one", title="One", state="failed", reason="r1")
+    db.add_music_watch_track(watch_id, match_key="two", title="Two", state="failed", reason="r2")
+
+    # A named track is requeued on its own.
+    assert db.requeue_failed_music_tracks(watch_id, match_key="one") == 1
+    assert db.music_watch_track(watch_id, "one")["state"] == "queued"
+    assert db.music_watch_track(watch_id, "two")["state"] == "failed"
+    # A bulk requeue catches the rest.
+    assert db.requeue_failed_music_tracks(watch_id) == 1
+    assert db.music_watch_track(watch_id, "two")["state"] == "queued"
+
+
+# ---------------------------------------------------------------------------
+# polish-music-queue-and-playlists 1.2: live per-track state during a sweep
+#
+# ``_sync`` must persist every track it is about to fetch as QUEUED before the
+# first download lands, then move each track DOWNLOADING -> COMPLETED/FAILED as
+# its fetch runs, so ``/ws/queue`` can stream progress without waiting for the
+# whole batch.
+
+
+def test_a_sweep_queues_every_track_up_front_then_settles_each_live(tmp_path: Path):
+    from arr.importer.layout import playlist_track_dest
+
+    db = DB(tmp_path / "arr.db")
+    queued_at_start: list[str] = []
+    downloading_seen: set[str] = set()
+
+    class PeekingFetcher:
+        """Observes the rows _sync persisted, then drives the live callbacks."""
+
+        async def fetch_batch(
+            self,
+            tracks,
+            *,
+            staging,
+            library_root,
+            backfill=False,
+            folder=None,
+            on_start=None,
+            on_finish=None,
+        ):
+            # Before any download: every track _sync is about to fetch is
+            # already recorded as queued.
+            for watch in db.list_music_watches():
+                for row in db.music_watch_tracks(int(watch["id"])):
+                    queued_at_start.append(str(row["state"]))
+            out = []
+            for index, track in enumerate(tracks):
+                if on_start is not None:
+                    on_start(index, track)
+                # The start callback moved this track to downloading live.
+                for watch in db.list_music_watches():
+                    for row in db.music_watch_tracks(int(watch["id"])):
+                        if str(row["state"]) == "downloading":
+                            downloading_seen.add(str(row["match_key"]))
+                dest = playlist_track_dest(
+                    library_root, folder or "x", track.artist, track.title, ".mp3"
+                )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"audio")
+                result = Fetched(
+                    ok=True,
+                    path=dest,
+                    source_id=track.source_id,
+                    duration_ms=track.duration_ms,
+                )
+                out.append(result)
+                if on_finish is not None:
+                    on_finish(index, track, result)
+            return out
+
+    sources = FakeSources([mt(1), mt(2)])
+    service = WatchService(cfg(tmp_path), db, sources=sources, fetcher=PeekingFetcher())
+    asyncio.run(service.add(PLAYLIST_URL))
+
+    # Up front: both tracks were queued before the first download began.
+    assert queued_at_start and set(queued_at_start) == {"queued"}
+    # Live: each track passed through downloading as its fetch ran.
+    assert downloading_seen == {
+        match_key("Artist One", "Track 1"),
+        match_key("Artist One", "Track 2"),
+    }
+    # Settled: the sweep ended with both tracks completed.
+    states = {str(row["state"]) for row in db.music_watch_tracks(1)}
+    assert states == {"completed"}

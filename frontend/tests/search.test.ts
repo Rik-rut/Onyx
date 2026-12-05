@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
-import { render } from '@testing-library/svelte';
+import { fireEvent, render } from '@testing-library/svelte';
+import { clearToasts, toasts } from '../src/lib/stores/ui.svelte';
 import SearchPage from '../src/components/SearchPage.svelte';
 import { route, setLocation } from '../src/lib/router.svelte';
 import {
@@ -46,7 +47,8 @@ const musicPayload = {
       album: 'Singles',
       track_number: 1,
       duration_ms: 210_000,
-      cover: '',
+      cover: 'https://cd.al/dune.jpg',
+      album_id: 'ALB1',
       order: 1,
       media_type: 'music',
     },
@@ -93,11 +95,36 @@ const libraryPayload = {
 let tvDown = false;
 let musicDown = false;
 
+// The music tab's action endpoints, exercised by the download/watch tests.
+let trackBodies: Array<Record<string, unknown>> = [];
+let trackResult: Record<string, unknown> = { status: 'downloaded', path: 'music/x.m4a' };
+let downloadBodies: Array<Record<string, unknown>> = [];
+let albumDownloadResult: Record<string, unknown> = {
+  status: 'done', playlist: { name: 'Dune Soundtrack' }, downloaded: 2, failed: 0, results: [],
+};
+let holdAlbumDownload = false;
+let releaseAlbumDownload: ((body: unknown) => void) | null = null;
+let playlistPosts: Array<Record<string, unknown>> = [];
+let playlistPostConflict = false;
+let musicResponseOverride: Record<string, unknown> | null = null;
+
 function serve(calls: string[]): void {
-  globalThis.fetch = (path: string) => {
+  trackBodies = [];
+  trackResult = { status: 'downloaded', path: 'music/x.m4a' };
+  downloadBodies = [];
+  albumDownloadResult = {
+    status: 'done', playlist: { name: 'Dune Soundtrack' }, downloaded: 2, failed: 0, results: [],
+  };
+  holdAlbumDownload = false;
+  releaseAlbumDownload = null;
+  playlistPosts = [];
+  playlistPostConflict = false;
+  musicResponseOverride = null;
+  globalThis.fetch = (path: string, options?: { method?: string; body?: string }) => {
     const parts = path.split('?');
     const bare = parts[0];
     const queryPart = parts.length > 1 ? parts[1] : '';
+    const method = String(options?.method ?? 'GET').toUpperCase();
     calls.push(path);
     const respond = (body: unknown) => ({
       ok: true,
@@ -124,8 +151,44 @@ function serve(calls: string[]): void {
     if (bare === '/api/search/movies') return respond(queryPart.includes('zzzz') ? [] : movieResults);
     if (bare === '/api/search/tv') return respond(queryPart.includes('zzzz') ? [] : tvResults);
     if (bare === '/api/search/music') {
+      if (musicResponseOverride) return respond(musicResponseOverride);
       const empty = { mode: 'search', tracks: [], albums: [], playlists: [], errors: {} };
       return respond(queryPart.includes('zzzz') ? empty : musicPayload);
+    }
+    if (bare === '/api/music/track') {
+      trackBodies.push(JSON.parse(String(options?.body ?? '{}')) as Record<string, unknown>);
+      return respond(trackResult);
+    }
+    if (bare === '/api/music/playlist/download') {
+      downloadBodies.push(JSON.parse(String(options?.body ?? '{}')) as Record<string, unknown>);
+      if (holdAlbumDownload) {
+        return new Promise((resolve) => {
+          releaseAlbumDownload = (body: unknown) => resolve(respond(body));
+        }) as never;
+      }
+      return respond(albumDownloadResult);
+    }
+    if (bare === '/api/playlists') {
+      if (method === 'POST') {
+        playlistPosts.push(JSON.parse(String(options?.body ?? '{}')) as Record<string, unknown>);
+        if (playlistPostConflict) {
+          return {
+            ok: false,
+            status: 409,
+            statusText: 'Conflict',
+            text: async () => JSON.stringify({ detail: 'already watched: Dune Soundtrack' }),
+          };
+        }
+        return respond({
+          status: 'watching',
+          watch: {
+            id: 3, source: 'deezer', kind: 'playlist', ref: 'P9', url: 'https://www.deezer.com/playlist/P9',
+            name: 'Watched List', interval_minutes: 60, enabled: 1, last_checked_at: null,
+            track_count: 2, done: 0, failed: 0, pending: 2, playlist_file: '',
+          },
+        });
+      }
+      return respond([]);
     }
     if (bare === '/api/library') return respond(libraryPayload);
     throw new Error(`unmocked ${bare}`);
@@ -136,6 +199,18 @@ const searchCalls = (calls: string[]) => calls.filter((path) => path.startsWith(
 
 // Svelte schedules re-runs in microtasks; awaiting lets them settle.
 const flush = async () => await null;
+const settle = async (done: () => boolean, tries = 60): Promise<void> => {
+  for (let attempt = 0; attempt < tries; attempt += 1) {
+    if (done()) return;
+    await flush();
+  }
+};
+const settleText = async (container: HTMLElement, selector: string, expected: string): Promise<void> => {
+  await settle(() => {
+    const node = container.querySelector(selector);
+    return Boolean(node) && (node?.textContent ?? '').includes(expected);
+  });
+};
 
 test('parallel sources fill tabs, badges, and availability pills', async () => {
   const calls: string[] = [];
@@ -148,9 +223,11 @@ test('parallel sources fill tabs, badges, and availability pills', async () => {
   expect(route()?.view).toBe('search');
   expect(route()?.params.q).toBe('dune');
   // All three sources issued before any response resolved: parallel, one each.
+  // The store's parallel trio, then the Music tab's own raw-payload read.
   expect(searchCalls(calls)).toEqual([
     '/api/search/movies?q=dune',
     '/api/search/tv?q=dune',
+    '/api/search/music?q=dune&limit=20',
     '/api/search/music?q=dune&limit=20',
   ]);
   await lastAttempt();
@@ -223,6 +300,7 @@ test('a dead tv indexer degrades to a retry panel; retry re-requests only tv', a
     '/api/search/movies?q=heat',
     '/api/search/tv?q=heat',
     '/api/search/music?q=heat&limit=20',
+    '/api/search/music?q=heat&limit=20',
   ]);
   await lastAttempt();
   await flush();
@@ -286,6 +364,7 @@ test('a query nothing matches renders the No results panel', async () => {
     '/api/search/movies?q=zzzz',
     '/api/search/tv?q=zzzz',
     '/api/search/music?q=zzzz&limit=20',
+    '/api/search/music?q=zzzz&limit=20',
   ]);
   await lastAttempt();
   await flush();
@@ -315,6 +394,7 @@ test('a dead music source retries alone while movies and tv stay visible', async
     '/api/search/movies?q=opera',
     '/api/search/tv?q=opera',
     '/api/search/music?q=opera&limit=20',
+    '/api/search/music?q=opera&limit=20',
   ]);
   await lastAttempt();
   await flush();
@@ -333,12 +413,21 @@ test('a dead music source retries alone while movies and tv stay visible', async
   musicDown = false;
   const beforeRetry = calls.length;
   rendered.container.querySelector('[data-testid="retry-music"]').click();
-  expect(searchCalls(calls.slice(beforeRetry))).toEqual(['/api/search/music?q=opera&limit=20']);
+  // The retry re-requests the store's music source and then re-reads the
+  // tab's own raw payload, so a recovered source fills both at once. The
+  // second read starts only after the store attempt resolves, so wait for
+  // both calls to land before asserting.
+  await settle(() => searchCalls(calls.slice(beforeRetry)).length >= 2);
+  expect(searchCalls(calls.slice(beforeRetry))).toEqual([
+    '/api/search/music?q=opera&limit=20',
+    '/api/search/music?q=opera&limit=20',
+  ]);
   await lastAttempt();
   await flush();
   expect(errors().music).toBeNull();
   expect(music()).toHaveLength(1);
   expect(rendered.container.querySelector('[data-testid="rows-music"]')).toBeTruthy();
+  await settleText(rendered.container, '[data-testid="music-title"]', 'Dune');
   globalThis.fetch = realFetch;
 });
 
@@ -452,6 +541,7 @@ test('a TV-only title stays out of Movies and in TV Shows', async () => {
     '/api/search/movies?q=naruto',
     '/api/search/tv?q=naruto',
     '/api/search/music?q=naruto&limit=20',
+    '/api/search/music?q=naruto&limit=20',
   ]);
   expect(movies()).toEqual([]);
   expect(tv().map((row) => row.title)).toEqual(['Naruto']);
@@ -471,48 +561,168 @@ test('a TV-only title stays out of Movies and in TV Shows', async () => {
   globalThis.fetch = realFetch;
 });
 
-test('a music download posts the row\'s own identity, not just its title', async () => {
-  // The bug this proves fixed: the row named a recording the source already
-  // knew (source_id), and the download asked for the title alone, so the
-  // backend re-guessed and fetched a different file than the row showed.
+test('a music download posts the row\'s own identity, cover and album_id, with a toast', async () => {
+  // The row names a recording the source already knew (source_id) and carries
+  // its own cover and album_id, so the downloaded file keeps its artwork.
   tvDown = false;
   musicDown = false;
-  let trackBody: string | null = null;
-  globalThis.fetch = (path: string, options?: { body?: string }) => {
+  const calls: string[] = [];
+  serve(calls);
+  clearToasts();
+  setLocation('/search', 'q=dune');
+  const rendered = render(SearchPage);
+  await lastAttempt();
+  await settle(() => rendered.container.querySelector('[data-testid="music-download"]') !== null);
+
+  const button = rendered.container.querySelector('[data-testid="music-download"]') as HTMLButtonElement;
+  fireEvent.click(button);
+  await settle(() => trackBodies.length > 0);
+  expect(trackBodies).toHaveLength(1);
+  expect(trackBodies[0]).toMatchObject({
+    source_id: 'TRK1',
+    album: 'Singles',
+    track_number: 1,
+    title: 'Dune',
+    source: 'deezer',
+    cover: 'https://cd.al/dune.jpg',
+    album_id: 'ALB1',
+  });
+  await settle(() => toasts().length > 0);
+  expect(toasts().at(-1)?.kind).toBe('info');
+  expect(toasts().at(-1)?.message).toContain('Duney Soh');
+  globalThis.fetch = realFetch;
+});
+
+test('a failed music download reports the refusal as an error toast', async () => {
+  tvDown = false;
+  musicDown = false;
+  const calls: string[] = [];
+  serve(calls);
+  trackResult = { status: 'failed', reason: 'no audio within 3s of the expected 3:30' };
+  clearToasts();
+  setLocation('/search', 'q=dune');
+  const rendered = render(SearchPage);
+  await settle(() => rendered.container.querySelector('[data-testid="music-download"]') !== null);
+  fireEvent.click(rendered.container.querySelector('[data-testid="music-download"]'));
+  await settle(() => toasts().length > 0);
+  expect(toasts().at(-1)?.kind).toBe('error');
+  expect(toasts().at(-1)?.message).toContain('no audio within 3s');
+  globalThis.fetch = realFetch;
+});
+
+test('Get album on an album row downloads it with a busy state and toast', async () => {
+  tvDown = false;
+  musicDown = false;
+  const calls: string[] = [];
+  serve(calls);
+  // An album rides in the same payload: the tab offers the batch download.
+  musicResponseOverride = {
+    ...musicPayload,
+    tracks: [],
+    albums: [
+      {
+        source: 'deezer', playlist_id: 'A1', name: 'Dune Soundtrack', kind: 'album',
+        url: 'https://www.deezer.com/album/A1', cover: '', tracks: [], complete: true, track_count: 2,
+      },
+    ],
+  };
+  holdAlbumDownload = true;
+  clearToasts();
+  setLocation('/search', 'q=soundtrack');
+  const rendered = render(SearchPage);
+  await settle(() => rendered.container.querySelector('[data-testid="music-download"]') !== null);
+
+  const button = rendered.container.querySelector('[data-testid="music-download"]') as HTMLButtonElement;
+  expect(button.textContent?.trim()).toBe('Get album');
+  fireEvent.click(button);
+  await settle(() => rendered.container.querySelector('[data-testid="music-download"]')?.textContent?.includes('Getting...') === true);
+  expect((rendered.container.querySelector('[data-testid="music-download"]') as HTMLButtonElement).disabled).toBe(true);
+
+  releaseAlbumDownload?.(albumDownloadResult);
+  await settle(() => toasts().length > 0);
+  expect(toasts().at(-1)?.kind).toBe('info');
+  expect(toasts().at(-1)?.message).toContain('All 2 tracks of Dune Soundtrack');
+  await settle(() => downloadBodies.length > 0);
+  expect(downloadBodies[0]).toEqual({ url: 'https://www.deezer.com/album/A1' });
+  globalThis.fetch = realFetch;
+});
+
+test('Watch on a playlist row creates a watch; a conflict surfaces as a toast', async () => {
+  tvDown = false;
+  musicDown = false;
+  const calls: string[] = [];
+  serve(calls);
+  musicResponseOverride = {
+    ...musicPayload,
+    tracks: [],
+    playlists: [
+      {
+        source: 'deezer', playlist_id: 'P9', name: 'Desert Waves', kind: 'playlist',
+        url: 'https://www.deezer.com/playlist/P9', cover: '', tracks: [], complete: true, track_count: 2,
+      },
+    ],
+  };
+  clearToasts();
+  setLocation('/search', 'q=waves');
+  const rendered = render(SearchPage);
+  await settle(() => rendered.container.querySelector('[data-testid="music-download"]') !== null);
+
+  const button = rendered.container.querySelector('[data-testid="music-download"]') as HTMLButtonElement;
+  expect(button.textContent?.trim()).toBe('Watch');
+  fireEvent.click(button);
+  await settle(() => playlistPosts.length > 0);
+  expect(playlistPosts[0]).toMatchObject({ url: 'https://www.deezer.com/playlist/P9' });
+  await settle(() => toasts().length > 0);
+  expect(toasts().at(-1)?.kind).toBe('info');
+  expect(toasts().at(-1)?.message).toContain('Watching');
+
+  // A second watch of the same link is a conflict, not a crash: the 409's
+  // detail becomes the toast.
+  playlistPostConflict = true;
+  clearToasts();
+  fireEvent.click(rendered.container.querySelector('[data-testid="music-download"]'));
+  await settle(() => toasts().length > 0);
+  expect(toasts().at(-1)?.kind).toBe('error');
+  expect(toasts().at(-1)?.message).toContain('already watched');
+  globalThis.fetch = realFetch;
+});
+
+test('identically titled search tracks render without duplicate-key errors', async () => {
+  tvDown = false;
+  musicDown = false;
+  const calls: string[] = [];
+  globalThis.fetch = (path: string) => {
     const parts = path.split('?');
     const bare = parts[0];
+    calls.push(path);
     const respond = (body: unknown) => ({
       ok: true,
       status: 200,
       statusText: 'OK',
       text: async () => JSON.stringify(body),
     });
-    if (bare === '/api/search/movies') return respond(movieResults);
-    if (bare === '/api/search/tv') return respond(tvResults);
-    if (bare === '/api/search/music') return respond(musicPayload);
-    if (bare === '/api/library') return respond(libraryPayload);
-    if (bare === '/api/music/track') {
-      trackBody = options?.body ?? null;
-      return respond({ status: 'downloaded', path: 'Duney Soh/Singles/01 - Dune.m4a', source_id: 'TRK1' });
+    if (bare === '/api/search/movies') return respond([]);
+    if (bare === '/api/search/tv') return respond([]);
+    if (bare === '/api/search/music') {
+      return respond({
+        ...musicPayload,
+        // Same source_id and title, different source: the old key scheme
+        // collided here and could crash the whole list.
+        tracks: [
+          musicPayload.tracks[0],
+          { ...musicPayload.tracks[0], source: 'spotify', source_id: 'TRK1', artist: 'Other Dune' },
+        ],
+      });
     }
+    if (bare === '/api/library') return respond(libraryPayload);
     throw new Error(`unmocked ${bare}`);
   };
-  setLocation('/search', 'q=dune');
+  setLocation('/search', 'q=twin');
   const rendered = render(SearchPage);
-  await lastAttempt();
-  await flush();
-  expect(music()).toHaveLength(1);
-
-  rendered.container.querySelector('[data-testid="music-download"]').click();
-  for (let attempt = 0; attempt < 12 && trackBody === null; attempt += 1) {
-    await flush();
-  }
-  expect(trackBody).not.toBeNull();
-  const payload = JSON.parse(trackBody as string);
-  expect(payload.source_id).toBe('TRK1');
-  expect(payload.album).toBe('Singles');
-  expect(payload.track_number).toBe(1);
-  expect(payload.title).toBe('Dune');
-  expect(payload.source).toBe('deezer');
+  await settle(() => rendered.container.querySelectorAll('[data-testid="music-title"]').length === 2);
+  const titles = Array.from(rendered.container.querySelectorAll('[data-testid="music-title"]')).map(
+    (node) => node.textContent?.trim(),
+  );
+  expect(titles).toEqual(['Dune', 'Dune']);
   globalThis.fetch = realFetch;
 });

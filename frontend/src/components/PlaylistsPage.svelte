@@ -5,6 +5,7 @@
 <script lang="ts">
   import { navigate } from '../lib/router.svelte';
   import { askConfirmation, pushToast } from '../lib/stores/ui.svelte';
+  import type { PlaylistWatchRow } from '../lib/api';
   import {
     actionError,
     add as addLink,
@@ -36,6 +37,8 @@
     percent: number;
     checked: string;
     file: string;
+    /** The library folder this collection files into; empty hides the link. */
+    folder: string;
     toggleClick: (event: MouseEvent) => void;
     checkClick: (event: MouseEvent) => void;
     forgetClick: (event: MouseEvent) => void;
@@ -46,6 +49,9 @@
     interval: 60,
     brokenCovers: {} as Record<number, boolean>,
   });
+  // One busy flag per watch: check, toggle and forget each disable the card's
+  // actions and spin an indicator while their request is in flight.
+  const busy = $state<Record<number, boolean>>({});
 
   $effect(() => {
     void refreshIfStale(15_000);
@@ -88,6 +94,18 @@
     return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
   }
 
+  // The library link for a collection's folder. `folder` rides on the watch
+  // row when the backend reports it; an absent or empty folder hides the link.
+  function libraryPathOf(source: PlaylistWatchRow): string {
+    const folder = source.folder ?? '';
+    return folder === '' ? '' : `/library?kind=music&folder=${encodeURIComponent(folder)}`;
+  }
+
+  function openInLibrary(path: string, event: MouseEvent): void {
+    event.preventDefault();
+    navigate(path);
+  }
+
   async function addWatch(): Promise<void> {
     const link = box.link.trim();
     if (link === '') return;
@@ -101,29 +119,39 @@
   }
 
   async function switchWatch(row: CardRow): Promise<void> {
+    if (busy[row.id]) return;
+    busy[row.id] = true;
     const updated = await toggle(row.id);
-    if (updated === null) return;
-    pushToast({
-      message: `${row.name} ${updated.enabled ? 'is checking again' : 'is frozen: no checks, no pruning'}`,
-      kind: 'info',
-    });
+    busy[row.id] = false;
+    if (updated !== null) {
+      pushToast({
+        message: `${row.name} ${updated.enabled ? 'is checking again' : 'is frozen: no checks, no pruning'}`,
+        kind: 'info',
+      });
+    }
   }
 
   async function check(row: CardRow): Promise<void> {
+    if (busy[row.id] || !row.enabled) return;
+    busy[row.id] = true;
     const sweep = await checkNow(row.id);
-    if (sweep === null) return;
-    const parts = [
-      sweep.downloaded.length > 0 ? `${sweep.downloaded.length} new` : null,
-      sweep.pruned.length > 0 ? `${sweep.pruned.length} retired` : null,
-      sweep.failed.length > 0 ? `${sweep.failed.length} failed` : null,
-    ].filter(Boolean);
-    pushToast({
-      message: `${row.name}: ${parts.length > 0 ? parts.join(', ') : 'nothing new'}`,
-      kind: sweep.error ? 'error' : 'info',
-    });
+    busy[row.id] = false;
+    if (sweep !== null) {
+      const parts = [
+        sweep.downloaded.length > 0 ? `${sweep.downloaded.length} new` : null,
+        sweep.pruned.length > 0 ? `${sweep.pruned.length} retired` : null,
+        sweep.failed.length > 0 ? `${sweep.failed.length} failed` : null,
+      ].filter(Boolean);
+      pushToast({
+        message: `${row.name}: ${parts.length > 0 ? parts.join(', ') : 'nothing new'}`,
+        kind: sweep.error ? 'error' : 'info',
+      });
+    }
   }
 
   async function forget(row: CardRow): Promise<void> {
+    if (busy[row.id]) return;
+    busy[row.id] = true;
     const approved = await askConfirmation({
       id: `forget-${row.id}`,
       title: 'Forget this playlist',
@@ -131,8 +159,12 @@
       kind: 'danger',
       confirmLabel: 'Forget it',
     });
-    if (!approved) return;
+    if (!approved) {
+      busy[row.id] = false;
+      return;
+    }
     const name = await remove(row.id);
+    busy[row.id] = false;
     if (name !== null) pushToast({ message: `Stopped watching ${name}`, kind: 'info' });
   }
 
@@ -154,6 +186,7 @@
         percent: percentOf(Number(source.done) || 0, Number(source.track_count) || 0),
         checked: checkedLabel(source.last_checked_at),
         file: source.playlist_file,
+        folder: libraryPathOf(source),
         toggleClick: () => undefined,
         checkClick: () => undefined,
         forgetClick: () => undefined,
@@ -279,7 +312,7 @@
         Retry now
       </button>
     </div>
-  {:else if !isLoaded() && !isLoading()}
+  {:else if isLoading() && !isLoaded()}
     <div class="grid grid-cols-2 sm:grid-cols-3 gap-4" data-testid="playlists-loading" aria-live="polite">
       <span class="sr-only">Loading playlist watches…</span>
       {#each [0, 1, 2] as _}
@@ -319,6 +352,7 @@
           data-testid="watch-card"
           data-watch-id={row.id}
           data-enabled={row.enabled}
+          data-busy={Boolean(busy[row.id])}
         >
           <div class="relative h-32 w-full bg-onyx-raised overflow-hidden">
             {#if showCover}
@@ -403,6 +437,25 @@
                   Tracking
                 </span>
               {/if}
+              {#if busy[row.id]}
+                <span
+                  class="w-3.5 h-3.5 rounded-full border-2 border-indigo-300 border-t-transparent animate-spin"
+                  data-testid="watch-busy"
+                  role="status"
+                  aria-label={`${row.name} is busy`}
+                ></span>
+              {/if}
+              {#if row.folder}
+                <a
+                  class="rounded-lg px-2 py-1 bg-onyx-raised hover:bg-onyx-border border border-onyx-border text-slate-300 hover:text-white text-[11px] font-semibold transition-colors"
+                  href={row.folder}
+                  data-testid="watch-open-library"
+                  aria-label={`Open ${row.name} in the Library`}
+                  onclick={(event: MouseEvent) => openInLibrary(row.folder, event)}
+                >
+                  Open in Library
+                </a>
+              {/if}
 
               <div class="flex items-center gap-2">
                 <button
@@ -410,15 +463,17 @@
                   type="button"
                   data-testid="watch-check"
                   aria-label={`Check ${row.name} now`}
+                  disabled={!row.enabled || busy[row.id]}
                   onclick={row.checkClick}
                 >
-                  Check now
+                  {busy[row.id] ? 'Checking...' : 'Check now'}
                 </button>
                 <button
                   class="rounded-lg px-3 py-1 bg-onyx-raised hover:bg-onyx-border text-slate-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer"
                   type="button"
                   data-testid="watch-toggle"
                   aria-label={`${row.enabled ? 'Freeze' : 'Resume'} ${row.name}`}
+                  disabled={busy[row.id]}
                   onclick={row.toggleClick}
                 >
                   {row.enabled ? 'Freeze' : 'Resume'}
@@ -428,6 +483,7 @@
                   type="button"
                   data-testid="watch-forget"
                   aria-label={`Forget ${row.name}`}
+                  disabled={busy[row.id]}
                   onclick={row.forgetClick}
                 >
                   Forget

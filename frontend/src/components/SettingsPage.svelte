@@ -1,12 +1,13 @@
 <!-- /settings: sectioned configuration editor wired to real /api/config fields
-     (Storage & Import, Transfers & Quality, Seeding, Subtitles) with cross-section
-     dirty tracking and a sticky Save / Discard bar. -->
+     (Storage & Import, Transfers & Quality, Seeding, Subtitles, Music) with
+     cross-section dirty tracking, a sticky Save / Discard bar, and the
+     confirmation-gated music library repair action. -->
 <script lang="ts">
   import { api, ApiError } from '../lib/api';
-  import type { ConfigValues } from '../lib/api';
-  import { pushToast } from '../lib/stores/ui.svelte';
+  import type { ConfigValues, MusicRepairPayload } from '../lib/api';
+  import { askConfirmation, pushToast } from '../lib/stores/ui.svelte';
 
-  type SectionKey = 'storage' | 'transfers' | 'seeding' | 'subtitles';
+  type SectionKey = 'storage' | 'transfers' | 'seeding' | 'subtitles' | 'music';
 
   interface SettingsSection {
     key: SectionKey;
@@ -35,6 +36,11 @@
       label: 'Subtitles',
       description: 'Automatic subtitle fetching and strict language priority ordering.',
     },
+    {
+      key: 'music',
+      label: 'Music',
+      description: 'Audio format, trash retention, playlist files, and library repair.',
+    },
   ];
 
   const RESOLUTION_OPTIONS = ['2160p', '1080p', '720p', '480p'] as const;
@@ -52,6 +58,10 @@
     subtitles_enabled: boolean;
     subtitles_forced_only: boolean;
     subtitle_languages: string;
+    music_format: string;
+    music_trash_days: number;
+    music_write_m3u: boolean;
+    cookies_file: string;
   }
 
   function toEditable(cfg: ConfigValues): EditableConfig {
@@ -68,6 +78,12 @@
       subtitles_enabled: Boolean(cfg.subtitles_enabled ?? true),
       subtitles_forced_only: Boolean(cfg.subtitles_forced_only ?? false),
       subtitle_languages: Array.isArray(cfg.subtitle_languages) ? cfg.subtitle_languages.join(', ') : 'en',
+      // The server defaults these; an older saved config without them still
+      // type-checks, so the same defaults are mirrored here.
+      music_format: cfg.music_format === '320' ? '320' : 'best',
+      music_trash_days: Number.isFinite(Number(cfg.music_trash_days)) ? Number(cfg.music_trash_days) : 14,
+      music_write_m3u: Boolean(cfg.music_write_m3u ?? true),
+      cookies_file: cfg.cookies_file ?? '',
     };
   }
 
@@ -97,6 +113,10 @@
       'subtitles_enabled',
       'subtitles_forced_only',
       'subtitle_languages',
+      'music_format',
+      'music_trash_days',
+      'music_write_m3u',
+      'cookies_file',
     ];
     return keys.filter((key) => {
       if (key === 'resolutions') {
@@ -119,6 +139,14 @@
     active: 'storage' as SectionKey,
     saving: false,
     saveError: null as string | null,
+  });
+
+  // The confirmation-gated repair action lives here now, not in the /music
+  // discovery header: maintenance belongs with the rest of system control.
+  const repair = $state({
+    running: false,
+    report: null as MusicRepairPayload | null,
+    error: null as string | null,
   });
 
   $effect(() => ensureLoaded());
@@ -200,6 +228,35 @@
       pushToast({ message: `Failed to save settings: ${box.saveError}`, kind: 'error' });
     } finally {
       box.saving = false;
+    }
+  }
+
+  async function repairMusic(): Promise<void> {
+    if (repair.running) return;
+    const approved = await askConfirmation({
+      id: 'music-repair',
+      title: 'Repair existing music',
+      message:
+        'Re-read source metadata and re-tag or rename tracks already in your music library. Files referenced by paused watches are skipped; this cannot be undone automatically.',
+      kind: 'danger',
+      confirmLabel: 'Repair music',
+    });
+    if (!approved) return;
+    repair.running = true;
+    repair.error = null;
+    repair.report = null;
+    try {
+      const result = await api.musicRepair();
+      repair.report = result;
+      pushToast({
+        message: `Repair complete: ${result.repaired} repaired, ${result.skipped} skipped, ${result.failed} failed`,
+        kind: result.failed > 0 ? 'error' : 'info',
+      });
+    } catch (failure) {
+      repair.error = failureText(failure);
+      pushToast({ message: repair.error, kind: 'error' });
+    } finally {
+      repair.running = false;
     }
   }
 </script>
@@ -425,7 +482,7 @@
               Note: <code class="text-slate-300">remove_on_import</code> requires copy import mode so library hardlinks are never deleted.
             </p>
           </div>
-        {:else}
+        {:else if box.active === 'subtitles'}
           <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
             <div
               class="flex items-center justify-between gap-4 rounded-xl p-4 bg-onyx-obsidian/70 border border-onyx-border/80"
@@ -503,6 +560,124 @@
                 Onyx evaluates languages in priority order and downloads the first available match.
               </p>
             </div>
+          </div>
+        {:else if box.active === 'music'}
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div class="space-y-1.5" data-testid="setting-row" data-field="music_format">
+              <label for="musicFormat" class="block text-xs font-semibold text-slate-300">Music Audio Format</label>
+              <select
+                id="musicFormat"
+                data-testid="select-music_format"
+                bind:value={box.pending.music_format}
+                class="w-full rounded-xl px-3.5 py-2.5 bg-onyx-obsidian border border-onyx-border text-sm text-white focus:outline-none focus:border-indigo-500"
+              >
+                <option value="best">best - keep the source's best quality</option>
+                <option value="320">320 - compress to 320 kbps MP3</option>
+              </select>
+              <p class="text-[11px] text-slate-500">
+                Lossless is never offered: the sources do not provide it.
+              </p>
+            </div>
+
+            <div class="space-y-1.5" data-testid="setting-row" data-field="music_trash_days">
+              <label for="musicTrashDays" class="block text-xs font-semibold text-slate-300">Music Trash Retention (days)</label>
+              <input
+                id="musicTrashDays"
+                type="number"
+                min="0"
+                data-testid="input-music_trash_days"
+                bind:value={box.pending.music_trash_days}
+                class="w-full rounded-xl px-3.5 py-2.5 bg-onyx-obsidian border border-onyx-border text-sm text-white font-mono focus:outline-none focus:border-indigo-500"
+              />
+              <p class="text-[11px] text-slate-500">
+                Retired tracks move to recoverable trash and are purged after this many days. 0 purges at the next sweep.
+              </p>
+            </div>
+
+            <div
+              class="flex items-center justify-between gap-4 rounded-xl p-4 bg-onyx-obsidian/70 border border-onyx-border/80"
+              data-testid="setting-row"
+              data-field="music_write_m3u"
+            >
+              <div>
+                <p class="text-xs sm:text-sm font-semibold text-white">Write Playlist Files</p>
+                <p class="text-[11px] text-slate-400 mt-0.5">Export a relative .m3u inside each collection folder</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Write Playlist Files"
+                aria-checked={box.pending.music_write_m3u}
+                data-testid="toggle-music_write_m3u"
+                class="relative inline-flex h-6 w-11 shrink-0 rounded-full border transition-colors cursor-pointer {box.pending.music_write_m3u
+                  ? 'bg-indigo-600 border-indigo-500'
+                  : 'bg-slate-800 border-slate-700'}"
+                onclick={() => {
+                  if (box.pending) box.pending.music_write_m3u = !box.pending.music_write_m3u;
+                }}
+              >
+                <span
+                  class="pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transition-transform {box.pending.music_write_m3u
+                    ? 'translate-x-5'
+                    : 'translate-x-0.5'}"
+                ></span>
+              </button>
+            </div>
+
+            <div class="space-y-1.5" data-testid="setting-row" data-field="cookies_file">
+              <label for="cookiesFile" class="block text-xs font-semibold text-slate-300">YouTube Cookies File</label>
+              <input
+                id="cookiesFile"
+                type="text"
+                placeholder="C:\path\to\cookies.txt"
+                data-testid="input-cookies_file"
+                bind:value={box.pending.cookies_file}
+                class="w-full rounded-xl px-3.5 py-2.5 bg-onyx-obsidian border border-onyx-border text-sm text-white font-mono focus:outline-none focus:border-indigo-500"
+              />
+              <p class="text-[11px] text-slate-500">
+                A file path (not a secret) for YouTube sign-in recovery when the audio source reports a bot check.
+              </p>
+            </div>
+          </div>
+
+          <div class="border-t border-onyx-border/70 pt-5 space-y-3">
+            <div>
+              <p class="text-xs sm:text-sm font-semibold text-white">Repair existing music</p>
+              <p class="text-[11px] text-slate-400 mt-0.5">
+                Re-read source metadata and re-tag or rename tracks already in your music library.
+                Files referenced by paused watches are skipped; this cannot be undone automatically.
+              </p>
+            </div>
+            <button
+              class="w-fit rounded-xl px-4 py-2 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+              type="button"
+              data-testid="settings-repair"
+              disabled={repair.running}
+              onclick={() => void repairMusic()}
+            >
+              {repair.running ? 'Repairing...' : 'Repair existing music'}
+            </button>
+            {#if repair.error !== null}
+              <p class="rounded-xl px-4 py-3 bg-rose-950/40 border border-rose-800/50 text-xs text-rose-300" data-testid="settings-repair-error" role="status">
+                Repair failed: {repair.error}
+              </p>
+            {/if}
+            {#if repair.report}
+              {@const report = repair.report}
+              <div class="rounded-xl px-4 py-3 bg-onyx-obsidian/70 border border-onyx-border text-xs flex flex-col gap-2" data-testid="music-repair-report" role="status">
+                <p class="font-semibold text-slate-200">
+                  Repair complete:
+                  <span data-testid="repair-count-repaired">{report.repaired} repaired</span>,
+                  <span data-testid="repair-count-skipped">{report.skipped} skipped</span>,
+                  <span data-testid="repair-count-failed">{report.failed} failed</span>
+                </p>
+                {#each report.results as result, i (i)}
+                  <p class="text-slate-400" data-testid="music-repair-result" data-status={result.status}>
+                    {result.title} - {result.status}{result.reason ? ` - ${result.reason}` : ''}
+                  </p>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
       </section>

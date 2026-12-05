@@ -824,6 +824,11 @@ def test_websocket_queue_carries_music_rows(client: TestClient, test_cfg: Config
 
     assert data["music_total"] == 2
     assert data["music_in_flight"] == 1
+    collection = data["music_collections"][0]
+    assert collection["name"] == "Deep Cuts"
+    assert collection["folder"] == "Deep Cuts"
+    assert collection["total"] == 2 and collection["done"] == 1
+    assert collection["in_flight"] == 1 and collection["failed"] == 0
     assert [row["name"] for row in data["torrents"]] == []
     acquired = next(row for row in data["music"] if row["state"] == "completed")
     assert acquired["destination"] == "Aurora/Singles/03 - Woken.m4a"

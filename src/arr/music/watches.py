@@ -33,7 +33,7 @@ from ..importer.layout import (
 )
 from .errors import MusicSourceError
 from .export import write_playlist
-from .fetcher import Fetcher
+from .fetcher import Fetched, Fetcher
 from .sources import MusicSources, parse_link
 from .trash import move_to_trash
 
@@ -199,6 +199,26 @@ class WatchService:
         that is already watched returns the existing watch: no second watch, and
         the caller surfaces what is there.
         """
+        watch, created = await self.create(url, interval_minutes)
+        if not created:
+            return watch, False
+        # The first check is not deferred to the interval: a watch is added
+        # because someone wants that playlist on disk now, and the spec says its
+        # tracks begin downloading at once.
+        await self.sweep(int(watch["id"]))
+        return self.db.music_watch(int(watch["id"])) or {}, True
+
+    async def create(
+        self, url: str, interval_minutes: int | None = None
+    ) -> tuple[dict, bool]:
+        """Create the watch row without sweeping: the web route's front half.
+
+        The route answers as soon as the watch exists and lets the first sweep
+        run as a background job, so this half stops at persisting the row (its
+        name and cover come from one read).  The refusal rules are ``add()``'s:
+        an unreadable link raises, and an already-watched link returns
+        ``(existing, False)``.
+        """
         link = parse_link(url)
         if link is None:
             raise MusicSourceError(
@@ -245,10 +265,6 @@ class WatchService:
                 else self.cfg.get("music_watch_interval_minutes") or 60
             ),
         )
-        # The first check is not deferred to the interval: a watch is added
-        # because someone wants that playlist on disk now, and the spec says its
-        # tracks begin downloading at once.
-        await self.sweep(watch_id)
         return self.db.music_watch(watch_id) or {}, True
 
     def set_enabled(self, watch_id: int, enabled: bool) -> dict:
@@ -399,12 +415,67 @@ class WatchService:
             # download alike.
             for track, _, _ in new:
                 await self._enrich(playlist.source, track)
+            # Persist every track we are about to fetch as QUEUED up front, so
+            # the Queue view shows the whole batch the moment it starts instead
+            # of nothing until the first track lands.  The row carries its
+            # catalogue identity; the callbacks below then move it
+            # DOWNLOADING -> COMPLETED/FAILED live as each fetch runs.  A row a
+            # crash leaves stranded here is what ``reset_stale_in_flight_music_
+            # tracks`` recovers on the next startup.
+            for track, index, key in new:
+                self.db.add_music_watch_track(
+                    watch_id,
+                    match_key=key,
+                    source_id=track.source_id,
+                    artist=track.artist,
+                    album=track.album,
+                    title=track.title,
+                    track_number=track.track_number,
+                    duration_ms=track.duration_ms,
+                    state=DownloadState.QUEUED,
+                    order_index=index,
+                    cover=track.cover,
+                )
+
+            def _on_start(index: int, track: MusicTrack) -> None:
+                # ``index`` is the position in the batch we just queued, which
+                # is the same order as ``new``, so the key lines up.
+                key = new[index][2]
+                self.db.update_music_watch_track(
+                    watch_id, key, state=DownloadState.DOWNLOADING
+                )
+
+            def _on_finish(index: int, track: MusicTrack, result: Fetched) -> None:
+                wanted, _position, key = new[index]
+                if result.ok and result.path is not None:
+                    self.db.update_music_watch_track(
+                        watch_id,
+                        key,
+                        state=DownloadState.COMPLETED,
+                        path=self._relative(result.path),
+                        source_id=result.source_id or wanted.source_id,
+                        duration_ms=wanted.duration_ms or result.duration_ms,
+                    )
+                else:
+                    self.db.update_music_watch_track(
+                        watch_id,
+                        key,
+                        state=DownloadState.FAILED,
+                        reason=result.reason,
+                        source_id=result.source_id or wanted.source_id,
+                    )
+                # The export follows progress live, so a collection still
+                # running leaves a valid playlist of what has arrived so far.
+                self.write_playlist(watch_id)
+
             results = await self.acquirer.fetch_batch(
                 [track for track, _, _ in new],
                 staging=self.staging_root,
                 library_root=Path(str(self.cfg.get("library_root"))),
                 backfill=backfill,
                 folder=folder,
+                on_start=_on_start,
+                on_finish=_on_finish,
             )
             for (track, index, key), result in zip(new, results):
                 if result.ok and result.path is not None:
