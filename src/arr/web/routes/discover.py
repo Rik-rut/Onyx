@@ -20,7 +20,7 @@ from fastapi import Query as FastQuery
 from arr.config.settings import Config
 from arr.log import get_logger
 from arr.metadata.anilist import ANIME_GENRES, AniListClient, AniListError
-from arr.metadata.imdb import ImdbClient, ImdbError
+from arr.metadata.imdb import CURATED_DISCOVERY_NOTE, ImdbClient, ImdbError
 from arr.metadata.tvmaze import TvmazeClient
 from arr.metadata.yts import YtsCatalog
 from arr.music.sources import MusicSources
@@ -207,6 +207,13 @@ async def get_discover(request: Request) -> dict[str, Any]:
             "trending_anime": trending_anime,
             "top_rated_movies": [],
             "totals": totals,
+            # Per-rail degradation flags: true when the rail is served from the
+            # curated fallback list because the live IMDb charts were unreachable.
+            "degraded": {
+                "movies": _rail_is_curated(trending_movies),
+                "tv": _rail_is_curated(trending_tv),
+                "anime": _rail_is_curated(trending_anime),
+            },
             "genres": DISCOVER_GENRES,
             "genres_by_type": GENRES_BY_TYPE,
         }
@@ -228,6 +235,18 @@ def _safe_trending_anime(anilist: AniListClient, limit: int) -> tuple[list[dict]
     except Exception as e:
         logger.debug(f"AniList trending failed: {e}")
         return [], 0, False
+
+
+def _rail_is_curated(items: list[dict]) -> bool:
+    """True when a rail is served from the curated fallback list.
+
+    Curated items carry the ``CURATED_DISCOVERY_NOTE`` source annotation
+    (set when an IMDb chart scrape failed); the UI uses the derived flag to
+    label a degraded rail instead of passing static data off as live.
+    """
+    return any(
+        str(item.get("source") or "") == CURATED_DISCOVERY_NOTE for item in items
+    )
 
 
 @router.get("/discover/trending")
@@ -268,6 +287,7 @@ async def get_discover_trending(
         "total": total,
         "has_more": has_more,
         "items": annotated,
+        "degraded": _rail_is_curated(annotated),
     }
 
 

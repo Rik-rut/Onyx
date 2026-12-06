@@ -11,6 +11,7 @@ re-solve).
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -29,6 +30,25 @@ _TOKEN_TTL_SECONDS = 25 * 60
 
 class WafError(Exception):
     """The WAF challenge could not be solved (browser missing or failed)."""
+
+
+def _is_root() -> bool:
+    """True when the process runs as root on POSIX (the typical container)."""
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
+
+
+def _launch_args() -> list[str]:
+    """Chromium launch args.
+
+    Chromium refuses to start as root without ``--no-sandbox``; containers run
+    everything as root, so the solver needs the flag there. Desktop (non-root)
+    runs keep the default sandboxed browser.
+    """
+    args = ["--disable-blink-features=AutomationControlled"]
+    if _is_root():
+        args.append("--no-sandbox")
+    return args
 
 
 class WafCookieProvider:
@@ -93,7 +113,7 @@ class WafCookieProvider:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(
                 headless=True,
-                args=["--disable-blink-features=AutomationControlled"],
+                args=_launch_args(),
             )
             try:
                 ctx = browser.new_context(

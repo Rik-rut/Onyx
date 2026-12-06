@@ -65,3 +65,30 @@ def test_solve_failure_raises_waf_error(tmp_path):
     p._solve = boom
     with pytest.raises(WafError):
         p.cookies(force=True)
+
+
+def test_is_root_false_without_geteuid(monkeypatch):
+    # Windows/desktop: os.geteuid does not exist, so the solver stays sandboxed.
+    from arr.metadata import waf
+
+    monkeypatch.delattr(waf.os, "geteuid", raising=False)
+    assert waf._is_root() is False
+
+
+def test_is_root_true_when_euid_zero(monkeypatch):
+    from arr.metadata import waf
+
+    monkeypatch.setattr(waf.os, "geteuid", lambda: 0, raising=False)
+    assert waf._is_root() is True
+
+
+def test_launch_args_add_no_sandbox_only_as_root(monkeypatch):
+    from arr.metadata import waf
+
+    monkeypatch.setattr(waf.os, "geteuid", lambda: 0, raising=False)
+    args = waf._launch_args()
+    assert "--no-sandbox" in args
+    assert "--disable-blink-features=AutomationControlled" in args
+
+    monkeypatch.setattr(waf.os, "geteuid", lambda: 1000, raising=False)
+    assert "--no-sandbox" not in waf._launch_args()

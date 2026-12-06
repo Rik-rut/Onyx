@@ -14,6 +14,7 @@
     total: number;
     hasMore: boolean;
     loaded: boolean;
+    degraded: boolean;
   }
 
   const cache = new Map<Category, CategoryCache>();
@@ -26,6 +27,7 @@
     loading: false,
     error: null as string | null,
     activeCategory: '' as string,
+    degraded: false,
   });
 
   let sentinel = $state<HTMLDivElement | null>(null);
@@ -76,12 +78,14 @@
       page.page = res.page || targetPage;
       page.total = res.total ?? nextItems.length;
       page.hasMore = Boolean(res.has_more);
+      if (targetPage === 1) page.degraded = Boolean(res.degraded);
       cache.set(cat, {
         items: nextItems,
         page: page.page,
         total: page.total,
         hasMore: page.hasMore,
         loaded: true,
+        degraded: page.degraded,
       });
     } catch (failure) {
       if (page.activeCategory !== cat) return;
@@ -103,6 +107,7 @@
       page.page = cached.page;
       page.total = cached.total;
       page.hasMore = cached.hasMore;
+      page.degraded = cached.degraded;
       page.error = null;
       page.loading = false;
     } else {
@@ -110,6 +115,7 @@
       page.page = 0;
       page.total = 0;
       page.hasMore = true;
+      page.degraded = false;
       page.error = null;
       void loadPage(cat, 1);
     }
@@ -159,6 +165,15 @@
             data-testid="trending-count"
           >
             {page.items.length} / {page.total}
+          </span>
+        {/if}
+        {#if page.degraded}
+          <span
+            class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 bg-amber-500/10 border border-amber-500/30 text-[10px] font-semibold text-amber-300"
+            data-testid="trending-degraded"
+            title="Live IMDb charts are unavailable; this grid shows curated picks instead."
+          >
+            Curated &mdash; IMDb charts unavailable
           </span>
         {/if}
       </div>

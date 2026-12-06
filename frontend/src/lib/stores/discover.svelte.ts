@@ -81,6 +81,12 @@ export function trendingTotal(category: TrendingCategory): number {
   return totals[category];
 }
 
+/** True when the given rail was served from the curated fallback list
+ * (live IMDb charts unavailable); older payloads without the flag read false. */
+export function railDegraded(category: TrendingCategory): boolean {
+  return feed.payload?.degraded?.[category] ?? false;
+}
+
 export function lastAttempt(): Promise<DiscoverPayload | null> {
   return pendingAttempt;
 }

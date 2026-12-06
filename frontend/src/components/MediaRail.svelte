@@ -11,12 +11,15 @@
     kind,
     viewAllPath = '',
     total = 0,
+    degraded = false,
   }: {
     title: string;
     items: MediaItem[];
     kind: 'movie' | 'tv' | 'anime';
     viewAllPath?: string;
     total?: number;
+    /** True when this rail is curated fallback data, not live charts. */
+    degraded?: boolean;
   } = $props();
 
   let scroller = $state<HTMLDivElement | null>(null);
@@ -37,6 +40,15 @@
   <div class="flex items-center justify-between gap-3">
     <div class="flex items-center gap-2.5 min-w-0">
       <h2 class="text-base sm:text-lg font-bold text-white tracking-tight truncate">{title}</h2>
+      {#if degraded}
+        <span
+          class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 bg-amber-500/10 border border-amber-500/30 text-[10px] font-semibold text-amber-300 shrink-0"
+          data-testid="rail-degraded"
+          title="Live IMDb charts are unavailable; this rail shows curated picks instead."
+        >
+          Curated &mdash; IMDb charts unavailable
+        </span>
+      {/if}
       {#if viewAllPath}
         <a
           href={viewAllPath}

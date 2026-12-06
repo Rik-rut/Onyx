@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Onyx">
+<!-- Explicit intrinsic dimensions (like the CasaOS AppStore icons) keep app-tile
+     hosts such as ZimaOS from stretching a viewBox-only SVG to fill its box. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 100 100" role="img" aria-label="Onyx">
   <defs>
     <linearGradient id="onyx-grad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#ffffff"/>

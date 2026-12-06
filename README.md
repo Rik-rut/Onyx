@@ -82,6 +82,12 @@ Point your media server (Plex, Jellyfin, Emby) at the `movies`, `tv-shows`
 and `music` folders, and you're done — Onyx keeps everything organised from
 there.
 
+> **Existing installs:** new containers automatically keep scraper caches
+> (IMDb chart cache + solved IMDb WAF token) in `/config/cache` so they survive
+> container recreates. If you installed before this setting existed, add one
+> line to `/DATA/AppData/onyx/config/config.toml` to opt in:
+> `cache_dir = "/config/cache"` (defaults to `.cache/arr` otherwise).
+
 ## Or run it on your own computer
 
 Requirements:

@@ -59,6 +59,10 @@ DEFAULTS: dict = {
     "resolutions": ["2160p", "1080p", "720p"],
     "cache_ttl_hours": 24,
     "episode_cache_ttl_hours": 6,
+    # Root directory for scraper caches (IMDb chart HTML + WAF token cookies).
+    # Point it at a persistent mount (e.g. /config/cache in Docker) so solved
+    # WAF tokens and chart caches survive container recreates.
+    "cache_dir": ".cache/arr",
     "request_interval_seconds": {
         "yts": 1.0,
         "eztv": 1.0,
@@ -138,6 +142,10 @@ max_size_mb_tv = 80000
 # Response caching and per-indexer request spacing (seconds)
 cache_ttl_hours = 24
 episode_cache_ttl_hours = 6
+# Root directory for scraper caches (IMDb chart HTML + WAF token cookies).
+# In Docker, point this at the persistent /config mount so a solved WAF token
+# and chart caches survive container recreates.
+cache_dir = ".cache/arr"
 request_interval_seconds = { yts = 1.0, eztv = 1.0, nyaa = 2.0, animetosho = 2.0, tpb = 2.0, torrentio = 1.0 }
 
 subtitle_languages = ["en"]

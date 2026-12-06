@@ -37,6 +37,34 @@ def cfg():
     return Config(values=dict(DEFAULTS))
 
 
+def test_imdb_cache_dir_setting_redirects_cache_and_waf(tmp_path):
+    root = tmp_path / "persist"
+    c = ImdbClient(Config(values=dict(DEFAULTS, cache_dir=str(root))), session=FakeSession({}))
+    assert c.cache_dir == root / "imdb"
+    assert c._waf.cache_dir == root / "waf"
+
+
+def test_imdb_cache_dir_default_unchanged(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    c = ImdbClient(cfg(), session=FakeSession({}))
+    # Default stays the historical relative .cache/arr location under cwd.
+    assert str(c.cache_dir) == ".cache\\arr\\imdb" or str(c.cache_dir) == ".cache/arr/imdb"
+    assert (tmp_path / ".cache" / "arr" / "imdb").is_dir()
+    assert str(c._waf.cache_dir).endswith("waf")
+    assert c._waf.cache_dir.parent == c.cache_dir.parent
+
+
+def test_imdb_explicit_cache_dir_wins_over_setting(tmp_path):
+    root = tmp_path / "persist"
+    explicit = tmp_path / "explicit"
+    c = ImdbClient(
+        Config(values=dict(DEFAULTS, cache_dir=str(root))),
+        cache_dir=explicit,
+        session=FakeSession({}),
+    )
+    assert c.cache_dir == explicit
+
+
 # --------------------------- IMDb ---------------------------
 
 IMDB_SEARCH_HTML = """

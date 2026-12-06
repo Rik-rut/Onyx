@@ -45,7 +45,10 @@ class ImdbClient:
         self.suggestion = str(
             cfg.get("imdb_suggestion_base_url", "https://v3.sg.media-imdb.com/suggestion")
         ).rstrip("/")
-        self.cache_dir = cache_dir or Path(".cache") / "arr" / "imdb"
+        # Cache root is configurable (cache_dir setting) so container deployments
+        # can keep the chart cache and solved WAF token on a persistent volume.
+        cache_root = Path(str(cfg.get("cache_dir") or ".cache/arr"))
+        self.cache_dir = cache_dir or cache_root / "imdb"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._session = session
         self._waf = waf if waf is not None else WafCookieProvider(self.cache_dir.parent / "waf")

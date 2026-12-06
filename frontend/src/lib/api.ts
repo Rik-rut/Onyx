@@ -166,6 +166,10 @@ export interface DiscoverPayload {
   /** A chart failure is isolated here; it never suppresses the other rails. */
   music_error: string;
   totals?: Record<string, number>;
+  /** Per-rail flags: true when that rail is served from the curated fallback
+   * list because the live IMDb charts were unreachable. Older payloads may
+   * omit it; readers treat a missing flag as "not degraded". */
+  degraded?: Partial<Record<'movies' | 'tv' | 'anime', boolean>>;
   genres: string[];
   genres_by_type: Record<string, string[]>;
 }
@@ -176,6 +180,8 @@ export interface TrendingPayload {
   total: number;
   has_more: boolean;
   items: MediaItem[];
+  /** True when this page is served from the curated fallback list. */
+  degraded?: boolean;
 }
 
 export interface BrowsePayload {

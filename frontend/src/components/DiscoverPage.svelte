@@ -16,6 +16,7 @@
     payload,
     retryMusic,
     retryNow,
+    railDegraded,
     trendingMusic,
     trendingTotal,
   } from '../lib/stores/discover.svelte';
@@ -138,6 +139,7 @@
         kind={'movie'}
         viewAllPath="/trending/movies"
         total={trendingTotal('movies')}
+        degraded={railDegraded('movies')}
       />
     {/if}
     {#if feed.trending_tv?.length}
@@ -147,6 +149,7 @@
         kind={'tv'}
         viewAllPath="/trending/tv"
         total={trendingTotal('tv')}
+        degraded={railDegraded('tv')}
       />
     {/if}
     {#if feed.trending_anime?.length}
@@ -156,6 +159,7 @@
         kind={'anime'}
         viewAllPath="/trending/anime"
         total={trendingTotal('anime')}
+        degraded={railDegraded('anime')}
       />
     {/if}
     <TrendingSongsRail

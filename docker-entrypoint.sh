@@ -25,6 +25,9 @@ subtitles_enabled = true
 subtitle_languages = ["en"]
 max_concurrent_downloads = 3
 torrentio_base_url = "http://localhost:8085"
+# Keep scraper caches (IMDb chart HTML + WAF token) on the persistent /config
+# mount so a solved WAF token survives container recreates/updates.
+cache_dir = "/config/cache"
 EOF
 fi
 
