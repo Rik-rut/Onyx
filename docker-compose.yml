@@ -17,6 +17,7 @@ services:
       - /DATA/AppData/onyx/config:/config
       - /DATA/AppData/onyx/downloads/movies:/downloads/movies
       - /DATA/AppData/onyx/downloads/tv-shows:/downloads/tv-shows
+      - /DATA/AppData/onyx/downloads/music:/downloads/music
 x-casaos:
   id: com.onyx.media
   main: onyx
@@ -27,9 +28,9 @@ x-casaos:
   title:
     en_US: Onyx Media Discovery & Downloader
   tagline:
-    en_US: Automated Movie & TV Torrent Downloader & Library Manager
+    en_US: Automated Movie, TV & Music Downloader & Library Manager
   description:
-    en_US: Onyx autonomously discovers, downloads, and organises movies and TV shows with zero API keys.
+    en_US: Onyx autonomously discovers, downloads, and organises movies, TV shows and music with zero API keys.
   author: Rikrut
   developer: Rikrut
   category: Media

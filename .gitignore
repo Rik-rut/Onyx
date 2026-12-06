@@ -33,6 +33,7 @@ docs/
 *.md
 !README.md
 AGENTS.md
+!MUSIC.md
 
 # Portable binaries
 bin/

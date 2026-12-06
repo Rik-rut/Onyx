@@ -8,6 +8,7 @@ PGID=${PGID:-1000}
 mkdir -p /config/transmission
 mkdir -p /downloads/movies
 mkdir -p /downloads/tv-shows
+mkdir -p /downloads/music
 mkdir -p /downloads/incomplete
 
 # Generate initial config.toml if missing

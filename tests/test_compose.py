@@ -90,6 +90,7 @@ def test_library_volumes_use_zimaos_import_paths() -> None:
         "/DATA/AppData/onyx/config:/config",
         "/DATA/AppData/onyx/downloads/movies:/downloads/movies",
         "/DATA/AppData/onyx/downloads/tv-shows:/downloads/tv-shows",
+        "/DATA/AppData/onyx/downloads/music:/downloads/music",
     ]
 
 

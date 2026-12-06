@@ -1,8 +1,8 @@
 """Documentation contract for the music section.
 
-The README is the operator-facing contract: a documented default that drifts
-from DEFAULTS is a bug, and the media-server layout must be reproducible from
-the document alone.
+MUSIC.md is the operator-facing contract (the README is the friendly
+overview): a documented default that drifts from DEFAULTS is a bug, and the
+media-server layout must be reproducible from the document alone.
 """
 
 import re
@@ -12,6 +12,7 @@ from arr.config.settings import DEFAULTS, Config
 
 REPO = Path(__file__).resolve().parents[1]
 README = (REPO / "README.md").read_text(encoding="utf-8")
+MUSIC_DOC = (REPO / "MUSIC.md").read_text(encoding="utf-8")
 AGENTS = (REPO / "AGENTS.md").read_text(encoding="utf-8")
 DOCKERFILE = (REPO / "Dockerfile").read_text(encoding="utf-8")
 
@@ -67,7 +68,7 @@ def test_documented_windows_check_resolves_or_reports_the_actionable_error():
 
 def test_readme_music_defaults_match_the_real_defaults():
     """4.5/5.7/6.6: every documented music default equals the value in DEFAULTS."""
-    documented = documented_defaults(README)
+    documented = documented_defaults(MUSIC_DOC)
     for key in (
         "music_enabled",
         "music_format",
@@ -81,7 +82,7 @@ def test_readme_music_defaults_match_the_real_defaults():
         "cookies_file",
         "yt_dlp_binary",
     ):
-        assert key in documented, f"README does not document {key}"
+        assert key in documented, f"music docs do not document {key}"
         raw = documented[key]
         default = DEFAULTS[key]
         if isinstance(default, bool):
@@ -94,7 +95,7 @@ def test_readme_music_defaults_match_the_real_defaults():
 
 def test_pacing_and_format_are_documented_where_music_is_described():
     """4.5: the format and pacing choices are explained, not just listed."""
-    section = music_section(README)
+    section = music_section(MUSIC_DOC)
     assert "no ffmpeg" in section  # best keeps native audio
     assert "ffmpeg" in section
     assert "backfill" in section.lower()
@@ -108,20 +109,20 @@ def test_pacing_and_format_are_documented_where_music_is_described():
 
 def test_watch_switch_and_interval_are_documented():
     """5.7: the enable switch, what it freezes, and the interval are described."""
-    watches = README.split("### Playlist watches")[1].split("### ")[0]
+    watches = MUSIC_DOC.split("### Playlist watches")[1].split("### ")[0]
     assert "enable switch" in watches
     assert "interval" in watches
     assert "neither checks" in watches
     assert "last_checked_at" in watches
     assert "backfill" in watches.lower()
-    assert str(DEFAULTS["music_watch_interval_minutes"]) in README
+    assert str(DEFAULTS["music_watch_interval_minutes"]) in MUSIC_DOC
 
 
 def test_trash_retention_and_prune_scope_are_documented():
     """6.6: retention window and the narrow prune scope are described."""
-    watches = README.split("### Playlist watches")[1].split("### ")[0]
+    watches = MUSIC_DOC.split("### Playlist watches")[1].split("### ")[0]
     assert ".trash/music" in watches
-    assert str(DEFAULTS["music_trash_days"]) in README
+    assert str(DEFAULTS["music_trash_days"]) in MUSIC_DOC
     assert "moved" in watches and "never deleted outright" in watches
     assert "only ever runs" in watches
     assert "already" in watches  # files the user owned are left alone
@@ -130,7 +131,7 @@ def test_trash_retention_and_prune_scope_are_documented():
 
 def test_media_server_contract_is_reproducible_from_the_document():
     """7.6: a reader can reproduce the layout from the README alone."""
-    contract = README.split("### The media-server contract")[1].split("### ")[0]
+    contract = MUSIC_DOC.split("### The media-server contract")[1].split("### ")[0]
     for token in (
         "<Playlist Name>.m3u",
         "music root",
@@ -145,7 +146,7 @@ def test_media_server_contract_is_reproducible_from_the_document():
     assert "scanner" in contract  # the server's own scanner does the importing
 
     # The layout block spells out both music layouts and the m3u location.
-    layout = README.split("## Library layout")[1].split("## Music")[0]
+    layout = MUSIC_DOC.split("## Library layout")[1].split("## Music")[0]
     assert "music/<Playlist Name>/<Artist> - <Title>" in layout
     assert "music/<Playlist Name>/<Playlist Name>.m3u" in layout
     assert "music/<Artist>/<Album>/NN - <Title>" in layout
@@ -157,7 +158,7 @@ def test_visibility_and_preview_are_documented_where_music_is_described(tmp_path
     preview costs, and every surface it names is one the server actually
     serves, reached with no credential the install did not already have.
     """
-    section = music_section(README)
+    section = music_section(MUSIC_DOC)
     for token in (
         "`Music` filter",
         "/library?kind=music",
@@ -217,8 +218,8 @@ def test_visibility_and_preview_are_documented_where_music_is_described(tmp_path
 
 
 def test_artist_title_layout_and_one_shot_exports_are_documented():
-    assert "<Artist> - <Title>.<ext>" in music_section(README)
-    watches = README.split("### Playlist watches")[1].split("### ")[0]
+    assert "<Artist> - <Title>.<ext>" in music_section(MUSIC_DOC)
+    watches = MUSIC_DOC.split("### Playlist watches")[1].split("### ")[0]
     for token in (
         "One-shot",
         "manual_only=1",
@@ -235,7 +236,7 @@ def test_artist_title_layout_and_one_shot_exports_are_documented():
 
 
 def test_tagging_lyrics_and_remux_are_documented():
-    section = music_section(README)
+    section = music_section(MUSIC_DOC)
     for token in (
         "mutagen",
         "LRCLIB",
@@ -252,7 +253,7 @@ def test_tagging_lyrics_and_remux_are_documented():
 
 
 def test_explicit_repair_and_no_automatic_migration_are_documented():
-    section = music_section(README)
+    section = music_section(MUSIC_DOC)
     for token in (
         "automatic migration",
         "user-confirmed",
@@ -271,7 +272,7 @@ def test_metadata_lyrics_and_tagging_add_no_required_config():
     assert not any(
         key.startswith(("music_lyric", "music_tag", "music_lrclib")) for key in DEFAULTS
     )
-    documented = documented_defaults(README)
-    assert "LRCLIB" in README and "no key" in README
-    assert "mutagen" in README and "Python dependency" in AGENTS
+    documented = documented_defaults(MUSIC_DOC)
+    assert "LRCLIB" in MUSIC_DOC and "no key" in MUSIC_DOC
+    assert "mutagen" in MUSIC_DOC and "Python dependency" in AGENTS
     assert not any(key.startswith(("lyrics", "tagging", "lrclib")) for key in documented)
