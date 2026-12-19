@@ -31,6 +31,7 @@ DEFAULTS: dict = {
     "tvmaze_catalog_pages": 12,
     "imdb_base_url": "https://www.imdb.com",
     "imdb_suggestion_base_url": "https://v3.sg.media-imdb.com/suggestion",
+    "cinemeta_base_url": "https://v3-cinemeta.strem.io",
     "subscene_base_url": "https://subscene.com",
     "yify_subtitles_base_url": "https://yifysubtitles.ch",
     "addic7ed_base_url": "https://www.addic7ed.com",
@@ -101,6 +102,8 @@ tvmaze_catalog_pages = 12
 imdb_base_url = "https://www.imdb.com"
 # IMDb suggestion JSON endpoint (fallback when the HTML search is bot-blocked)
 imdb_suggestion_base_url = "https://v3.sg.media-imdb.com/suggestion"
+# Stremio Cinemeta public catalog (keyless live trending + browse for movies/TV)
+cinemeta_base_url = "https://v3-cinemeta.strem.io"
 subscene_base_url = "https://subscene.com"
 yify_subtitles_base_url = "https://yifysubtitles.ch"
 

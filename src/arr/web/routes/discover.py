@@ -20,6 +20,7 @@ from fastapi import Query as FastQuery
 from arr.config.settings import Config
 from arr.log import get_logger
 from arr.metadata.anilist import ANIME_GENRES, AniListClient, AniListError
+from arr.metadata.cinemeta import CinemetaClient, CinemetaError
 from arr.metadata.imdb import CURATED_DISCOVERY_NOTE, ImdbClient, ImdbError
 from arr.metadata.tvmaze import TvmazeClient
 from arr.metadata.yts import YtsCatalog
@@ -56,39 +57,62 @@ PAGE_SIZE = 20
 _SHOW_ID_MAP_PATH = Path(".cache") / "arr" / "imdb_tvmaze_map.json"
 
 
-def _load_show_id_map() -> dict[str, int]:
+def _show_id_map_path(cfg: Config | None = None) -> Path:
+    if cfg is not None:
+        cache_root = Path(str(cfg.get("cache_dir") or ".cache/arr"))
+        return cache_root / "imdb_tvmaze_map.json"
+    return _SHOW_ID_MAP_PATH
+
+
+def _load_show_id_map(cfg: Config | None = None) -> dict[str, int]:
+    path = _show_id_map_path(cfg)
     try:
-        data = json.loads(_SHOW_ID_MAP_PATH.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return {str(k): int(v) for k, v in data.items() if isinstance(v, int)}
 
 
-def _save_show_id_map(mapping: dict[str, int]) -> None:
+def _save_show_id_map(mapping: dict[str, int], cfg: Config | None = None) -> None:
+    path = _show_id_map_path(cfg)
     try:
-        _SHOW_ID_MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _SHOW_ID_MAP_PATH.write_text(json.dumps(mapping), encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(mapping), encoding="utf-8")
     except OSError:
         pass
 
 
 def _attach_show_ids(cfg, items: list[dict]) -> list[dict]:
-    """Attach TVMaze show IDs to IMDb TV items so cards navigate and badges work.
+    """Attach TVMaze show IDs to IMDb/Cinemeta TV items so cards navigate and badges work.
 
-    IMDb's TVMeter yields only ``imdb_id``; the SPA navigates by TVMaze ID.
+    Trending/browse TV sources yield ``imdb_id``; the SPA navigates by TVMaze ID
+    (with on-demand IMDb-ID resolution as a safety net on ``/api/tv/{id}/details``).
     """
     if not items:
         return items
-    known = _load_show_id_map()
+    known = _load_show_id_map(cfg)
     tvmaze = TvmazeClient(cfg)
+    dirty = False
 
     def resolve(item: dict) -> None:
+        nonlocal dirty
         imdb_id = str(item.get("imdb_id") or "")
         if not imdb_id or item.get("tmdb_id") is not None:
             return
         cached = known.get(imdb_id)
         if cached is not None:
             item["tmdb_id"] = cached
+            return
+        # Exact lookup by IMDb ID is one fast cached redirect on TVMaze and
+        # avoids title collisions (e.g. multiple remakes with the same name).
+        try:
+            exact = tvmaze.lookup_by_imdb(imdb_id)
+        except Exception:
+            exact = None
+        if exact is not None and exact.get("id"):
+            item["tmdb_id"] = int(exact["id"])
+            known[imdb_id] = int(exact["id"])
+            dirty = True
             return
         title = str(item.get("title") or "").lower()
         try:
@@ -105,10 +129,12 @@ def _attach_show_ids(cfg, items: list[dict]) -> list[dict]:
         if match is not None:
             item["tmdb_id"] = int(match["id"])
             known[imdb_id] = int(match["id"])
+            dirty = True
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(resolve, items))
-    _save_show_id_map(known)
+    if dirty:
+        _save_show_id_map(known, cfg)
     return items
 
 
@@ -344,21 +370,65 @@ async def get_discover_browse(
             )
             annotated = await asyncio.to_thread(annotate_availability, cfg, items, "tv")
         elif kind == "tv":
-            tvmaze_args: tuple[Any, ...] = (
-                (genre, page, PAGE_SIZE, sort_key)
-                if sort_key != "popular"
-                else (genre, page, PAGE_SIZE)
-            )
-            items, total = await asyncio.to_thread(TvmazeClient(cfg).browse_tv, *tvmaze_args)
+            # TVMaze's paged /shows index (pages 0..11) only covers IDs 1..2999
+            # (shows created in ~2014–2017), so sorting by newest capped out at
+            # 2017 and Popular missed everything newer. Cinemeta indexes current
+            # year (2026+) shows with live popularity, ratings, and per-year
+            # catalogs; fall back to TVMaze if Cinemeta is unreachable or for
+            # the TVMaze-only "Anime" chip.
+            use_cinemeta = (genre or "").strip().lower() != "anime"
+            items = []
+            has_more = False
+            cinemeta_failed = False
+            if use_cinemeta:
+                try:
+                    items, _total, has_more = await asyncio.to_thread(
+                        CinemetaClient(cfg).browse,
+                        "tv",
+                        genre=genre,
+                        sort=sort_key,
+                        page=page,
+                        limit=PAGE_SIZE,
+                    )
+                    if items:
+                        items = await asyncio.to_thread(_attach_show_ids, cfg, items)
+                except CinemetaError as ce:
+                    logger.debug(f"Cinemeta TV browse fallback to TVMaze: {ce}")
+                    cinemeta_failed = True
+                    items = []
+            if not items and (not use_cinemeta or cinemeta_failed):
+                tvmaze_args: tuple[Any, ...] = (
+                    (genre, page, PAGE_SIZE, sort_key)
+                    if sort_key != "popular"
+                    else (genre, page, PAGE_SIZE)
+                )
+                items, total = await asyncio.to_thread(TvmazeClient(cfg).browse_tv, *tvmaze_args)
+                has_more = bool(items) and page * PAGE_SIZE < total
             annotated = await asyncio.to_thread(annotate_availability, cfg, items, "tv")
-            has_more = bool(items) and page * PAGE_SIZE < total
         else:
-            yts_kwargs: dict[str, Any] = {"genre": genre, "page": page, "limit": PAGE_SIZE}
-            if sort_key != "popular":
-                yts_kwargs["sort"] = sort_key
-            items, total = await asyncio.to_thread(YtsCatalog(cfg).browse, **yts_kwargs)
+            items = []
+            has_more = False
+            cinemeta_failed = False
+            try:
+                items, _total, has_more = await asyncio.to_thread(
+                    CinemetaClient(cfg).browse,
+                    "movie",
+                    genre=genre,
+                    sort=sort_key,
+                    page=page,
+                    limit=PAGE_SIZE,
+                )
+            except CinemetaError as ce:
+                logger.debug(f"Cinemeta movie browse fallback to YTS: {ce}")
+                cinemeta_failed = True
+                items = []
+            if not items and cinemeta_failed:
+                yts_kwargs: dict[str, Any] = {"genre": genre, "page": page, "limit": PAGE_SIZE}
+                if sort_key != "popular":
+                    yts_kwargs["sort"] = sort_key
+                items, total = await asyncio.to_thread(YtsCatalog(cfg).browse, **yts_kwargs)
+                has_more = bool(items) and page * PAGE_SIZE < total
             annotated = await asyncio.to_thread(annotate_availability, cfg, items, "movie")
-            has_more = bool(items) and page * PAGE_SIZE < total
     except Exception as e:
         logger.error(f"Discover browse failed ({kind}, page {page}): {e}")
         raise HTTPException(status_code=502, detail=f"Could not load titles: {e}") from e

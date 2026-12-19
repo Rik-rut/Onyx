@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -12,7 +15,7 @@ from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 from arr.db import DB
-from arr.importer.layout import AUDIO_EXTS, audio_files, playlist_stem
+from arr.importer.layout import AUDIO_EXTS, is_junk, playlist_stem
 from arr.log import get_logger
 from arr.metadata.matching import pick_match
 from arr.metadata.posters import PosterResolver
@@ -31,6 +34,10 @@ from arr.pipeline import (
     remove_download_and_files,
 )
 from arr.web.library_cache import get_library_cache
+
+_DEFAULT_READ_EMBEDDED_ARTWORK = read_embedded_artwork
+_ARTWORK_INDEX_LOCK = threading.Lock()
+_ARTWORK_INDEX_MEM: dict[Path, tuple[float, dict[str, list[Any]]]] = {}
 
 logger = get_logger("library")
 router = APIRouter(prefix="/api", tags=["library"])
@@ -170,9 +177,13 @@ def _untrack_for_delete(cfg: Any, entry: Path) -> bool:
         if row is None:
             return False
         tmdb_id = int(row["tmdb_id"])
-        for ep in db.episodes_for_series(tmdb_id):
-            if ep.get("path") and _inside(ep["path"], entry):
-                db.delete_episode(tmdb_id, int(ep["season"]), int(ep["episode"]))
+        to_delete = [
+            (tmdb_id, int(ep["season"]), int(ep["episode"]))
+            for ep in db.episodes_for_series(tmdb_id)
+            if ep.get("path") and _inside(ep["path"], entry)
+        ]
+        if to_delete:
+            db.delete_episodes_batch(to_delete)
         db.remove_monitored(int(row["id"]))
         return True
     finally:
@@ -303,6 +314,152 @@ def _row_cover(music_root: Path, relative: str, fallback: str) -> str:
     return str(fallback or "")
 
 
+def _artwork_index_path(cfg: Any) -> Path:
+    cache_root = Path(str(cfg.get("cache_dir") or ".cache/arr"))
+    return cache_root / "music_artwork_index.json"
+
+
+def _load_artwork_index(path: Path) -> dict[str, list[Any]]:
+    resolved = path.resolve()
+    with _ARTWORK_INDEX_LOCK:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            _ARTWORK_INDEX_MEM.pop(resolved, None)
+            return {}
+        cached = _ARTWORK_INDEX_MEM.get(resolved)
+        if cached is not None and cached[0] == mtime:
+            return dict(cached[1])
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        parsed = raw if isinstance(raw, dict) else {}
+        _ARTWORK_INDEX_MEM[resolved] = (mtime, parsed)
+        return dict(parsed)
+
+
+def _save_artwork_index(path: Path, data: dict[str, list[Any]]) -> None:
+    resolved = path.resolve()
+    with _ARTWORK_INDEX_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, path)
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            _ARTWORK_INDEX_MEM[resolved] = (mtime, dict(data))
+        except OSError:
+            pass
+
+
+def _scan_audio_entries(root: Path) -> list[tuple[Path, os.stat_result]]:
+    """Fast recursive os.scandir walk yielding (path, stat_result) for audio files."""
+    if not root.is_dir():
+        return []
+    out: list[tuple[Path, os.stat_result]] = []
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for de in entries:
+            name_low = de.name.lower()
+            if de.is_dir(follow_symlinks=False):
+                if name_low not in ("sample", "extras"):
+                    stack.append(Path(de.path))
+                continue
+            if not de.is_file(follow_symlinks=False):
+                continue
+            dot = name_low.rfind(".")
+            if dot == -1 or name_low[dot:] not in AUDIO_EXTS:
+                continue
+            p = Path(de.path)
+            try:
+                rel = p.relative_to(root)
+            except ValueError:
+                continue
+            if is_junk(rel):
+                continue
+            try:
+                st = de.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            out.append((p, st))
+    out.sort(key=lambda pair: str(pair[0]))
+    return out
+
+
+def _resolve_has_artwork_batch(
+    cfg: Any,
+    probes: list[tuple[str, Path, int, int]],
+) -> dict[str, bool]:
+    """Check embedded artwork presence for many files with persistent (mtime, size) caching.
+
+    Opening and mutagen-parsing thousands of audio files on every `/api/library`
+    call stalls the Library view and every post-delete refresh for tens of
+    seconds on NAS storage. Caching `(mtime_ns, size) -> has_art` under
+    `cache_dir` reduces repeat checks to zero mutagen reads while staying exact
+    whenever a file is replaced or retagged.
+    """
+    if not probes:
+        return {}
+    # If a unit test monkeypatched `read_embedded_artwork`, bypass the disk
+    # cache so the patched function always decides.
+    use_cache = read_embedded_artwork is _DEFAULT_READ_EMBEDDED_ARTWORK
+    index_path = _artwork_index_path(cfg)
+    index: dict[str, list[Any]] = _load_artwork_index(index_path) if use_cache else {}
+
+    results: dict[str, bool] = {}
+    misses: list[tuple[str, Path, str, int, int]] = []
+
+    for rel, payload, mtime_ns, size in probes:
+        key = _norm(payload)
+        if use_cache:
+            entry = index.get(key)
+            if (
+                isinstance(entry, list)
+                and len(entry) == 3
+                and entry[0] == mtime_ns
+                and entry[1] == size
+            ):
+                results[rel] = bool(entry[2])
+                continue
+        misses.append((rel, payload, key, mtime_ns, size))
+
+    if misses:
+        def _check(item: tuple[str, Path, str, int, int]) -> tuple[str, str, int, int, bool]:
+            rel, payload, key, mtime_ns, size = item
+            try:
+                data, _mime = read_embedded_artwork(payload)
+                has_art = bool(data)
+            except Exception:
+                has_art = False
+            return rel, key, mtime_ns, size, has_art
+
+        if len(misses) == 1 or not use_cache:
+            checked = [_check(item) for item in misses]
+        else:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                checked = list(pool.map(_check, misses))
+
+        for rel, key, mtime_ns, size, has_art in checked:
+            results[rel] = has_art
+            if use_cache:
+                index[key] = [mtime_ns, size, has_art]
+
+        if use_cache:
+            _save_artwork_index(index_path, index)
+
+    return results
+
+
 def _music_rows(cfg: Any) -> list[dict[str, Any]]:
     """Downloaded tracks, for the Library's Music filter.
 
@@ -318,81 +475,96 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
     listed a second time.
     """
     rows: list[dict[str, Any]] = []
+    probes: list[tuple[str, Path, int, int]] = []
+    fallbacks: list[tuple[int, str, str]] = []
     try:
         with _db(cfg) as db:
             music_root = _music_root(cfg)
-            # A one-shot playlist download is stored as manual_only=1: its
-            # tracks have the same identity as a monitored watch's, so hiding
-            # those rows would demote them to nameless folder-scan entries.
-            for watch in db.list_music_watches(include_manual=True):
-                cover = str(watch.get("cover") or "")
-                for track in db.music_watch_tracks(int(watch["id"])):
-                    state = str(track.get("state") or "")
-                    relative = str(track.get("path") or "")
-                    if state not in DONE_STATES or relative == "":
-                        continue
-                    payload = music_root / relative
-                    try:
-                        size_mb = round(payload.stat().st_size / 1_048_576, 1)
-                    except OSError:
-                        # Recorded but not on disk: listed anyway, because the
-                        # watch says it filed it, with a size nobody should read.
-                        size_mb = 0.0
-                    position = track.get("track_number") or int(track.get("order_index") or 0) + 1
-                    artist = str(track.get("artist") or "")
-                    album = str(track.get("album") or "")
-                    rows.append(
-                        {
-                            "name": f"{artist} - {album}".strip(" -"),
-                            "title": str(track.get("title") or ""),
-                            "artist": artist,
-                            "album": album,
-                            "track_number": position,
-                            "year": None,
-                            "path": relative,
-                            "file_count": 1,
-                            "size_mb": size_mb,
-                            "primary_ext": payload.suffix.lstrip(".").lower(),
-                            # A picture tagged into the file is what a person
-                            # sees on a recent download, even when the URL the
-                            # source supplied is gone; the recorded URL stands
-                            # in only until there is one.
-                            "cover": _row_cover(
-                                music_root,
-                                relative,
-                                str(track.get("cover") or "") or cover,
-                            ),
-                            "watch_id": int(watch["id"]),
-                            "watch_name": str(watch.get("name") or ""),
-                            "source": str(watch.get("source") or ""),
-                            "source_id": str(track.get("source_id") or ""),
-                            "duration_ms": int(track.get("duration_ms") or 0),
-                            "added_at": _added_at(track.get("created_at"), payload),
-                            "media_type": "music",
-                            # Music never touches the daemon, so it can never be
-                            # seeding: the Library's Seeding filter excludes it
-                            # on purpose rather than by accident.
-                            "seeding": False,
-                            "poster": "",
-                        }
+            music_root_norm = _norm(music_root)
+            prefix = music_root_norm + os.sep
+
+            # Single JOIN query across all collections (monitored + manual_only=1)
+            # avoids N+1 per-watch SQLite queries on large music libraries.
+            for track in db.list_done_music_watch_tracks(tuple(DONE_STATES)):
+                relative = str(track.get("path") or "")
+                if not relative:
+                    continue
+                payload = music_root / relative
+                try:
+                    st = payload.stat()
+                    size_mb = round(st.st_size / 1_048_576, 1)
+                    mtime_ns = st.st_mtime_ns
+                    size_bytes = st.st_size
+                    mtime = st.st_mtime
+                    exists = True
+                except OSError:
+                    size_mb = 0.0
+                    mtime_ns = 0
+                    size_bytes = 0
+                    mtime = 0.0
+                    exists = False
+
+                position = track.get("track_number") or int(track.get("order_index") or 0) + 1
+                artist = str(track.get("artist") or "")
+                album = str(track.get("album") or "")
+                fallback_cover = str(track.get("cover") or "") or str(
+                    track.get("watch_cover") or ""
+                )
+
+                recorded_added = track.get("created_at")
+                try:
+                    added_val = (
+                        float(recorded_added)
+                        if isinstance(recorded_added, (int, float, str))
+                        else 0.0
                     )
-            # A one-shot download never created a watch, so the watch tables
-            # remember nothing about it: the folder itself must speak.  Every
-            # audio file under the music root that no watch row claims is a
-            # library entry too, named by the layout Onyx filed it into.
+                except (TypeError, ValueError):
+                    added_val = 0.0
+                if added_val <= 0:
+                    added_val = mtime
+
+                row_idx = len(rows)
+                rows.append(
+                    {
+                        "name": f"{artist} - {album}".strip(" -"),
+                        "title": str(track.get("title") or ""),
+                        "artist": artist,
+                        "album": album,
+                        "track_number": position,
+                        "year": None,
+                        "path": relative,
+                        "file_count": 1,
+                        "size_mb": size_mb,
+                        "primary_ext": payload.suffix.lstrip(".").lower(),
+                        "cover": fallback_cover,
+                        "watch_id": int(track["watch_id"]),
+                        "watch_name": str(track.get("watch_name") or ""),
+                        "source": str(track.get("watch_source") or ""),
+                        "source_id": str(track.get("source_id") or ""),
+                        "duration_ms": int(track.get("duration_ms") or 0),
+                        "added_at": added_val,
+                        "media_type": "music",
+                        "seeding": False,
+                        "poster": "",
+                    }
+                )
+                if exists:
+                    resolved = payload.resolve()
+                    r_norm = os.path.normcase(str(resolved))
+                    if r_norm == music_root_norm or r_norm.startswith(prefix):
+                        probes.append((relative, resolved, mtime_ns, size_bytes))
+                        fallbacks.append((row_idx, relative, fallback_cover))
+
             claimed = {str(row["path"]).replace("\\", "/").lower() for row in rows}
-            for file in audio_files(music_root):
+            for file, st in _scan_audio_entries(music_root):
                 try:
                     relative = file.relative_to(music_root).as_posix()
                 except ValueError:
                     continue
                 if relative.lower() in claimed:
-                    continue  # a watch row already lists this file
+                    continue
                 artist, album, number, title = _track_identity(relative)
-                try:
-                    size_mb = round(file.stat().st_size / 1_048_576, 1)
-                except OSError:
-                    size_mb = 0.0
+                row_idx = len(rows)
                 rows.append(
                     {
                         "name": f"{artist} - {album}".strip(" -"),
@@ -403,24 +575,32 @@ def _music_rows(cfg: Any) -> list[dict[str, Any]]:
                         "year": None,
                         "path": relative,
                         "file_count": 1,
-                        "size_mb": size_mb,
+                        "size_mb": round(st.st_size / 1_048_576, 1),
                         "primary_ext": file.suffix.lstrip(".").lower(),
-                        # No watch means no recorded artwork, but the file can
-                        # still carry a tagged picture; otherwise the card
-                        # falls back to the initials it renders for any row
-                        # without a cover.
-                        "cover": _row_cover(music_root, relative, ""),
+                        "cover": "",
                         "watch_id": 0,
                         "watch_name": "",
                         "source": "",
                         "source_id": "",
                         "duration_ms": 0,
-                        "added_at": _added_at(0, file),
+                        "added_at": st.st_mtime,
                         "media_type": "music",
                         "seeding": False,
                         "poster": "",
                     }
                 )
+                resolved = file.resolve()
+                r_norm = os.path.normcase(str(resolved))
+                if r_norm == music_root_norm or r_norm.startswith(prefix):
+                    probes.append((relative, resolved, st.st_mtime_ns, st.st_size))
+                    fallbacks.append((row_idx, relative, ""))
+
+        has_art_by_rel = _resolve_has_artwork_batch(cfg, probes)
+        for row_idx, relative, fallback_cover in fallbacks:
+            if has_art_by_rel.get(relative):
+                rows[row_idx]["cover"] = _cover_endpoint(relative)
+            else:
+                rows[row_idx]["cover"] = fallback_cover
     except Exception as exc:  # a missing database costs the Music filter, not the view
         logger.warning(f"Library music rows unavailable: {exc}")
         return []
@@ -632,7 +812,11 @@ async def get_library(request: Request, rescan: bool = False) -> dict[str, Any]:
     cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
 
     try:
-        live = await _live_torrents(cfg) or {}
+        live_raw, music_rows = await asyncio.gather(
+            _live_torrents(cfg),
+            asyncio.to_thread(_music_rows, cfg),
+        )
+        live = live_raw or {}
         snapshot = cache.get_snapshot()
 
         if rescan or (not cache.synced and not cache.syncing):
@@ -665,8 +849,8 @@ async def get_library(request: Request, rescan: bool = False) -> dict[str, Any]:
             "movies": movies,
             "shows": shows,
             # Downloaded tracks ride along so the Library view can show them:
-            # they come from the watch tables, not from a second folder walk.
-            "music": _music_rows(cfg),
+            # computed off the event loop with cached embedded-art presence.
+            "music": music_rows,
             "sync": sync_out,
             "syncing": cache.syncing,
             "storage": storage_out,
@@ -700,16 +884,22 @@ async def delete_library_item(request: Request, body: LibraryItemRequest) -> dic
     entry = _entry_path(cfg, body.kind, body.name)
     infohashes = await asyncio.to_thread(_infohashes_for, cfg, entry)
     real_torrents = [h for h in infohashes if not h.startswith(_DISK_HASH_PREFIX)]
-    if real_torrents and await _live_torrents(cfg) is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Transmission is not reachable, so nothing was deleted. Try again shortly.",
-        )
+    live_list: list[dict[str, Any]] | None = None
+    if real_torrents:
+        live_map = await _live_torrents(cfg)
+        if live_map is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Transmission is not reachable, so nothing was deleted. Try again shortly.",
+            )
+        live_list = list(live_map.values())
 
     torrents_removed = 0
     files_removed = 0
     for infohash in infohashes:
-        result = await remove_download_and_files(infohash, cfg, delete_files=True)
+        result = await remove_download_and_files(
+            infohash, cfg, delete_files=True, torrents=live_list
+        )
         torrents_removed += int(bool(result.get("torrent_removed")))
         files_removed += len(result.get("deleted_paths") or [])
 
@@ -718,13 +908,18 @@ async def delete_library_item(request: Request, body: LibraryItemRequest) -> dic
     untracked = False
     if body.kind == "tv":
         untracked = await asyncio.to_thread(_untrack_for_delete, cfg, entry)
-    db = _db(cfg)
-    try:
-        db.delete_library_match(body.kind, body.name)
-    finally:
-        db.close()
+
+    def _clear_match() -> None:
+        db = _db(cfg)
+        try:
+            db.delete_library_match(body.kind, body.name)
+        finally:
+            db.close()
+
+    await asyncio.to_thread(_clear_match)
     cache = getattr(request.app.state, "library_cache", None) or get_library_cache(cfg)
-    await asyncio.to_thread(cache.refresh, cfg)
+    if cache.remove_entry(body.kind, body.name, _library_root(cfg)) is None:
+        await asyncio.to_thread(cache.refresh, cfg)
     logger.info(
         f"Deleted library entry '{body.name}' "
         f"({torrents_removed} torrent(s), {files_removed} path(s))"

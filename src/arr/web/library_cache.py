@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 from arr.config.settings import Config
 from arr.db import normalize_title
-from arr.importer.layout import MEDIA_EXTS, media_files
+from arr.importer.layout import MEDIA_EXTS
 from arr.metadata.posters import PosterResolver
 from arr.pipeline import _db, _library_root, _parse_title_year
 
@@ -51,19 +51,46 @@ def _disk_space(root: Path) -> dict[str, int]:
         return {"free_bytes": 0, "total_bytes": 0}
 
 
+def _scandir_media(entry: Path) -> list[tuple[Path, int]]:
+    """Fast recursive os.scandir walk returning (path, size_bytes) for media files."""
+    results: list[tuple[Path, int]] = []
+    stack = [entry]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for de in entries:
+            name_low = de.name.lower()
+            if de.is_dir(follow_symlinks=False):
+                if name_low not in ("sample", "extras") and not name_low.startswith("."):
+                    stack.append(Path(de.path))
+                continue
+            if not de.is_file(follow_symlinks=False):
+                continue
+            dot = name_low.rfind(".")
+            if dot == -1 or name_low[dot:] not in MEDIA_EXTS:
+                continue
+            try:
+                sz = de.stat(follow_symlinks=False).st_size
+            except OSError:
+                sz = 0
+            results.append((Path(de.path), sz))
+    results.sort(key=lambda pair: str(pair[0]))
+    return results
+
+
 def _scan_dir_media(entry: Path) -> tuple[int, float, str]:
     """Single-pass stat summary for a movie folder."""
-    files = media_files(entry)
+    files = _scandir_media(entry)
     if not files:
         return 0, 0.0, ""
     total_bytes = 0
     max_size = -1
     main_ext = ""
-    for f in files:
-        try:
-            sz = f.stat().st_size
-        except OSError:
-            sz = 0
+    for f, sz in files:
         total_bytes += sz
         if sz > max_size:
             max_size = sz
@@ -471,7 +498,7 @@ def build_snapshot(
             if _is_raw(entry):
                 continue
 
-            files = media_files(entry)
+            files = [p for p, _sz in _scandir_media(entry)]
             seasons = sorted({p.parent.name for p in files if "season" in p.parent.name.lower()})
             parsed_title, parsed_year = _parse_title_year(entry.name)
             title = parsed_title or entry.name
@@ -614,6 +641,109 @@ class LibraryCache:
         with self._lock:
             self._snapshot = snap
         return snap
+
+    def remove_entry(self, kind: str, name: str, lib_root: Path) -> LibrarySnapshot | None:
+        """O(1) incremental snapshot update after deleting a movie or TV show.
+
+        Avoids re-walking the entire movies/ and tv-shows/ disk trees when a
+        single library title was just deleted.
+        """
+        with self._lock:
+            snap = self._snapshot
+            if snap is None:
+                return None
+            if kind == "movie":
+                movies = [m for m in snap.movies if m.get("name") != name]
+                movie_infohashes = {
+                    k: v for k, v in snap.movie_infohashes.items() if k != name
+                }
+                movie_paths = {k: v for k, v in snap.movie_paths.items() if k != name}
+                movie_by_norm = {
+                    k: v for k, v in snap.movie_by_norm.items() if v.get("name") != name
+                }
+                movie_by_norm_year = {
+                    k: v for k, v in snap.movie_by_norm_year.items() if v.get("name") != name
+                }
+                movie_by_imdb = {
+                    k: v for k, v in snap.movie_by_imdb.items() if v.get("name") != name
+                }
+                updated = LibrarySnapshot(
+                    movies=movies,
+                    shows=snap.shows,
+                    movie_infohashes=movie_infohashes,
+                    show_infohashes=snap.show_infohashes,
+                    movie_by_norm=movie_by_norm,
+                    movie_by_norm_year=movie_by_norm_year,
+                    movie_by_imdb=movie_by_imdb,
+                    movie_paths=movie_paths,
+                    show_by_norm=snap.show_by_norm,
+                    show_by_tmdb=snap.show_by_tmdb,
+                    show_episodes_by_norm=snap.show_episodes_by_norm,
+                    show_episode_paths=snap.show_episode_paths,
+                    queued_movies=snap.queued_movies,
+                    queued_movie_imdbs=snap.queued_movie_imdbs,
+                    queued_tv=snap.queued_tv,
+                    monitored_by_norm=snap.monitored_by_norm,
+                    monitored_by_tmdb=snap.monitored_by_tmdb,
+                    disk_space=_disk_space(lib_root),
+                    built_at=time.time(),
+                    sync_stats=snap.sync_stats,
+                )
+            else:
+                removed_shows = [s for s in snap.shows if s.get("name") == name]
+                shows = [s for s in snap.shows if s.get("name") != name]
+                removed_norms = {
+                    k for k, v in snap.show_by_norm.items() if v.get("name") == name
+                }
+                removed_tmdbs = {
+                    int(s["tmdb_id"]) for s in removed_shows if s.get("tmdb_id") is not None
+                }
+                updated = LibrarySnapshot(
+                    movies=snap.movies,
+                    shows=shows,
+                    movie_infohashes=snap.movie_infohashes,
+                    show_infohashes={
+                        k: v for k, v in snap.show_infohashes.items() if k != name
+                    },
+                    movie_by_norm=snap.movie_by_norm,
+                    movie_by_norm_year=snap.movie_by_norm_year,
+                    movie_by_imdb=snap.movie_by_imdb,
+                    movie_paths=snap.movie_paths,
+                    show_by_norm={
+                        k: v for k, v in snap.show_by_norm.items() if k not in removed_norms
+                    },
+                    show_by_tmdb={
+                        k: v for k, v in snap.show_by_tmdb.items() if k not in removed_tmdbs
+                    },
+                    show_episodes_by_norm={
+                        k: v
+                        for k, v in snap.show_episodes_by_norm.items()
+                        if k not in removed_norms
+                    },
+                    show_episode_paths={
+                        k: v
+                        for k, v in snap.show_episode_paths.items()
+                        if k not in removed_norms
+                    },
+                    queued_movies=snap.queued_movies,
+                    queued_movie_imdbs=snap.queued_movie_imdbs,
+                    queued_tv=snap.queued_tv,
+                    monitored_by_norm={
+                        k: v
+                        for k, v in snap.monitored_by_norm.items()
+                        if k not in removed_norms
+                    },
+                    monitored_by_tmdb={
+                        k: v
+                        for k, v in snap.monitored_by_tmdb.items()
+                        if k not in removed_tmdbs
+                    },
+                    disk_space=_disk_space(lib_root),
+                    built_at=time.time(),
+                    sync_stats=snap.sync_stats,
+                )
+            self._snapshot = updated
+            return updated
 
     def invalidate(self) -> None:
         with self._lock:

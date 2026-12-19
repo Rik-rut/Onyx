@@ -475,11 +475,9 @@ def prune_empty_dirs(start: Path, stop_at: Path) -> int:
     except OSError:
         return 0
     # Only walk directories that live strictly below the boundary directory.
+    # `cur.rmdir()` atomically refuses any non-empty directory (including folders
+    # containing audio files), so no recursive subtree scan is needed.
     while cur != stop and stop in cur.parents:
-        if audio_files(cur):
-            # Audio-aware scan: a folder of audio files is populated, so an
-            # album folder is never pruned as "empty".
-            break
         try:
             cur.rmdir()
         except OSError:

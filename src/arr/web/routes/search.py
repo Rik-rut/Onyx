@@ -181,13 +181,28 @@ async def search_tv(
 
 
 @router.get("/tv/{show_id}/details")
-async def get_tv_details(request: Request, show_id: int) -> dict[str, Any]:
+async def get_tv_details(request: Request, show_id: str) -> dict[str, Any]:
+    from arr.web.library_cache import get_library_cache
+
     cfg = request.app.state.cfg
     tvmaze = TvmazeClient(cfg)
-    logger.info(f"Fetching TV show details for show ID {show_id}")
+    raw_id = str(show_id).strip()
+    if raw_id.isdigit():
+        numeric_id = int(raw_id)
+    elif raw_id.startswith("tt"):
+        resolved = await asyncio.to_thread(tvmaze.lookup_by_imdb, raw_id)
+        if resolved is None or not resolved.get("id"):
+            raise HTTPException(
+                status_code=404, detail=f"TV show not found on TVMaze for {raw_id}"
+            )
+        numeric_id = int(resolved["id"])
+    else:
+        raise HTTPException(status_code=404, detail=f"Invalid TV show ID: {raw_id}")
+
+    logger.info(f"Fetching TV show details for show ID {numeric_id}")
     try:
-        series = await asyncio.to_thread(tvmaze.tv_details, show_id)
-        raw_episodes = await asyncio.to_thread(tvmaze._get, f"/shows/{show_id}/episodes")
+        series = await asyncio.to_thread(tvmaze.tv_details, numeric_id)
+        raw_episodes = await asyncio.to_thread(tvmaze._get, f"/shows/{numeric_id}/episodes")
         episodes_list = raw_episodes if isinstance(raw_episodes, list) else []
 
         seasons_dict: dict[int, list[dict[str, Any]]] = {}
@@ -214,15 +229,25 @@ async def get_tv_details(request: Request, show_id: int) -> dict[str, Any]:
         # R3.2: flag episodes that are already on disk and report library status.
         availability: dict[str, Any] = {}
         try:
-            availability = await asyncio.to_thread(
-                check_media_availability,
-                cfg,
-                media_type="tv",
-                title=series.title,
-                year=series.year,
-                imdb_id=series.imdb_id,
-                tmdb_id=series.tmdb_id,
-            )
+            snapshot = get_library_cache(cfg).get_snapshot()
+            if snapshot is not None:
+                availability = snapshot.availability(
+                    media_type="tv",
+                    title=series.title,
+                    year=series.year,
+                    imdb_id=series.imdb_id,
+                    tmdb_id=series.tmdb_id,
+                )
+            else:
+                availability = await asyncio.to_thread(
+                    check_media_availability,
+                    cfg,
+                    media_type="tv",
+                    title=series.title,
+                    year=series.year,
+                    imdb_id=series.imdb_id,
+                    tmdb_id=series.tmdb_id,
+                )
         except Exception as e:
             logger.debug(f"Availability check failed for '{series.title}': {e}")
             availability = {}
@@ -239,14 +264,14 @@ async def get_tv_details(request: Request, show_id: int) -> dict[str, Any]:
         # plus "More Like This" recommendations, degrading safely offline.
         show_meta: dict[str, Any] = {}
         try:
-            show_meta = await asyncio.to_thread(tvmaze.tv_show_summary, show_id)
+            show_meta = await asyncio.to_thread(tvmaze.tv_show_summary, numeric_id)
         except Exception as e:
-            logger.debug(f"TVMaze summary unavailable for {show_id}: {e}")
+            logger.debug(f"TVMaze summary unavailable for {numeric_id}: {e}")
         similar: list[dict[str, Any]] = []
         try:
-            similar = await asyncio.to_thread(tvmaze.similar_shows, show_id, 10)
+            similar = await asyncio.to_thread(tvmaze.similar_shows, numeric_id, 10)
         except Exception as e:
-            logger.debug(f"TVMaze similar lookup failed for {show_id}: {e}")
+            logger.debug(f"TVMaze similar lookup failed for {numeric_id}: {e}")
         similar = await asyncio.to_thread(annotate_availability, cfg, similar, "tv")
 
         return {

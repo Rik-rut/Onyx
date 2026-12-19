@@ -461,6 +461,22 @@ class ImdbClient:
             if mem is not None and mem[0] == mtime and (now - mem[1]) <= min(ttl, 600.0):
                 return [dict(row) for row in mem[2]]
 
+            # Live trending charts: IMDb's /chart/moviemeter/ and /chart/tvmeter/
+            # sit behind an AWS WAF JS challenge that frequently fails in headless
+            # containers, dropping users onto the static curated fallback of old
+            # classics. Cinemeta provides keyless, real-time trending JSON with no
+            # WAF; fall back to IMDb scraping and then curated only if unreachable.
+            if path in ("/chart/moviemeter/", "/chart/tvmeter/"):
+                from arr.metadata.cinemeta import CinemetaClient, CinemetaError
+
+                try:
+                    live_items = CinemetaClient(self.cfg).trending_raw(media_type, pages=2)
+                except CinemetaError:
+                    live_items = []
+                if live_items:
+                    _CHART_MEM[mem_key] = (mtime, now, [dict(row) for row in live_items])
+                    return live_items
+
         try:
             html = self._cached_get(key, f"{self.base}{path}")
         except ImdbError:

@@ -169,6 +169,22 @@ export function invalidate(): void {
   cache.cached = null;
 }
 
+export function removeLocalEntry(kind: 'movie' | 'tv', name: string): void {
+  const current = cache.cached;
+  if (!current) return;
+  cache.cached = {
+    ...current,
+    movies:
+      kind === 'movie'
+        ? current.movies.filter((item) => item.name !== name)
+        : current.movies,
+    shows:
+      kind === 'tv'
+        ? current.shows.filter((item) => item.name !== name)
+        : current.shows,
+  };
+}
+
 export function localMatches(query: string, limit = 8): LocalLibraryMatch[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [];

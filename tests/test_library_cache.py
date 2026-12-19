@@ -163,3 +163,60 @@ def test_annotate_availability_uses_snapshot_without_disk_fallback(tmp_path: Pat
         )
     assert annotated[0]["in_library"] is True
     assert annotated[0]["library_status"] == "available"
+
+
+def test_library_cache_remove_entry_updates_snapshot_in_place(tmp_path: Path) -> None:
+    cfg = make_cfg(tmp_path)
+    for show_name in ("Alpha (2020)", "Beta (2021)"):
+        season = Path(cfg.get("library_root")) / "tv-shows" / show_name / "Season 01"
+        season.mkdir(parents=True)
+        (season / f"{show_name[:4]} - S01E01.mkv").write_bytes(b"a" * 64)
+
+    cache = get_library_cache(cfg)
+    cache.invalidate()
+    snap = cache.refresh(cfg)
+    assert [s["name"] for s in snap.shows] == ["Alpha (2020)", "Beta (2021)"]
+
+    updated = cache.remove_entry("tv", "Alpha (2020)", Path(cfg.get("library_root")))
+    assert updated is not None
+    assert [s["name"] for s in updated.shows] == ["Beta (2021)"]
+    assert updated.availability(media_type="tv", title="Alpha")["in_library"] is False
+    assert updated.availability(media_type="tv", title="Beta")["in_library"] is True
+
+
+def test_music_artwork_index_avoids_repeat_mutagen_reads(tmp_path: Path) -> None:
+    """Repeat /api/library calls reuse cached (mtime_ns, size) artwork presence."""
+    from unittest.mock import patch
+
+    from arr.web.routes import library as lib_routes
+
+    cfg = Config(
+        values=dict(
+            DEFAULTS,
+            cache_dir=str(tmp_path / "cache"),
+            download_root=str(tmp_path / "downloads"),
+            library_root=str(tmp_path / "downloads"),
+        )
+    )
+    track = Path(cfg.get("library_root")) / "music" / "Mix" / "Artist - Song.mp3"
+    track.parent.mkdir(parents=True)
+    track.write_bytes(b"fake-audio-data")
+
+    calls = 0
+    real_fn = lib_routes._DEFAULT_READ_EMBEDDED_ARTWORK
+
+    def counting_reader(path: Path) -> tuple[bytes, str]:
+        nonlocal calls
+        calls += 1
+        return real_fn(path)
+
+    with (
+        patch.object(lib_routes, "read_embedded_artwork", counting_reader),
+        patch.object(lib_routes, "_DEFAULT_READ_EMBEDDED_ARTWORK", counting_reader),
+    ):
+        first = lib_routes._music_rows(cfg)
+        second = lib_routes._music_rows(cfg)
+
+    assert len(first) == 1 and len(second) == 1
+    assert calls == 1  # second call hit the persistent artwork index with 0 file parses
+

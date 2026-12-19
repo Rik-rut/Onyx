@@ -59,7 +59,8 @@ class TvmazeClient:
     def __init__(self, cfg, cache_dir: Path | None = None):
         self.cfg = cfg
         self.base = str(cfg.get("tvmaze_base_url", "https://api.tvmaze.com")).rstrip("/")
-        self.cache_dir = cache_dir or Path(".cache") / "arr" / "tvmaze"
+        cache_root = Path(str(cfg.get("cache_dir") or ".cache/arr"))
+        self.cache_dir = cache_dir or cache_root / "tvmaze"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def _cache_path(self, path: str, params: dict) -> Path:
@@ -81,7 +82,7 @@ class TvmazeClient:
         if cp.exists() and (time.time() - cp.stat().st_mtime) <= ttl:
             return json.loads(cp.read_text(encoding="utf-8"))
         try:
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=15.0, follow_redirects=True) as client:
                 resp = client.get(f"{self.base}{path}", params=params)
             if resp.status_code == 429:
                 raise TvmazeError("TVMaze rate limited (429)")
@@ -147,6 +148,19 @@ class TvmazeClient:
     def search_tv(self, query: str) -> dict | None:
         shows = self.search_tv_shows(query)
         return shows[0] if shows else None
+
+    def lookup_by_imdb(self, imdb_id: str) -> dict | None:
+        """Exact TVMaze show lookup by IMDb ID (/lookup/shows?imdb=tt...)."""
+        iid = str(imdb_id or "").strip()
+        if not iid.startswith("tt"):
+            return None
+        try:
+            data = self._get("/lookup/shows", {"imdb": iid})
+        except TvmazeError:
+            return None
+        if not isinstance(data, dict) or not data.get("id"):
+            return None
+        return self._catalog_item(data)
 
     def tv_details(self, tmdb_id: int) -> Series:
         data = self._get(f"/shows/{tmdb_id}")

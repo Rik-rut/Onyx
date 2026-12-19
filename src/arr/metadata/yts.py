@@ -6,6 +6,7 @@ through the existing YTS indexer. Pages are cached on disk like the other client
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import time
@@ -25,18 +26,20 @@ class YtsCatalog:
     def __init__(self, cfg: Any, cache_dir: Path | None = None) -> None:
         self.cfg = cfg
         self.base = str(cfg.get("yts_base_url", "https://yts.lt")).rstrip("/")
-        self.cache_dir = cache_dir or Path(".cache") / "arr" / "yts"
+        cache_root = Path(str(cfg.get("cache_dir") or ".cache/arr"))
+        self.cache_dir = cache_dir or cache_root / "yts"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def browse(
         self, *, genre: str | None, page: int, limit: int = 20, sort: str = "popular"
     ) -> tuple[list[dict[str, Any]], int]:
         """One page of movies ordered by popularity, rating, or newest. Returns (items, total)."""
+        sort_key = str(sort or "popular").lower()
         sort_map = {"popular": "download_count", "rating": "rating", "newest": "year"}
         params: dict[str, Any] = {
             "page": max(1, page),
             "limit": limit,
-            "sort_by": sort_map.get(str(sort or "popular").lower(), "download_count"),
+            "sort_by": sort_map.get(sort_key, "download_count"),
             "order_by": "desc",
         }
         if genre:
@@ -44,7 +47,15 @@ class YtsCatalog:
         data = self._get(params)
         movies = data.get("movies") or []
         total = int(data.get("movie_count") or 0)
-        return [self._item(m) for m in movies if isinstance(m, dict)], total
+        items = [self._item(m) for m in movies if isinstance(m, dict)]
+        if sort_key == "newest":
+            current_year = datetime.datetime.now(datetime.UTC).year
+            filtered = [
+                m for m in items if not isinstance(m.get("year"), int) or m["year"] <= current_year
+            ]
+            if filtered:
+                items = filtered
+        return items, total
 
     def _get(self, params: dict[str, Any]) -> dict[str, Any]:
         cache_file = self._cache_path(params)

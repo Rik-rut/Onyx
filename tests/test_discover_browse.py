@@ -11,6 +11,7 @@ import respx
 from starlette.testclient import TestClient
 
 from arr.config.settings import DEFAULTS, Config
+from arr.metadata.cinemeta import CinemetaError
 from arr.metadata.tvmaze import TvmazeClient
 from arr.metadata.yts import YtsCatalog, YtsError
 from arr.web.app import create_app
@@ -215,35 +216,74 @@ def test_tv_browse_filters_by_genre_before_paging(tmp_path: Path) -> None:
 def test_discover_browse_returns_an_annotated_page_with_has_more(
     client: TestClient,
 ) -> None:
-    with patch("arr.metadata.yts.YtsCatalog.browse", return_value=([_movie()], 45)) as browse:
+    with patch(
+        "arr.metadata.cinemeta.CinemetaClient.browse",
+        return_value=([_movie()], 45, True),
+    ) as browse:
         resp = client.get("/api/discover/browse?media_type=movie&genre=Sci-Fi&page=2")
     assert resp.status_code == 200
     data = resp.json()
     assert data["media_type"] == "movie"
     assert data["genre"] == "Sci-Fi"
     assert data["page"] == 2
-    assert data["has_more"] is True  # 2 pages of 20 cover 40 of 45 titles
+    assert data["has_more"] is True
     assert data["items"][0]["title"] == "Interstellar"
     assert data["items"][0]["in_library"] is False
-    assert browse.call_args.kwargs == {"genre": "Sci-Fi", "page": 2, "limit": 20}
+    assert browse.call_args.args == ("movie",)
+    assert browse.call_args.kwargs == {
+        "genre": "Sci-Fi",
+        "sort": "popular",
+        "page": 2,
+        "limit": 20,
+    }
 
 
 def test_discover_browse_last_page_has_no_more(client: TestClient) -> None:
-    with patch("arr.metadata.yts.YtsCatalog.browse", return_value=([_movie()], 21)):
+    with patch(
+        "arr.metadata.cinemeta.CinemetaClient.browse",
+        return_value=([_movie()], 21, False),
+    ):
         data = client.get("/api/discover/browse?media_type=movie&page=2").json()
     assert data["has_more"] is False
 
 
 def test_discover_browse_empty_page_never_asks_for_more(client: TestClient) -> None:
-    with patch("arr.metadata.yts.YtsCatalog.browse", return_value=([], 0)):
+    with patch(
+        "arr.metadata.cinemeta.CinemetaClient.browse",
+        return_value=([], 0, False),
+    ):
         data = client.get("/api/discover/browse?media_type=movie&genre=Anime").json()
     assert data["items"] == []
     assert data["has_more"] is False
 
 
-def test_discover_browse_serves_shows_from_tvmaze(client: TestClient) -> None:
-    show = {"id": 3, "title": "Space Show", "year": 2020, "media_type": "tv", "genres": []}
-    with patch("arr.metadata.tvmaze.TvmazeClient.browse_tv", return_value=([show], 1)) as browse:
+def test_discover_browse_falls_back_to_yts_when_cinemeta_down(client: TestClient) -> None:
+    with (
+        patch(
+            "arr.metadata.cinemeta.CinemetaClient.browse",
+            side_effect=CinemetaError("down"),
+        ),
+        patch("arr.metadata.yts.YtsCatalog.browse", return_value=([_movie()], 45)) as browse,
+    ):
+        resp = client.get("/api/discover/browse?media_type=movie&genre=Sci-Fi&page=2")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["has_more"] is True
+    assert data["items"][0]["title"] == "Interstellar"
+    assert browse.call_args.kwargs == {"genre": "Sci-Fi", "page": 2, "limit": 20}
+
+
+def test_discover_browse_serves_shows_from_cinemeta_and_falls_back_to_tvmaze(
+    client: TestClient,
+) -> None:
+    show = {"id": 3, "title": "Space Show", "year": 2026, "media_type": "tv", "genres": []}
+    with (
+        patch(
+            "arr.metadata.cinemeta.CinemetaClient.browse",
+            side_effect=CinemetaError("down"),
+        ),
+        patch("arr.metadata.tvmaze.TvmazeClient.browse_tv", return_value=([show], 1)) as browse,
+    ):
         data = client.get("/api/discover/browse?media_type=tv&genre=Sci-Fi&page=1").json()
     assert data["media_type"] == "tv"
     assert data["has_more"] is False
@@ -256,7 +296,10 @@ def test_discover_browse_marks_titles_already_on_disk(client: TestClient, test_c
     folder.mkdir(parents=True)
     (folder / "Interstellar (2014).mkv").write_bytes(b"x" * 256)
 
-    with patch("arr.metadata.yts.YtsCatalog.browse", return_value=([_movie()], 1)):
+    with patch(
+        "arr.metadata.cinemeta.CinemetaClient.browse",
+        return_value=([_movie()], 1, False),
+    ):
         data = client.get("/api/discover/browse?media_type=movie").json()
 
     assert data["items"][0]["in_library"] is True
@@ -264,7 +307,13 @@ def test_discover_browse_marks_titles_already_on_disk(client: TestClient, test_c
 
 
 def test_discover_browse_reports_an_unreachable_catalogue(client: TestClient) -> None:
-    with patch("arr.metadata.yts.YtsCatalog.browse", side_effect=YtsError("down")):
+    with (
+        patch(
+            "arr.metadata.cinemeta.CinemetaClient.browse",
+            side_effect=CinemetaError("down"),
+        ),
+        patch("arr.metadata.yts.YtsCatalog.browse", side_effect=YtsError("down")),
+    ):
         resp = client.get("/api/discover/browse?media_type=movie")
     assert resp.status_code == 502
     assert "Could not load titles" in resp.json()["detail"]

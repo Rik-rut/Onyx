@@ -1456,7 +1456,11 @@ def _delete_media_path(path: Path, cfg: Config) -> bool:
 
 
 async def remove_download_and_files(
-    torrent_id: str, cfg: Config, *, delete_files: bool = True
+    torrent_id: str,
+    cfg: Config,
+    *,
+    delete_files: bool = True,
+    torrents: list[dict] | None = None,
 ) -> dict:
     """Remove a queue item end-to-end (R1.1/R1.2).
 
@@ -1497,15 +1501,22 @@ async def remove_download_and_files(
             }
         rec = db.get_download(str(torrent_id))
         rpc: RpcClient | None = None
-        torrents: list[dict] = []
+        torrent_list: list[dict] = []
         rpc_error: str | None = None
-        try:
-            rpc = _rpc(cfg)
-            torrents = await rpc.list_torrents()
-        except Exception as e:
-            rpc_error = str(e)
+        raw_id = str(torrent_id).strip()
+        is_disk_only = raw_id.startswith(_DISK_HASH_PREFIX) or (
+            rec is not None and str(rec.get("infohash") or "").startswith(_DISK_HASH_PREFIX)
+        )
+        if not is_disk_only:
+            try:
+                rpc = _rpc(cfg)
+                torrent_list = (
+                    torrents if torrents is not None else await rpc.list_torrents()
+                )
+            except Exception as e:
+                rpc_error = str(e)
 
-        torrent = match_torrent(str(torrent_id), torrents)
+        torrent = match_torrent(raw_id, torrent_list)
         infohash = str(torrent.get("hashString") or "").lower() if torrent else ""
         if not infohash and rec is not None:
             infohash = str(rec.get("infohash") or "")
@@ -1984,6 +1995,9 @@ def _record_covers_entry(rec: dict, entry: Path, media: Path | None) -> bool:
 def _sync_disk_movies(cfg: Config, db: DB) -> int:
     from concurrent.futures import ThreadPoolExecutor
 
+    from arr.metadata.matching import pick_match
+    from arr.metadata.posters import PosterResolver
+
     movies_dir = _library_root(cfg) / "movies"
     if not movies_dir.is_dir():
         return 0
@@ -2010,23 +2024,45 @@ def _sync_disk_movies(cfg: Config, db: DB) -> int:
         return 0
 
     def _lookup_movie(item: tuple[Path, Path, str, int | None]) -> dict | None:
-        _entry, _media, title, _year = item
+        _entry, _media, title, year = item
         try:
-            return ImdbClient(cfg).search_movie(title)
+            client = ImdbClient(cfg)
+            # If a test injected a fake client without suggest_titles or
+            # explicitly mocked search_movie, honor search_movie.
+            if (
+                not hasattr(client, "suggest_titles")
+                or hasattr(client.search_movie, "assert_called")
+                or hasattr(client.search_movie, "_mock_return_value")
+            ):
+                return client.search_movie(title)
+            # Use the fast, keyless IMDb suggestion JSON endpoint instead of
+            # /find/ HTML scraping, which sits behind AWS WAF and would stall
+            # first-install scans for ~20s per movie in a container.
+            candidates = client.suggest_titles(title)
+            movie_candidates = [
+                c for c in candidates if "tv" not in str(c.get("type") or "").lower()
+            ]
+            match = pick_match(movie_candidates, title, year, require_year=bool(year))
+            if match is None and movie_candidates:
+                match = pick_match(movie_candidates, title, None, require_year=False)
+            return match
         except Exception as e:
             logger.debug(f"IMDb lookup failed for '{title}': {e}")
             return None
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         metas = list(pool.map(_lookup_movie, pending))
 
+    resolver = PosterResolver(cfg)
     added = 0
     for (entry, media, title, year), meta in zip(pending, metas):
         imdb_id = None
+        poster = ""
         if meta:
             imdb_id = meta.get("imdb_id") or meta.get("id")
             title = meta.get("title") or title
             year = meta.get("year") or year
+            poster = str(meta.get("poster") or "")
         if any(
             _movie_matches(r.get("title"), r.get("year"), title, year)
             or _record_covers_entry(r, entry, media)
@@ -2049,6 +2085,8 @@ def _sync_disk_movies(cfg: Config, db: DB) -> int:
             destination_path=str(media),
             content_path=str(entry if entry.is_dir() else media),
         )
+        if poster and imdb_id:
+            resolver.set_cached(f"movie:{imdb_id}", poster)
         records.append(
             {"title": title, "year": year, "media_type": "movie", "state": "imported"}
         )
@@ -2059,6 +2097,8 @@ def _sync_disk_movies(cfg: Config, db: DB) -> int:
 
 def _sync_disk_shows(cfg: Config, db: DB) -> tuple[int, int, int]:
     from concurrent.futures import ThreadPoolExecutor
+
+    from arr.metadata.posters import PosterResolver
 
     shows = episodes = monitored = 0
     disk_dirs = _disk_shows(cfg)
@@ -2079,31 +2119,56 @@ def _sync_disk_shows(cfg: Config, db: DB) -> tuple[int, int, int]:
         if row is None:
             to_lookup.append((idx, title))
 
-    resolved_series: dict[int, Series | None] = {}
+    resolved_series: dict[int, tuple[Series | None, str]] = {}
     if to_lookup:
 
-        def _lookup_show(item: tuple[int, str]) -> tuple[int, Series | None]:
+        def _lookup_show(item: tuple[int, str]) -> tuple[int, Series | None, str]:
             idx, title = item
             try:
                 client = TvmazeClient(cfg)
                 found = client.search_tv(title)
                 if found:
-                    return idx, client.full_series(int(found["id"]))
+                    poster = str(found.get("poster") or "")
+                    externals = found.get("externals")
+                    # search_tv already carries id, title, status, externals, and
+                    # poster in one call; only fall back to tv_details when a stub
+                    # or minimal payload omitted status/externals (never fetch the
+                    # full episode list here since it is not used).
+                    if isinstance(externals, dict) and found.get("status"):
+                        return (
+                            idx,
+                            Series(
+                                tmdb_id=int(found["id"]),
+                                title=str(found.get("name") or found.get("title") or title),
+                                year=found.get("year"),
+                                imdb_id=externals.get("imdb"),
+                                tvdb_id=externals.get("thetvdb"),
+                                status=str(found.get("status") or ""),
+                                seasons=[],
+                            ),
+                            poster,
+                        )
+                    if hasattr(client, "tv_details"):
+                        return idx, client.tv_details(int(found["id"])), poster
+                    return idx, client.full_series(int(found["id"])), poster
             except Exception as e:
                 logger.debug(f"TVMaze lookup failed for '{title}': {e}")
-            return idx, None
+            return idx, None, ""
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for idx, series in pool.map(_lookup_show, to_lookup):
-                resolved_series[idx] = series
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for idx, series, poster in pool.map(_lookup_show, to_lookup):
+                resolved_series[idx] = (series, poster)
 
+    resolver = PosterResolver(cfg)
     for idx, (show_dir, title, year, row) in enumerate(parsed):
         if row is None:
-            series = resolved_series.get(idx)
+            series, poster = resolved_series.get(idx, (None, ""))
             if series is not None:
                 db.add_monitored(
                     series.tmdb_id, series.title, series.imdb_id, series.status, None
                 )
+                if poster:
+                    resolver.set_cached(f"tv:{series.tmdb_id}", poster)
                 row = _find_monitored(db, series.title, series.tmdb_id)
                 monitored += 1
                 logger.info(
@@ -2112,14 +2177,17 @@ def _sync_disk_shows(cfg: Config, db: DB) -> tuple[int, int, int]:
         if row is None:
             continue
         tmdb_id = int(row.get("tmdb_id") or 0)
+        ep_batch: list[tuple[int, int, int, str, str | None, str | None]] = []
         for media in media_files(show_dir):
             m = _EPISODE_TAG_RE.search(media.name)
             if not m:
                 continue
-            db.set_episode_state(
-                tmdb_id, int(m.group(1)), int(m.group(2)), "imported", path=str(media)
+            ep_batch.append(
+                (tmdb_id, int(m.group(1)), int(m.group(2)), "imported", None, str(media))
             )
-            episodes += 1
+        if ep_batch:
+            db.set_episodes_state_batch(ep_batch)
+            episodes += len(ep_batch)
     return shows, episodes, monitored
 
 

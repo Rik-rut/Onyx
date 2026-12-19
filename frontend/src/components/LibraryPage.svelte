@@ -13,6 +13,7 @@
     movies,
     refresh,
     refreshIfStale,
+    removeLocalEntry,
     seededTitles,
     shows,
     storageInfo,
@@ -111,6 +112,7 @@ import type { LibraryMovie, LibraryShow, MediaItem } from '../lib/api';
     scanning: false,
     failed: false,
     brokenPosters: {} as Record<string, boolean>,
+    deletingKeys: {} as Record<string, boolean>,
   });
 
   const matchModal = $state({
@@ -332,20 +334,35 @@ import type { LibraryMovie, LibraryShow, MediaItem } from '../lib/api';
     // them, so the early return is the honest shape of the call rather than
     // a cast that would let a music kind through to a 404.
     if (row.kind === 'music') return;
+    if (action === 'delete') {
+      if (pageState.deletingKeys[row.key]) return;
+      pageState.deletingKeys = { ...pageState.deletingKeys, [row.key]: true };
+    }
     try {
       await api.libraryAction(action, row.kind, row.name, confirm);
-      await refresh();
       pageState.failed = false;
+      if (action === 'delete') {
+        removeLocalEntry(row.kind, row.name);
+        pushToast({ message: `Deleted ${row.title} from library`, kind: 'info' });
+        void refresh().catch(() => {});
+        return;
+      }
+      await refresh();
       if (action === 'remove-seed') pushToast({ message: `Stopped seeding ${row.title}`, kind: 'info' });
       else if (action === 'track') pushToast({ message: `Now tracking ${row.title}`, kind: 'success' });
       else if (action === 'untrack') pushToast({ message: `Stopped tracking ${row.title}`, kind: 'info' });
-      else if (action === 'delete') pushToast({ message: `Deleted ${row.title} from library`, kind: 'info' });
     } catch (failure) {
       pageState.failed = true;
       pushToast({
         message: `Action failed: ${failure instanceof ApiError ? failure.detail : String(failure)}`,
         kind: 'error',
       });
+    } finally {
+      if (action === 'delete') {
+        const next = { ...pageState.deletingKeys };
+        delete next[row.key];
+        pageState.deletingKeys = next;
+      }
     }
   }
 
@@ -622,11 +639,12 @@ import type { LibraryMovie, LibraryShow, MediaItem } from '../lib/api';
                 onclick={openFixMatch.bind(null, row)}
               >Fix Match</button>
               <button
-                class="flex-1 rounded-lg px-2 py-1.5 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                class="flex-1 rounded-lg px-2 py-1.5 bg-rose-500/10 hover:bg-rose-600 disabled:opacity-50 border border-rose-500/35 text-rose-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer"
                 type="button"
+                disabled={Boolean(pageState.deletingKeys[row.key])}
                 data-testid="delete-library"
                 onclick={deleteEntry.bind(null, row)}
-              >Delete</button>
+              >{pageState.deletingKeys[row.key] ? 'Deleting…' : 'Delete'}</button>
             {/if}
           </div>
         </div>

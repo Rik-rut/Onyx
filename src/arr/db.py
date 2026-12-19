@@ -378,6 +378,22 @@ class DB:
         )
         self._conn.commit()
 
+    def set_episodes_state_batch(
+        self,
+        rows: list[tuple[int, int, int, str, str | None, str | None]],
+    ) -> None:
+        """Upsert many episode states in a single SQLite transaction."""
+        if not rows:
+            return
+        self._conn.executemany(
+            "INSERT INTO episodes (tmdb_id, season, episode, state, infohash, path) "
+            "VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(tmdb_id, season, episode) DO UPDATE SET state=excluded.state, "
+            "infohash=excluded.infohash, path=excluded.path",
+            rows,
+        )
+        self._conn.commit()
+
     def episodes_for_series(self, tmdb_id: int) -> list[dict]:
         rows = self._conn.execute(
             "SELECT * FROM episodes WHERE tmdb_id=? ORDER BY season, episode", (tmdb_id,)
@@ -388,6 +404,16 @@ class DB:
         self._conn.execute(
             "DELETE FROM episodes WHERE tmdb_id=? AND season=? AND episode=?",
             (tmdb_id, season, episode),
+        )
+        self._conn.commit()
+
+    def delete_episodes_batch(self, keys: list[tuple[int, int, int]]) -> None:
+        """Delete many episode rows in a single SQLite transaction."""
+        if not keys:
+            return
+        self._conn.executemany(
+            "DELETE FROM episodes WHERE tmdb_id=? AND season=? AND episode=?",
+            keys,
         )
         self._conn.commit()
 
@@ -682,6 +708,23 @@ class DB:
             "SELECT * FROM music_watch_tracks WHERE watch_id=? AND deleted=0 "
             "ORDER BY order_index, created_at",
             (watch_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_done_music_watch_tracks(self, done_states: tuple[str, ...]) -> list[dict]:
+        """All non-deleted filed music tracks joined with their collection metadata."""
+        if not done_states:
+            return []
+        placeholders = ",".join("?" for _ in done_states)
+        rows = self._conn.execute(
+            "SELECT t.*, w.name AS watch_name, w.source AS watch_source, "
+            "w.cover AS watch_cover "
+            "FROM music_watch_tracks t "
+            "JOIN music_watches w ON w.id = t.watch_id "
+            f"WHERE t.deleted = 0 AND t.path IS NOT NULL AND t.path != '' "
+            f"AND t.state IN ({placeholders}) "
+            "ORDER BY w.created_at DESC, w.id DESC, t.order_index, t.created_at",
+            done_states,
         ).fetchall()
         return [dict(r) for r in rows]
 
