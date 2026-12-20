@@ -249,6 +249,8 @@ test('Download Best season 1 queues the best release with the season arg', async
     media_type: 'tv',
     season: 1,
     tmdb_id: 7,
+    imdb_id: 'tt5579750',
+    year: 2015,
     display_title: 'Wayward Pines',
     force: false,
   });

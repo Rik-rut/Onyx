@@ -821,6 +821,7 @@ async def enqueue_release(
     tmdb_id: int | None = None,
     imdb_id: str | None = None,
     year: int | None = None,
+    display_title: str | None = None,
     force: bool = False,
 ) -> tuple[bool, str]:
     """Enqueue a single release into Transmission and the local database.
@@ -865,6 +866,7 @@ async def enqueue_release(
             return False, f"Failed to add magnet: {e}"
 
         new_state = "queued" if paused else "added"
+        resolved_title = (display_title or "").strip() or chosen.title
         resolved_year = year if year is not None else chosen.year
         if existing:
             db.set_download_state(
@@ -873,7 +875,7 @@ async def enqueue_release(
                 media_type=media_type,
                 tmdb_id=tmdb_id or chosen.tmdb_id,
                 imdb_id=imdb_id or chosen.imdb_id,
-                title=chosen.title,
+                title=resolved_title,
                 year=resolved_year,
                 season=season if season is not None else chosen.season,
                 episode=episode if episode is not None else chosen.episode,
@@ -888,7 +890,7 @@ async def enqueue_release(
                 media_type=media_type,
                 tmdb_id=tmdb_id or chosen.tmdb_id,
                 imdb_id=imdb_id or chosen.imdb_id,
-                title=chosen.title,
+                title=resolved_title,
                 year=resolved_year,
                 season=season if season is not None else chosen.season,
                 episode=episode if episode is not None else chosen.episode,
@@ -1223,17 +1225,27 @@ def _import_record(rec: dict, cfg: Config, db: DB, *, overwrite: bool = False) -
     library = _library_root(cfg)
 
     if media_type == "movie":
-        logger.info(f"Importing movie: '{rec.get('title')}' from {content}")
+        from arr.importer.layout import looks_like_raw_release, parse_raw_release_name
+
+        movie_title = str(rec.get("title") or "Unknown")
+        movie_year = rec.get("year")
+        if looks_like_raw_release(movie_title):
+            parsed_t, parsed_y = parse_raw_release_name(movie_title)
+            if parsed_t and parsed_t != "Unknown":
+                movie_title = parsed_t
+            if movie_year is None and parsed_y is not None:
+                movie_year = parsed_y
+        logger.info(f"Importing movie: '{movie_title}' from {content}")
         final = import_movie(
             content,
             library,
-            rec.get("title") or "Unknown",
-            rec.get("year"),
+            movie_title,
+            movie_year,
             mode=mode,
             overwrite=overwrite,
         )
         if final:
-            logger.info(f"Successfully imported movie: '{rec.get('title')}' -> {final}")
+            logger.info(f"Successfully imported movie: '{movie_title}' -> {final}")
             db.set_download_state(rec["infohash"], "imported", destination_path=str(final))
             ensure_subtitles(
                 final,
@@ -1251,14 +1263,29 @@ def _import_record(rec: dict, cfg: Config, db: DB, *, overwrite: bool = False) -
         return final
 
     # TV: single episode or season pack
+    from arr.importer.layout import looks_like_raw_release, parse_raw_release_name
+
     season = rec.get("season")
     episode = rec.get("episode")
     if season is None:
         return None
+    show_title = str(rec.get("title") or "Unknown")
+    show_year = rec.get("year")
+    if looks_like_raw_release(show_title):
+        parsed_t, parsed_y = parse_raw_release_name(show_title)
+        if parsed_t and parsed_t != "Unknown":
+            show_title = parsed_t
+        if show_year is None and parsed_y is not None:
+            show_year = parsed_y
+    tid = int(rec.get("tmdb_id") or 0)
+    if tid:
+        mon_row = _find_monitored(db, show_title, tid)
+        if mon_row and mon_row.get("title"):
+            show_title = str(mon_row["title"])
     series = Series(
-        tmdb_id=int(rec.get("tmdb_id") or 0),
-        title=rec.get("title") or "Unknown",
-        year=rec.get("year"),
+        tmdb_id=tid,
+        title=show_title,
+        year=show_year,
         imdb_id=rec.get("imdb_id"),
     )
     if episode is not None:
@@ -1759,26 +1786,107 @@ async def download_magnet(
     return final_hash
 
 
+def _path_is_inside(candidate: object, root: Path) -> bool:
+    import os
+
+    if not candidate:
+        return False
+    try:
+        cand = os.path.normcase(str(Path(str(candidate)).resolve()))
+        base = os.path.normcase(str(root.resolve()))
+    except OSError:
+        cand = os.path.normcase(str(Path(str(candidate))))
+        base = os.path.normcase(str(root))
+    return cand == base or cand.startswith(base + os.sep)
+
+
 def cleanup_duplicate_folders(cfg: Config, db: DB | None = None) -> int:
-    """Collapse duplicate raw release folders into one clean folder per title (R2.3).
+    """Collapse duplicate raw and clean folders into one clean folder per title (R2.3).
 
     Runs on server startup, library rescans, and daemon ticks. Returns the number
-    of redundant raw folders removed.
+    of redundant folders removed.
     """
-    from arr.importer.layout import cleanup_duplicate_folders as _cleanup
+    from arr.importer.layout import cleanup_duplicate_folders_with_merges
 
     library = _library_root(cfg)
     try:
-        removed = _cleanup(library, mode=_import_mode(cfg))
+        removed, merges = cleanup_duplicate_folders_with_merges(
+            library, mode=_import_mode(cfg)
+        )
     except Exception as e:
         logger.warning(f"Duplicate folder cleanup failed: {e}")
         return 0
     if removed:
-        logger.info(f"Removed {removed} duplicate raw release folder(s) from {library}")
+        logger.info(f"Removed {removed} duplicate folder(s) from {library}")
 
     own_db = db is None
     local_db = _db(cfg) if db is None else db
     try:
+        # Repoint DB records when a duplicate clean folder was merged into its winner.
+        for old_dir, new_dir in merges:
+            is_movie = old_dir.parent.name == "movies"
+            kind = "movie" if is_movie else "tv"
+            movie_media = _media_path_for(new_dir) if is_movie else None
+            for rec in local_db.list_downloads():
+                updates: dict[str, str] = {}
+                for field in ("destination_path", "content_path"):
+                    val = rec.get(field)
+                    if not val or not _path_is_inside(val, old_dir):
+                        continue
+                    if is_movie:
+                        updates[field] = str(
+                            movie_media if field == "destination_path" and movie_media else new_dir
+                        )
+                    else:
+                        s_num = rec.get("season")
+                        e_num = rec.get("episode")
+                        ep_file = (
+                            find_episode_file(new_dir, int(s_num), int(e_num))
+                            if s_num is not None and e_num is not None
+                            else None
+                        )
+                        updates[field] = str(ep_file or new_dir)
+                if updates:
+                    local_db.set_download_state(
+                        rec["infohash"],
+                        str(rec.get("state") or "imported"),
+                        **updates,
+                    )
+            if not is_movie:
+                for mon in local_db.list_monitored():
+                    tid = int(mon["tmdb_id"])
+                    batch: list[tuple[int, int, int, str, str | None, str | None]] = []
+                    for ep in local_db.episodes_for_series(tid):
+                        if not _path_is_inside(ep.get("path"), old_dir):
+                            continue
+                        s_num, e_num = int(ep["season"]), int(ep["episode"])
+                        moved = find_episode_file(new_dir, s_num, e_num)
+                        if moved is not None:
+                            batch.append(
+                                (
+                                    tid,
+                                    s_num,
+                                    e_num,
+                                    str(ep["state"]),
+                                    ep.get("infohash"),
+                                    str(moved),
+                                )
+                            )
+                    if batch:
+                        local_db.set_episodes_state_batch(batch)
+            old_match = local_db.get_library_match(kind, old_dir.name)
+            if old_match:
+                if local_db.get_library_match(kind, new_dir.name) is None:
+                    local_db.upsert_library_match(
+                        kind,
+                        new_dir.name,
+                        str(old_match["external_id"]),
+                        title=old_match.get("title"),
+                        year=old_match.get("year"),
+                        poster=old_match.get("poster"),
+                    )
+                local_db.delete_library_match(kind, old_dir.name)
+
         # Point surviving records at the clean copy when their raw data is gone.
         for rec in local_db.list_downloads():
             content = rec.get("content_path")

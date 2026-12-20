@@ -119,7 +119,7 @@
       }
       const target = isMovie
         ? { media_type: 'movie', year: details.year, display_title: details.title }
-        : { media_type: 'tv', display_title: details.title, season: 1 };
+        : { media_type: 'tv', year: details.year, display_title: details.title, season: 1 };
       await submitRelease(best, target);
     } catch (failure) {
       pushToast({ message: `Releases unavailable: ${detailText(failure)}`, kind: 'error' });
@@ -136,6 +136,7 @@
       ? { media_type: 'movie', year: details.year, display_title: details.title }
       : {
           media_type: 'tv',
+          year: details.year,
           display_title: details.title,
           season: 1,
           ...(episodeNum !== undefined ? { episode: episodeNum } : {}),

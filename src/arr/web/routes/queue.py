@@ -9,8 +9,11 @@ from pydantic import BaseModel, Field, model_validator
 
 from arr.core.models import MediaType, Release
 from arr.core.parsing import Scored
+from arr.db import normalize_title
+from arr.importer.layout import looks_like_raw_release, parse_raw_release_name
 from arr.log import get_logger
 from arr.pipeline import (
+    _DISK_HASH_PREFIX,
     _db,
     _rpc,
     check_media_availability,
@@ -42,6 +45,87 @@ def _get_rpc(cfg: Any) -> RpcClient:
 def _coerce_tid(tid: str) -> int | str:
     s = str(tid).strip()
     return int(s) if s.isdigit() else s
+
+
+_QUEUE_EP_RE = re.compile(r"\b[Ss](\d{1,2})[Ee](\d{1,2})\b")
+_QUEUE_SEASON_RE = re.compile(r"\b(?:[Ss](\d{1,2})|Season[\s._-]+(\d{1,2}))\b", re.I)
+
+
+def _queue_group_meta(
+    raw_name: str,
+    item: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Derive canonical show/movie grouping metadata for one queue entry."""
+    rec = item or {}
+    media_type = rec.get("media_type")
+    season = rec.get("season")
+    episode = rec.get("episode")
+    year = rec.get("year")
+    tmdb_id = rec.get("tmdb_id")
+    imdb_id = rec.get("imdb_id")
+
+    decoded_name = str(raw_name or "").replace("+", " ")
+    ep_match = _QUEUE_EP_RE.search(decoded_name)
+    if ep_match:
+        if season is None:
+            season = int(ep_match.group(1))
+        if episode is None:
+            episode = int(ep_match.group(2))
+    elif season is None:
+        s_match = _QUEUE_SEASON_RE.search(decoded_name)
+        if s_match:
+            season = int(s_match.group(1) or s_match.group(2))
+
+    db_title = str(rec.get("title") or "").strip()
+    if (
+        db_title
+        and not looks_like_raw_release(db_title)
+        and not _QUEUE_EP_RE.search(db_title.replace("+", " "))
+        and "+" not in db_title
+        and not db_title.lower().startswith("www.")
+    ):
+        group_title = db_title
+    else:
+        parsed_t, parsed_y = parse_raw_release_name(decoded_name or db_title)
+        group_title = parsed_t if parsed_t and parsed_t != "Unknown" else (db_title or decoded_name)
+        if year is None and parsed_y is not None:
+            year = parsed_y
+
+    if not media_type:
+        if tmdb_id is not None or season is not None or episode is not None:
+            media_type = "tv"
+        elif imdb_id:
+            media_type = "movie"
+
+    norm = normalize_title(group_title) or normalize_title(decoded_name)
+    if media_type == "tv":
+        group_key = f"tv:tmdb:{int(tmdb_id)}" if tmdb_id else f"tv:{norm}"
+    elif media_type == "movie":
+        group_key = f"movie:imdb:{imdb_id}" if imdb_id else f"movie:{norm}"
+    else:
+        group_key = f"other:{norm}"
+
+    return {
+        "group_title": group_title or raw_name,
+        "group_key": group_key,
+        "media_type": media_type,
+        "year": int(year) if isinstance(year, int) else None,
+        "season": int(season) if isinstance(season, int) else None,
+        "episode": int(episode) if isinstance(episode, int) else None,
+        "imdb_id": str(imdb_id) if imdb_id else None,
+        "tmdb_id": int(tmdb_id) if isinstance(tmdb_id, int) else None,
+    }
+
+
+def _queue_status_rank(row: dict[str, Any]) -> int:
+    code = int(row.get("status_code") or 0)
+    if code in (1, 2, 3, 4, 5):
+        return 0  # active / downloading / checking
+    if code == 0:
+        return 1  # paused / queued
+    if code < 0:
+        return 2  # failed / cancelled
+    return 3  # seeding / imported
 
 
 async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
@@ -76,7 +160,7 @@ async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
 
     for item in db_items:
         h = str(item.get("infohash", "")).lower()
-        if not h:
+        if not h or h.startswith(_DISK_HASH_PREFIX):
             continue
         seen_hashes.add(h)
         t = rpc_by_hash.get(h)
@@ -85,11 +169,13 @@ async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
         if t is not None:
             p_done = float(t.get("percentDone") or 0.0)
             status_val = int(t.get("status") or 0)
+            display_name = t.get("name") or item.get("title") or h[:8]
+            meta = _queue_group_meta(str(display_name), item)
             out.append(
                 {
                     "id": t.get("id"),
                     "infohash": t.get("hashString", h),
-                    "name": t.get("name") or item.get("title") or h[:8],
+                    "name": display_name,
                     "progress": round(p_done * 100, 1),
                     "status_code": status_val,
                     "status": STATUS_NAMES.get(status_val, f"Status {status_val}"),
@@ -97,7 +183,10 @@ async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
                     "rate_upload": int(t.get("rateUpload") or 0),
                     "eta": int(t.get("eta") or -1),
                     "total_size": int(t.get("totalSize") or 0),
-                    "media_type": item.get("media_type"),
+                    "uploaded": int(t.get("uploadedEver") or 0) or None,
+                    "seeds": int(t.get("peersSendingToUs") or 0),
+                    "created_at": t.get("addedDate") or item.get("created_at"),
+                    **meta,
                 }
             )
         else:
@@ -126,11 +215,13 @@ async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
                 status_code = 3
                 status_label = state.capitalize()
 
+            display_name = item.get("title") or h[:8]
+            meta = _queue_group_meta(str(display_name), item)
             out.append(
                 {
                     "id": h,
                     "infohash": h,
-                    "name": item.get("title") or h[:8],
+                    "name": display_name,
                     "progress": p_done,
                     "status_code": status_code,
                     "status": status_label,
@@ -138,7 +229,10 @@ async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
                     "rate_upload": 0,
                     "eta": -1,
                     "total_size": 0,
-                    "media_type": item.get("media_type"),
+                    "uploaded": None,
+                    "seeds": 0,
+                    "created_at": item.get("created_at"),
+                    **meta,
                 }
             )
 
@@ -148,11 +242,13 @@ async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
             continue
         p_done = float(t.get("percentDone") or 0.0)
         status_val = int(t.get("status") or 0)
+        display_name = t.get("name", "")
+        meta = _queue_group_meta(str(display_name), None)
         out.append(
             {
                 "id": t.get("id"),
                 "infohash": t.get("hashString", ""),
-                "name": t.get("name", ""),
+                "name": display_name,
                 "progress": round(p_done * 100, 1),
                 "status_code": status_val,
                 "status": STATUS_NAMES.get(status_val, f"Status {status_val}"),
@@ -160,10 +256,33 @@ async def fetch_merged_queue(cfg: Any, rpc: Any = None) -> list[dict[str, Any]]:
                 "rate_upload": int(t.get("rateUpload") or 0),
                 "eta": int(t.get("eta") or -1),
                 "total_size": int(t.get("totalSize") or 0),
-                "media_type": None,
+                "uploaded": int(t.get("uploadedEver") or 0) or None,
+                "seeds": int(t.get("peersSendingToUs") or 0),
+                "created_at": t.get("addedDate"),
+                **meta,
             }
         )
 
+    # Order groups so active downloads lead, then paused/queued, then seeding,
+    # keeping all items of the same show/movie together and sorted by S/E.
+    group_rank: dict[str, int] = {}
+    group_label: dict[str, str] = {}
+    for row in out:
+        gk = str(row.get("group_key") or "")
+        rank = _queue_status_rank(row)
+        if gk not in group_rank or rank < group_rank[gk]:
+            group_rank[gk] = rank
+        group_label.setdefault(gk, str(row.get("group_title") or "").lower())
+
+    out.sort(
+        key=lambda row: (
+            group_rank.get(str(row.get("group_key") or ""), 9),
+            group_label.get(str(row.get("group_key") or ""), ""),
+            row.get("season") if row.get("season") is not None else 9999,
+            row.get("episode") if row.get("episode") is not None else 9999,
+            str(row.get("name") or "").lower(),
+        )
+    )
     return out
 
 
@@ -697,6 +816,7 @@ async def download_release(request: Request, body: DownloadReleaseRequest) -> di
             imdb_id=body.imdb_id,
             tmdb_id=body.tmdb_id,
             year=body.year,
+            display_title=body.display_title,
             force=body.force,
         )
         if not ok:
@@ -926,6 +1046,7 @@ async def _try_enqueue(
         imdb_id=body.imdb_id,
         tmdb_id=body.tmdb_id,
         year=body.year,
+        display_title=body.title,
         force=True,
     )
     if not ok:

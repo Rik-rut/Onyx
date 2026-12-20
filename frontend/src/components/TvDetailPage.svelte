@@ -149,7 +149,14 @@
         pushToast({ message: `No releases found for ${show.title} season ${season}`, kind: 'info' });
         return;
       }
-      const target = { media_type: 'tv', display_title: show.title, season, tmdb_id: show.id };
+      const target = {
+        media_type: 'tv',
+        display_title: show.title,
+        year: show.year,
+        imdb_id: show.imdb_id,
+        season,
+        tmdb_id: show.id,
+      };
       try {
         await api.downloadRelease(best, target, false);
         pushToast({
@@ -188,7 +195,18 @@
     const show = page.details;
     const season = page.activeSeason;
     if (!show || season === null) return;
-    openDrawer('tv-season', { media_type: 'tv', season, tmdb_id: show.id, display_title: show.title }, true);
+    openDrawer(
+      'tv-season',
+      {
+        media_type: 'tv',
+        season,
+        tmdb_id: show.id,
+        imdb_id: show.imdb_id,
+        year: show.year,
+        display_title: show.title,
+      },
+      true,
+    );
     try {
       const releases = await api.releasesTv(show.title, season, undefined, true);
       setDrawerReleases(releases, false);
@@ -204,7 +222,19 @@
     const show = page.details;
     const season = page.activeSeason;
     if (!show || season === null) return;
-    openDrawer('tv-episode', { media_type: 'tv', season, episode, tmdb_id: show.id, display_title: show.title }, true);
+    openDrawer(
+      'tv-episode',
+      {
+        media_type: 'tv',
+        season,
+        episode,
+        tmdb_id: show.id,
+        imdb_id: show.imdb_id,
+        year: show.year,
+        display_title: show.title,
+      },
+      true,
+    );
     try {
       const releases = await api.releasesTv(show.title, season, episode);
       setDrawerReleases(releases, false);

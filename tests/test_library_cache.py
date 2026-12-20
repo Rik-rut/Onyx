@@ -220,3 +220,66 @@ def test_music_artwork_index_avoids_repeat_mutagen_reads(tmp_path: Path) -> None
     assert len(first) == 1 and len(second) == 1
     assert calls == 1  # second call hit the persistent artwork index with 0 file parses
 
+
+def test_snapshot_deduplicates_duplicate_show_folders_and_unions_episodes(tmp_path: Path) -> None:
+    """Two folders for the same show must yield one Library card and union ALL episodes."""
+    cfg = make_cfg(tmp_path)
+    tv = Path(cfg.get("library_root")) / "tv-shows"
+    # Alphabetically FIRST: yearless folder with only 2 episodes.
+    no_year_s1 = tv / "The Mentalist" / "Season 01"
+    no_year_s1.mkdir(parents=True)
+    (no_year_s1 / "The Mentalist - S01E02.mkv").write_bytes(b"e2")
+    (no_year_s1 / "The Mentalist - S01E12.mkv").write_bytes(b"e12")
+
+    # Alphabetically SECOND: year-tagged folder with 3 other episodes across 2 seasons.
+    with_year_s1 = tv / "The Mentalist (2008)" / "Season 01"
+    with_year_s2 = tv / "The Mentalist (2008)" / "Season 02"
+    with_year_s1.mkdir(parents=True)
+    with_year_s2.mkdir(parents=True)
+    (with_year_s1 / "The Mentalist - S01E01.mkv").write_bytes(b"e1")
+    (with_year_s1 / "The Mentalist - S01E03.mkv").write_bytes(b"e3")
+    (with_year_s2 / "The Mentalist - S02E01.mkv").write_bytes(b"s2e1")
+
+    db = _db(cfg)
+    db.add_monitored(116, "The Mentalist", "tt1196946", "Ended", None)
+    for s, e in ((1, 1), (1, 2), (1, 3), (1, 12), (2, 1), (2, 2)):
+        db.set_episode_state(116, s, e, "imported")
+    db.close()
+
+    snap = build_snapshot(cfg)
+    assert len(snap.shows) == 1
+    show = snap.shows[0]
+    assert show["name"] == "The Mentalist (2008)"
+    assert show["year"] == 2008
+    assert show["seasons_count"] == 2
+    assert show["episodes_count"] == 5
+    assert show["missing"] == ["s02e02"]
+
+    avail = snap.availability(media_type="tv", title="The Mentalist", year=2008, tmdb_id=116)
+    assert avail["in_library"] is True
+    assert avail["available_seasons"] == {"1": [1, 2, 3, 12], "2": [1]}
+
+
+def test_snapshot_deduplicates_duplicate_movie_folders_and_keeps_distinct_years(
+    tmp_path: Path,
+) -> None:
+    cfg = make_cfg(tmp_path)
+    movies = Path(cfg.get("library_root")) / "movies"
+    for folder, fname, size in (
+        ("Inception", "Inception.mkv", 100),
+        ("Inception (2010)", "Inception (2010).mkv", 200),
+        ("Dune (1984)", "Dune (1984).mkv", 150),
+        ("Dune (2021)", "Dune (2021).mkv", 250),
+    ):
+        d = movies / folder
+        d.mkdir(parents=True)
+        (d / fname).write_bytes(b"x" * size)
+
+    snap = build_snapshot(cfg)
+    assert sorted((m["name"], m["year"]) for m in snap.movies) == [
+        ("Dune (1984)", 1984),
+        ("Dune (2021)", 2021),
+        ("Inception (2010)", 2010),
+    ]
+
+

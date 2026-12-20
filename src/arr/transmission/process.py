@@ -295,7 +295,8 @@ class RpcClient:
         fields = [
             "id", "hashString", "name", "status", "percentDone", "rateDownload",
             "rateUpload", "uploadRatio", "eta", "errorString", "downloadDir",
-            "secondsSeeding", "doneDate",
+            "secondsSeeding", "doneDate", "totalSize", "uploadedEver",
+            "peersSendingToUs", "addedDate",
         ]
         args = await self._request("torrent-get", {"fields": fields})
         return args.get("torrents", [])

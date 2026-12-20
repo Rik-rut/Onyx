@@ -604,3 +604,146 @@ def test_require_ffmpeg_raises_actionable_error(tmp_path, monkeypatch):
     assert "ffmpeg" in exc.value.hint
 
 
+def test_parse_raw_release_name_strips_site_prefix_and_plus_encoding():
+    from arr.importer.layout import parse_raw_release_name
+
+    assert parse_raw_release_name(
+        "www.UIndex.org - The Mentalist S01E02 2008 1080p NF WEB-DL DDP5 1 H 264-HHWEB"
+    ) == ("The Mentalist", 2008)
+    assert parse_raw_release_name(
+        "The+Mentalist+S02E02+2008+1080p+NF+WEB-DL+DDP5+1+H+264-HHWEB"
+    ) == ("The Mentalist", 2008)
+
+
+def test_import_episode_reuses_existing_year_folder_when_year_missing(tmp_path):
+    """Importing an episode without year must reuse `<Show> (<Year>)`, not duplicate it."""
+    lib = tmp_path / "downloads"
+    existing_s1 = lib / "tv-shows" / "The Mentalist (2008)" / "Season 01"
+    existing_s1.mkdir(parents=True)
+    (existing_s1 / "The Mentalist - S01E01.mkv").write_bytes(b"ep1")
+
+    staged = tmp_path / "staging" / "The.Mentalist.S01E02.1080p.mkv"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"ep2")
+
+    series_no_year = Series(tmdb_id=116, title="The Mentalist", year=None)
+    final = import_episode(staged, lib, series_no_year, 1, 2, "", mode="move")
+
+    assert final is not None
+    assert final.parent == existing_s1
+    assert [p.name for p in (lib / "tv-shows").iterdir()] == ["The Mentalist (2008)"]
+
+
+def test_import_movie_reuses_existing_year_folder_and_separates_remakes(tmp_path):
+    lib = tmp_path / "downloads"
+    dune_1984 = lib / "movies" / "Dune (1984)"
+    dune_1984.mkdir(parents=True)
+    (dune_1984 / "Dune (1984).mkv").write_bytes(b"old")
+
+    inception_2010 = lib / "movies" / "Inception (2010)"
+    inception_2010.mkdir(parents=True)
+    (inception_2010 / "Inception (2010).mkv").write_bytes(b"inc")
+
+    # No-year import of Inception reuses Inception (2010) rather than creating Inception/
+    staged_inc = tmp_path / "inc.mkv"
+    staged_inc.write_bytes(b"inc2")
+    final_inc = import_movie(staged_inc, lib, "Inception", None, mode="move")
+    assert final_inc is not None and final_inc.parent == inception_2010
+
+    # Explicit distinct year Dune (2021) creates its own folder alongside Dune (1984)
+    staged_dune = tmp_path / "dune2021.mkv"
+    staged_dune.write_bytes(b"new")
+    final_dune = import_movie(staged_dune, lib, "Dune", 2021, mode="move")
+    assert final_dune is not None and final_dune.parent.name == "Dune (2021)"
+    assert sorted(p.name for p in (lib / "movies").iterdir()) == [
+        "Dune (1984)",
+        "Dune (2021)",
+        "Inception (2010)",
+    ]
+
+
+def test_cleanup_duplicate_folders_merges_clean_tv_show_duplicates(tmp_path):
+    """`<Show>` beside `<Show> (<Year>)` collapses into `<Show> (<Year>)` with all episodes."""
+    from arr.pipeline import _db, cleanup_duplicate_folders
+
+    cfg = Config(
+        values=dict(
+            DEFAULTS,
+            download_root=str(tmp_path / "downloads"),
+            library_root=str(tmp_path / "downloads"),
+            import_mode="move",
+        )
+    )
+    tv = tmp_path / "downloads" / "tv-shows"
+    with_year = tv / "The Mentalist (2008)" / "Season 01"
+    with_year.mkdir(parents=True)
+    (with_year / "The Mentalist - S01E01.mkv").write_bytes(b"ep1")
+    (with_year / "The Mentalist - S01E03.mkv").write_bytes(b"ep3")
+
+    no_year = tv / "The Mentalist" / "Season 01"
+    no_year.mkdir(parents=True)
+    ep2_old = no_year / "The Mentalist - S01E02.mkv"
+    ep2_old.write_bytes(b"ep2")
+    ep3_dup = no_year / "The Mentalist - S01E03.mkv"
+    ep3_dup.write_bytes(b"ep3-dup")
+
+    db = _db(cfg)
+    db.add_monitored(116, "The Mentalist", "tt1196946", "Ended", None)
+    db.set_episode_state(116, 1, 2, "imported", path=str(ep2_old))
+    db.add_download(
+        "aa" * 20,
+        media_type="tv",
+        tmdb_id=116,
+        title="The Mentalist",
+        season=1,
+        episode=2,
+        state="imported",
+    )
+    db.set_download_state(
+        "aa" * 20, "imported", destination_path=str(ep2_old), content_path=str(ep2_old)
+    )
+    db.close()
+
+    removed = cleanup_duplicate_folders(cfg)
+    assert removed == 1
+    assert [p.name for p in tv.iterdir()] == ["The Mentalist (2008)"]
+    assert sorted(p.name for p in with_year.iterdir()) == [
+        "The Mentalist - S01E01.mkv",
+        "The Mentalist - S01E02.mkv",
+        "The Mentalist - S01E03.mkv",
+    ]
+    db = _db(cfg)
+    rec = db.get_download("aa" * 20)
+    assert rec is not None
+    assert "The Mentalist (2008)" in str(rec["destination_path"])
+    eps = {int(e["episode"]): e["path"] for e in db.episodes_for_series(116)}
+    assert "The Mentalist (2008)" in str(eps[2])
+    db.close()
+
+
+def test_cleanup_duplicate_folders_merges_clean_movies_but_keeps_distinct_years(tmp_path):
+    from arr.importer.layout import cleanup_duplicate_folders
+
+    movies = tmp_path / "downloads" / "movies"
+    (movies / "Inception (2010)").mkdir(parents=True)
+    (movies / "Inception (2010)" / "Inception (2010).mkv").write_bytes(b"main")
+    (movies / "Inception").mkdir(parents=True)
+    (movies / "Inception" / "Inception.mkv").write_bytes(b"dup")
+    (movies / "Inception" / "Inception.en.srt").write_text("sub")
+
+    (movies / "Dune (1984)").mkdir(parents=True)
+    (movies / "Dune (1984)" / "Dune (1984).mkv").write_bytes(b"old")
+    (movies / "Dune (2021)").mkdir(parents=True)
+    (movies / "Dune (2021)" / "Dune (2021).mkv").write_bytes(b"new")
+
+    removed = cleanup_duplicate_folders(tmp_path / "downloads")
+    assert removed == 1
+    assert sorted(p.name for p in movies.iterdir()) == [
+        "Dune (1984)",
+        "Dune (2021)",
+        "Inception (2010)",
+    ]
+    assert (movies / "Inception (2010)" / "Inception (2010).en.srt").exists()
+
+
+

@@ -815,3 +815,118 @@ test('daemon controls stay on torrent rows; music rows offer only music actions'
   expect(route()?.params?.kind).toBe('music');
   globalThis.fetch = realFetch;
 });
+
+test('torrents group by show and movie, sort episodes in order, filter, and support collapse/group actions', async () => {
+  globalThis.fetch = (path: string, options?: FetchOptions) => serve(path, options);
+  resetMock();
+  torrentRows = [
+    {
+      id: 101,
+      infohash: 'm_s2e12',
+      name: 'www.UIndex.org - The Mentalist S02E12 2008 1080p NF WEB-DL',
+      progress: 100,
+      status_code: 6,
+      status: 'Seeding',
+      rate_download: 0,
+      rate_upload: 1000,
+      eta: -1,
+      total_size: 1_000_000_000,
+      media_type: 'tv',
+      tmdb_id: 116,
+      year: 2008,
+    },
+    {
+      id: 102,
+      infohash: 'mov_1',
+      name: 'Inception.2010.1080p.BluRay',
+      progress: 50,
+      status_code: 4,
+      status: 'Downloading',
+      rate_download: 500_000,
+      rate_upload: 0,
+      eta: 600,
+      total_size: 2_000_000_000,
+      media_type: 'movie',
+      imdb_id: 'tt1375666',
+      year: 2010,
+    },
+    {
+      id: 103,
+      infohash: 'm_s1e02',
+      name: 'The+Mentalist+S01E02+2008+1080p+NF+WEB-DL',
+      progress: 0,
+      status_code: 0,
+      status: 'Paused',
+      rate_download: 0,
+      rate_upload: 0,
+      eta: -1,
+      total_size: 800_000_000,
+      media_type: 'tv',
+      tmdb_id: 116,
+      year: 2008,
+    },
+    {
+      id: 104,
+      infohash: 'm_s1e14',
+      name: 'www.UIndex.org - The Mentalist S01E14 2008 1080p NF WEB-DL',
+      progress: 100,
+      status_code: 6,
+      status: 'Seeding',
+      rate_download: 0,
+      rate_upload: 500,
+      eta: -1,
+      total_size: 900_000_000,
+      media_type: 'tv',
+      tmdb_id: 116,
+      year: 2008,
+    },
+  ];
+  const rendered = render(QueuePage);
+  await refreshFromRest();
+  await flush();
+
+  // Scattered Mentalist episodes collapse into ONE show group alongside Inception.
+  const groups = Array.from(rendered.container.querySelectorAll('[data-testid="queue-group"]'));
+  expect(groups.length).toBe(2);
+  expect(groups.map((g) => g.querySelector('[data-testid="queue-group-title"]')?.textContent?.trim())).toEqual([
+    'The Mentalist',
+    'Inception',
+  ]);
+  expect(groups[0].getAttribute('data-count')).toBe('3');
+  expect(groups[1].getAttribute('data-count')).toBe('1');
+
+  // Inside The Mentalist group, episodes are sorted S01E02 -> S01E14 -> S02E12 with episode chips.
+  const mentalistRows = Array.from(groups[0].querySelectorAll('[data-testid="queue-row"]'));
+  expect(mentalistRows.map((r) => r.getAttribute('data-id'))).toEqual(['103', '104', '101']);
+  expect(
+    mentalistRows.map((r) => r.querySelector('[data-testid="queue-episode-tag"]')?.textContent?.trim()),
+  ).toEqual(['S01E02', 'S01E14', 'S02E12']);
+
+  // Collapse all / Expand all toggles every group.
+  const toggleBtn = rendered.container.querySelector<HTMLButtonElement>('[data-testid="queue-toggle-all"]');
+  expect(toggleBtn?.textContent).toBe('Collapse all');
+  toggleBtn?.click();
+  flushSync(() => {});
+  expect(groups.every((g) => !(g as HTMLDetailsElement).open)).toBe(true);
+  expect(toggleBtn?.textContent).toBe('Expand all');
+  toggleBtn?.click();
+  flushSync(() => {});
+  expect(groups.every((g) => (g as HTMLDetailsElement).open)).toBe(true);
+
+  // Resume all on the group header resumes paused items inside that group.
+  const resumeAll = groups[0].querySelector<HTMLButtonElement>('[data-testid="queue-group-resume-all"]');
+  expect(resumeAll).toBeTruthy();
+  resumeAll?.click();
+  await settle(() => calls.includes('/api/queue/103/resume'));
+  expect(calls.includes('/api/queue/103/resume')).toBe(true);
+
+  // Search box filters by show/movie title.
+  const search = rendered.container.querySelector<HTMLInputElement>('[data-testid="queue-search-input"]');
+  await fireEvent.input(search, { target: { value: 'inception' } });
+  flushSync(() => {});
+  const filteredGroups = Array.from(rendered.container.querySelectorAll('[data-testid="queue-group"]'));
+  expect(filteredGroups.length).toBe(1);
+  expect(filteredGroups[0].querySelector('[data-testid="queue-group-title"]')?.textContent?.trim()).toBe('Inception');
+
+  globalThis.fetch = realFetch;
+});

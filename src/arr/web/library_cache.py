@@ -199,7 +199,13 @@ class LibrarySnapshot:
         seasons: dict[int, list[int]] = {}
         ep_paths: dict[tuple[int, int], str] = {}
         matched_norm = ""
-        for norm in norms:
+        lookup_norms = list(norms)
+        if tmdb_id is not None and int(tmdb_id) in self.show_by_tmdb:
+            tmdb_show = self.show_by_tmdb[int(tmdb_id)]
+            tmdb_norm = normalize_title(tmdb_show.get("title"))
+            if tmdb_norm and tmdb_norm not in lookup_norms:
+                lookup_norms.insert(0, tmdb_norm)
+        for norm in lookup_norms:
             if norm in self.show_episodes_by_norm:
                 seasons = self.show_episodes_by_norm[norm]
                 ep_paths = self.show_episode_paths.get(norm, {})
@@ -377,6 +383,24 @@ def build_snapshot(
         if norm:
             monitored_by_norm[norm] = row
 
+    def _years_compatible(y1: int | None, y2: int | None) -> bool:
+        return y1 is None or y2 is None or int(y1) == int(y2)
+
+    def _merge_ep_maps(
+        target_eps: dict[int, list[int]],
+        target_paths: dict[tuple[int, int], str],
+        src_eps: dict[int, list[int]],
+        src_paths: dict[tuple[int, int], str],
+    ) -> None:
+        for s_num, eps in src_eps.items():
+            bucket = target_eps.setdefault(s_num, [])
+            for e_num in eps:
+                if e_num not in bucket:
+                    bucket.append(e_num)
+            bucket.sort()
+        for key, val in src_paths.items():
+            target_paths.setdefault(key, val)
+
     # --- Scan movies/ ---
     movies: list[dict[str, Any]] = []
     movie_infohashes: dict[str, set[str]] = {}
@@ -439,18 +463,73 @@ def build_snapshot(
                 "seeding": bool(hashes & live_keys),
                 "poster": cached_poster or _poster_route("movie", entry.name),
             }
-            movies.append(item)
-            movie_infohashes[entry.name] = hashes
-            movie_paths[entry.name] = str(entry)
 
-            for norm_key in {normalize_title(title), normalize_title(parsed_title)}:
-                if not norm_key:
-                    continue
-                movie_by_norm.setdefault(norm_key, item)
-                if year is not None:
-                    movie_by_norm_year.setdefault((norm_key, int(year)), item)
-            if imdb_id:
-                movie_by_imdb[imdb_id] = item
+            # Deduplicate same movie (e.g. `Inception` beside `Inception (2010)`).
+            item_norms = {k for k in (normalize_title(title), normalize_title(parsed_title)) if k}
+            existing_movie: dict[str, Any] | None = None
+            if imdb_id and imdb_id in movie_by_imdb:
+                existing_movie = movie_by_imdb[imdb_id]
+            else:
+                for cand in movies:
+                    cand_norm = normalize_title(cand.get("title"))
+                    if cand_norm in item_norms and _years_compatible(cand.get("year"), year):
+                        existing_movie = cand
+                        break
+
+            if existing_movie is not None:
+                old_name = str(existing_movie["name"])
+                combined_hashes = set(movie_infohashes.get(old_name, set())) | hashes
+                # Prefer the year-tagged or larger/IMDb-linked entry as canonical.
+                item_size = round(size_mb, 1)
+                existing_size = float(existing_movie.get("size_mb") or 0)
+                prefer_new = (
+                    (year is not None and existing_movie.get("year") is None)
+                    or (
+                        _years_compatible(existing_movie.get("year"), year)
+                        and (year is not None) == (existing_movie.get("year") is not None)
+                        and item_size > existing_size
+                    )
+                )
+                if prefer_new:
+                    movie_infohashes.pop(old_name, None)
+                    movie_paths.pop(old_name, None)
+                    existing_movie["name"] = item["name"]
+                    existing_movie["title"] = item["title"]
+                    existing_movie["path"] = item["path"]
+                    existing_movie["size_mb"] = item["size_mb"]
+                    existing_movie["primary_ext"] = item["primary_ext"]
+                    existing_movie["file_count"] = max(
+                        int(existing_movie.get("file_count") or 0), file_count
+                    )
+                if existing_movie.get("year") is None and year is not None:
+                    existing_movie["year"] = year
+                if not existing_movie.get("imdb_id") and imdb_id:
+                    existing_movie["imdb_id"] = imdb_id
+                if cached_poster and str(existing_movie.get("poster") or "").startswith(
+                    "/api/library/poster"
+                ):
+                    existing_movie["poster"] = cached_poster
+                elif prefer_new and str(existing_movie.get("poster") or "").startswith(
+                    "/api/library/poster"
+                ):
+                    existing_movie["poster"] = item["poster"]
+                existing_movie["seeding"] = bool(combined_hashes & live_keys)
+                movie_infohashes[str(existing_movie["name"])] = combined_hashes
+                movie_paths[str(existing_movie["name"])] = str(existing_movie["path"])
+                target_item = existing_movie
+            else:
+                movies.append(item)
+                movie_infohashes[entry.name] = hashes
+                movie_paths[entry.name] = str(entry)
+                target_item = item
+
+            target_year = target_item.get("year")
+            for norm_key in item_norms:
+                movie_by_norm[norm_key] = target_item
+                if target_year is not None:
+                    movie_by_norm_year[(norm_key, int(target_year))] = target_item
+            if target_item.get("imdb_id"):
+                movie_by_imdb[str(target_item["imdb_id"])] = target_item
 
     # Also index imported movie DB rows whose file exists outside standard folder names
     for imdb_id, rec in imported_movie_imdbs.items():
@@ -485,6 +564,7 @@ def build_snapshot(
     show_by_tmdb: dict[int, dict[str, Any]] = {}
     show_episodes_by_norm: dict[str, dict[int, list[int]]] = {}
     show_episode_paths: dict[str, dict[tuple[int, int], str]] = {}
+    show_accums: list[dict[str, Any]] = []
 
     if tv_dir.is_dir():
         try:
@@ -499,7 +579,7 @@ def build_snapshot(
                 continue
 
             files = [p for p, _sz in _scandir_media(entry)]
-            seasons = sorted({p.parent.name for p in files if "season" in p.parent.name.lower()})
+            seasons = {p.parent.name for p in files if "season" in p.parent.name.lower()}
             parsed_title, parsed_year = _parse_title_year(entry.name)
             title = parsed_title or entry.name
             year = parsed_year
@@ -528,9 +608,11 @@ def build_snapshot(
             present_eps: set[str] = set()
             ep_map: dict[int, list[int]] = {}
             ep_path_map: dict[tuple[int, int], str] = {}
+            untagged_count = 0
             for f in files:
                 ep_match = _EPISODE_TAG_RE.search(f.name)
                 if not ep_match:
+                    untagged_count += 1
                     continue
                 s_num, e_num = int(ep_match.group(1)), int(ep_match.group(2))
                 present_eps.add(f"s{s_num:02d}e{e_num:02d}")
@@ -541,39 +623,139 @@ def build_snapshot(
             for s_num in ep_map:
                 ep_map[s_num].sort()
 
-            missing = sorted(monitored_eps - present_eps) if monitored_eps else []
             hashes, _ = _hashes_under(_norm_path(entry))
             tmdb_id = int(monitored_row["tmdb_id"]) if monitored_row else manual_tmdb
             cached_poster = (
                 (str(manual["poster"]) if manual and manual.get("poster") else None)
                 or resolver.peek_cached("tv", title, year, tmdb_id)
             )
-            show_item: dict[str, Any] = {
-                "name": entry.name,
-                "title": title,
-                "year": year,
-                "path": str(entry),
-                "seasons_count": len(seasons) if seasons else (1 if files else 0),
-                "episodes_count": len(files),
-                "monitored_count": len(monitored_eps),
-                "missing": missing,
-                "monitored": monitored_row is not None,
-                "monitored_id": int(monitored_row["id"]) if monitored_row else None,
-                "tmdb_id": tmdb_id,
-                "seeding": bool(hashes & live_keys),
-                "poster": cached_poster or _poster_route("tv", entry.name),
-            }
-            shows.append(show_item)
-            show_infohashes[entry.name] = hashes
-            for norm_key in {normalize_title(title), normalize_title(parsed_title)}:
+            item_norms = {k for k in (normalize_title(title), normalize_title(parsed_title)) if k}
+
+            # Deduplicate same TV show across folders (e.g. `Show` + `Show (2008)`):
+            # union episodes so one folder never hides episodes present in its sibling folder.
+            matched_accum: dict[str, Any] | None = None
+            for acc in show_accums:
+                acc_item = acc["item"]
+                if tmdb_id is not None and acc_item.get("tmdb_id") == tmdb_id:
+                    matched_accum = acc
+                    break
+                if (acc["norms"] & item_norms) and _years_compatible(acc_item.get("year"), year):
+                    matched_accum = acc
+                    break
+
+            if matched_accum is not None:
+                acc_item = matched_accum["item"]
+                old_name = str(acc_item["name"])
+                matched_accum["seasons"].update(seasons)
+                matched_accum["present_eps"].update(present_eps)
+                matched_accum["monitored_eps"].update(monitored_eps)
+                matched_accum["hashes"].update(hashes)
+                matched_accum["untagged_count"] += untagged_count
+                matched_accum["norms"].update(item_norms)
+                _merge_ep_maps(
+                    matched_accum["ep_map"], matched_accum["ep_paths"], ep_map, ep_path_map
+                )
+                # Prefer the year-tagged folder (or the folder with more files) as canonical.
+                prefer_new = (
+                    (year is not None and acc_item.get("year") is None)
+                    or (
+                        (year is not None) == (acc_item.get("year") is not None)
+                        and len(files) > matched_accum["primary_files"]
+                    )
+                )
+                if prefer_new:
+                    show_infohashes.pop(old_name, None)
+                    acc_item["name"] = entry.name
+                    acc_item["title"] = title
+                    acc_item["path"] = str(entry)
+                    matched_accum["primary_files"] = len(files)
+                if acc_item.get("year") is None and year is not None:
+                    acc_item["year"] = year
+                if acc_item.get("tmdb_id") is None and tmdb_id is not None:
+                    acc_item["tmdb_id"] = tmdb_id
+                if monitored_row is not None and not acc_item.get("monitored"):
+                    acc_item["monitored"] = True
+                    acc_item["monitored_id"] = int(monitored_row["id"])
+                if cached_poster and str(acc_item.get("poster") or "").startswith(
+                    "/api/library/poster"
+                ):
+                    acc_item["poster"] = cached_poster
+                elif prefer_new and str(acc_item.get("poster") or "").startswith(
+                    "/api/library/poster"
+                ):
+                    acc_item["poster"] = cached_poster or _poster_route("tv", entry.name)
+
+                total_ep_count = len(matched_accum["present_eps"]) + matched_accum["untagged_count"]
+                if matched_accum["ep_map"]:
+                    season_count = len(matched_accum["ep_map"])
+                elif matched_accum["seasons"]:
+                    season_count = len(matched_accum["seasons"])
+                else:
+                    season_count = 1 if total_ep_count else 0
+                acc_item["seasons_count"] = season_count
+                acc_item["episodes_count"] = total_ep_count
+                acc_item["monitored_count"] = len(matched_accum["monitored_eps"])
+                acc_item["missing"] = (
+                    sorted(matched_accum["monitored_eps"] - matched_accum["present_eps"])
+                    if matched_accum["monitored_eps"]
+                    else []
+                )
+                acc_item["seeding"] = bool(matched_accum["hashes"] & live_keys)
+                show_infohashes[str(acc_item["name"])] = set(matched_accum["hashes"])
+                target_item = acc_item
+                target_norms = matched_accum["norms"]
+                target_ep_map = matched_accum["ep_map"]
+                target_ep_paths = matched_accum["ep_paths"]
+            else:
+                missing = sorted(monitored_eps - present_eps) if monitored_eps else []
+                show_item: dict[str, Any] = {
+                    "name": entry.name,
+                    "title": title,
+                    "year": year,
+                    "path": str(entry),
+                    "seasons_count": len(seasons) if seasons else (1 if files else 0),
+                    "episodes_count": len(files),
+                    "monitored_count": len(monitored_eps),
+                    "missing": missing,
+                    "monitored": monitored_row is not None,
+                    "monitored_id": int(monitored_row["id"]) if monitored_row else None,
+                    "tmdb_id": tmdb_id,
+                    "seeding": bool(hashes & live_keys),
+                    "poster": cached_poster or _poster_route("tv", entry.name),
+                }
+                shows.append(show_item)
+                show_infohashes[entry.name] = set(hashes)
+                acc = {
+                    "item": show_item,
+                    "seasons": set(seasons),
+                    "present_eps": set(present_eps),
+                    "monitored_eps": set(monitored_eps),
+                    "hashes": set(hashes),
+                    "untagged_count": untagged_count,
+                    "ep_map": {k: list(v) for k, v in ep_map.items()},
+                    "ep_paths": dict(ep_path_map),
+                    "norms": set(item_norms),
+                    "primary_files": len(files),
+                }
+                show_accums.append(acc)
+                target_item = show_item
+                target_norms = acc["norms"]
+                target_ep_map = acc["ep_map"]
+                target_ep_paths = acc["ep_paths"]
+
+            for norm_key in target_norms:
                 if not norm_key:
                     continue
-                show_by_norm.setdefault(norm_key, show_item)
-                if ep_map:
-                    show_episodes_by_norm.setdefault(norm_key, ep_map)
-                    show_episode_paths.setdefault(norm_key, ep_path_map)
-            if tmdb_id is not None:
-                show_by_tmdb[tmdb_id] = show_item
+                show_by_norm[norm_key] = target_item
+                if target_ep_map:
+                    _merge_ep_maps(
+                        show_episodes_by_norm.setdefault(norm_key, {}),
+                        show_episode_paths.setdefault(norm_key, {}),
+                        target_ep_map,
+                        target_ep_paths,
+                    )
+            if target_item.get("tmdb_id") is not None:
+                show_by_tmdb[int(target_item["tmdb_id"])] = target_item
 
     return LibrarySnapshot(
         movies=movies,

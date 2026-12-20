@@ -351,7 +351,11 @@ def import_movie(
     if not files:
         return None
     primary = max(files, key=lambda p: p.stat().st_size)
-    dst = movie_dest(library_root, title, year, primary.suffix.lower())
+    existing = resolve_existing_folder(library_root / "movies", title, year)
+    if existing is not None:
+        dst = existing / f"{existing.name}{primary.suffix.lower()}"
+    else:
+        dst = movie_dest(library_root, title, year, primary.suffix.lower())
     final = import_file(primary, dst, mode=mode, overwrite=overwrite)
     if content.is_dir():
         import_subtitles(content, final)
@@ -379,10 +383,24 @@ def import_episode(
     if not files:
         return None
     primary = max(files, key=lambda p: p.stat().st_size)
-    dst = episode_dest(
-        library_root, series.title, series.year, season, episode, episode_title,
-        primary.suffix.lower(),
-    )
+    existing = resolve_existing_folder(library_root / "tv-shows", series.title, series.year)
+    if existing is not None:
+        existing_title = folder_title(existing.name)
+        existing_year = folder_year(existing.name)
+        dst = episode_dest(
+            library_root,
+            existing_title,
+            existing_year,
+            season,
+            episode,
+            episode_title,
+            primary.suffix.lower(),
+        )
+    else:
+        dst = episode_dest(
+            library_root, series.title, series.year, season, episode, episode_title,
+            primary.suffix.lower(),
+        )
     final = import_file(primary, dst, mode=mode, overwrite=overwrite)
     if content.is_dir():
         import_subtitles(
@@ -518,10 +536,77 @@ def is_clean_folder_name(name: str) -> bool:
     return bool(_YEAR_FOLDER_RE.match(str(name).strip()))
 
 
+_SITE_PREFIX_RE = re.compile(
+    r"^\s*(?:www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+\s*[-–—:|]+\s*)",
+    re.I,
+)
+_EP_TAG_FALLBACK_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,2})")
+
+
 def folder_title(name: str) -> str:
     """The title part of a clean folder name (`Show (2025)` -> `Show`)."""
     m = _YEAR_FOLDER_RE.match(str(name).strip())
     return (m.group("title") if m else str(name)).strip()
+
+
+def folder_year(name: str) -> int | None:
+    """The year part of a clean folder name (`Show (2025)` -> `2025`, else `None`)."""
+    m = _YEAR_FOLDER_RE.match(str(name).strip())
+    return int(m.group("year")) if m else None
+
+
+def _norm_title_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(title or "").lower()).strip()
+
+
+def _years_compatible(year_a: int | None, year_b: int | None) -> bool:
+    return year_a is None or year_b is None or int(year_a) == int(year_b)
+
+
+def resolve_existing_folder(
+    parent_dir: Path, title: str, year: int | None
+) -> Path | None:
+    """Return an existing clean folder in `parent_dir` for the same title/year.
+
+    Prevents creating a duplicate `<Title>` next to `<Title> (<Year>)` (or vice
+    versa) when one download carries a release year and another does not.
+    Distinct explicit years (e.g. `Dune (1984)` vs `Dune (2021)`) never match.
+    """
+    if not parent_dir.is_dir():
+        return None
+    wanted = _norm_title_key(title)
+    if not wanted:
+        return None
+    matches: list[Path] = []
+    try:
+        candidates = sorted(parent_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for cand in candidates:
+        if not cand.is_dir() or cand.name.startswith("."):
+            continue
+        if looks_like_raw_release(cand.name):
+            continue
+        if _norm_title_key(folder_title(cand.name)) != wanted:
+            continue
+        cand_year = folder_year(cand.name)
+        if not _years_compatible(cand_year, year):
+            continue
+        matches.append(cand)
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    # Prefer exact year match, then any year-tagged folder, then more media files.
+    matches.sort(
+        key=lambda p: (
+            0 if (year is not None and folder_year(p.name) == int(year)) else 1,
+            0 if folder_year(p.name) is not None else 1,
+            -len(media_files(p)),
+            p.name.lower(),
+        )
+    )
+    return matches[0]
 
 
 def looks_like_raw_release(name: str) -> bool:
@@ -536,7 +621,8 @@ def looks_like_raw_release(name: str) -> bool:
 
 def parse_raw_release_name(name: str) -> tuple[str, int | None]:
     """Best-effort `(title, year)` for a raw release folder name."""
-    n = re.sub(r"\s+", " ", _BRACKETS_RE.sub(" ", str(name))).strip()
+    cleaned = _SITE_PREFIX_RE.sub("", str(name).replace("+", " "))
+    n = re.sub(r"\s+", " ", _BRACKETS_RE.sub(" ", cleaned)).strip()
     year: int | None = None
     m = re.search(r"\b((?:19|20)\d{2})\b", n)
     if m:
@@ -587,20 +673,25 @@ def _carry_subtitles(raw_dir: Path, media_dst: Path) -> int:
 
 
 def _clean_folder_match(title: str, year: int | None, folders: list[Path]) -> Path | None:
-    safe = sanitize_name(title).lower()
-    if year:
-        target = f"{safe} ({year})"
-        for folder in folders:
-            if folder.name.lower() == target:
-                return folder
+    wanted = _norm_title_key(title)
+    if not wanted:
         return None
-    for folder in folders:
-        if folder_title(folder.name).lower() == safe:
-            return folder
-    for folder in folders:
-        if folder.name.lower().startswith(f"{safe} ("):
-            return folder
-    return None
+    matches = [
+        folder
+        for folder in folders
+        if _norm_title_key(folder_title(folder.name)) == wanted
+        and _years_compatible(folder_year(folder.name), year)
+    ]
+    if not matches:
+        return None
+    matches.sort(
+        key=lambda p: (
+            0 if (year is not None and folder_year(p.name) == int(year)) else 1,
+            0 if folder_year(p.name) is not None else 1,
+            p.name.lower(),
+        )
+    )
+    return matches[0]
 
 
 def _verify_clean_movie(target: Path, raw: Path, *, mode: str) -> None:
@@ -627,6 +718,13 @@ def _episode_tags(media: Path, raw_dir: Path) -> tuple[int | None, int | None]:
     episode = parsed.get("episode")
     season = int(season) if isinstance(season, int) else None
     episode = int(episode) if isinstance(episode, int) else None
+    if season is None or episode is None:
+        m_ep = _EP_TAG_FALLBACK_RE.search(media.name)
+        if m_ep:
+            if season is None:
+                season = int(m_ep.group(1))
+            if episode is None:
+                episode = int(m_ep.group(2))
     if season is None:
         m = re.search(r"(?:^|[^a-z])[Ss](\d{1,2})(?:[^0-9]|$)", raw_dir.name)
         if m:
@@ -648,8 +746,10 @@ def _import_missing_episodes(raw: Path, show: Path, library_root: Path, *, mode:
             unplaced += 1
             continue
         season_dir = show / f"Season {season:02d}"
-        if find_episode_file(season_dir, season, episode) is not None:
-            # already in the library: the raw copy is redundant
+        existing_ep = find_episode_file(season_dir, season, episode)
+        if existing_ep is not None:
+            # already in the library: keep any missing subtitles, drop redundant video copy
+            import_subtitles(raw, existing_ep, only=_episode_sub_filter(raw, season, episode))
             delete_path(media)
             continue
         season_dir.mkdir(parents=True, exist_ok=True)
@@ -663,16 +763,160 @@ def _import_missing_episodes(raw: Path, show: Path, library_root: Path, *, mode:
     return unplaced
 
 
-def cleanup_duplicate_folders(library_root: Path, *, mode: str = "move") -> int:
-    """Collapse raw release folders into one clean folder per title (R2.3).
+def _pick_canonical_folder(candidates: list[Path]) -> Path:
+    """Choose the surviving folder among duplicates: prefer year-tagged, then more media."""
+    return min(
+        candidates,
+        key=lambda p: (
+            0 if folder_year(p.name) is not None else 1,
+            -len(media_files(p)),
+            p.name.lower(),
+        ),
+    )
 
-    Raw torrent folders left next to their imported `<Title> (<Year>)` twins are
-    verified (media and subtitles imported first) and then deleted, so the
-    library holds a single copy per movie/episode. Returns folders removed.
-    """
+
+def _merge_duplicate_clean_tv_folders(
+    tv: Path, library_root: Path, *, mode: str
+) -> list[tuple[Path, Path]]:
+    """Collapse duplicate clean TV show folders (e.g. `Show` + `Show (2008)` -> `Show (2008)`)."""
+    if not tv.is_dir():
+        return []
+    clean = [
+        p
+        for p in sorted(tv.iterdir())
+        if p.is_dir() and not p.name.startswith(".") and not looks_like_raw_release(p.name)
+    ]
+    by_norm: dict[str, list[Path]] = {}
+    for folder in clean:
+        key = _norm_title_key(folder_title(folder.name))
+        if key:
+            by_norm.setdefault(key, []).append(folder)
+
+    merges: list[tuple[Path, Path]] = []
+    for folders in by_norm.values():
+        if len(folders) < 2:
+            continue
+        by_year: dict[int, list[Path]] = {}
+        no_year: list[Path] = []
+        for folder in folders:
+            yr = folder_year(folder.name)
+            if yr is not None:
+                by_year.setdefault(yr, []).append(folder)
+            else:
+                no_year.append(folder)
+
+        # 1. Collapse duplicates sharing the exact same explicit year.
+        year_winners: list[Path] = []
+        for yr_folders in by_year.values():
+            winner = _pick_canonical_folder(yr_folders)
+            year_winners.append(winner)
+            for loser in yr_folders:
+                if loser == winner:
+                    continue
+                unplaced = _import_missing_episodes(loser, winner, library_root, mode=mode)
+                if unplaced == 0 and delete_path(loser):
+                    merges.append((loser, winner))
+
+        # 2. Collapse yearless folders into the single year-bearing folder (or each other).
+        if no_year:
+            if len(year_winners) == 1:
+                winner = year_winners[0]
+                for loser in no_year:
+                    unplaced = _import_missing_episodes(loser, winner, library_root, mode=mode)
+                    if unplaced == 0 and delete_path(loser):
+                        merges.append((loser, winner))
+            elif len(year_winners) == 0 and len(no_year) > 1:
+                winner = _pick_canonical_folder(no_year)
+                for loser in no_year:
+                    if loser == winner:
+                        continue
+                    unplaced = _import_missing_episodes(loser, winner, library_root, mode=mode)
+                    if unplaced == 0 and delete_path(loser):
+                        merges.append((loser, winner))
+    return merges
+
+
+def _merge_duplicate_clean_movie_folders(
+    movies: Path, library_root: Path, *, mode: str
+) -> list[tuple[Path, Path]]:
+    """Collapse duplicate clean movie folders while keeping distinct release years separate."""
+    if not movies.is_dir():
+        return []
+    clean = [
+        p
+        for p in sorted(movies.iterdir())
+        if p.is_dir() and not p.name.startswith(".") and not looks_like_raw_release(p.name)
+    ]
+    by_norm: dict[str, list[Path]] = {}
+    for folder in clean:
+        key = _norm_title_key(folder_title(folder.name))
+        if key:
+            by_norm.setdefault(key, []).append(folder)
+
+    merges: list[tuple[Path, Path]] = []
+    for folders in by_norm.values():
+        if len(folders) < 2:
+            continue
+        by_year: dict[int, list[Path]] = {}
+        no_year: list[Path] = []
+        for folder in folders:
+            yr = folder_year(folder.name)
+            if yr is not None:
+                by_year.setdefault(yr, []).append(folder)
+            else:
+                no_year.append(folder)
+
+        year_winners: list[Path] = []
+        for yr_folders in by_year.values():
+            winner = _pick_canonical_folder(yr_folders)
+            year_winners.append(winner)
+            for loser in yr_folders:
+                if loser == winner:
+                    continue
+                _verify_clean_movie(winner, loser, mode=mode)
+                if media_files(winner) and delete_path(loser):
+                    merges.append((loser, winner))
+
+        if no_year:
+            if len(year_winners) == 1:
+                winner = year_winners[0]
+                for loser in no_year:
+                    _verify_clean_movie(winner, loser, mode=mode)
+                    if media_files(winner) and delete_path(loser):
+                        merges.append((loser, winner))
+            elif len(year_winners) == 0 and len(no_year) > 1:
+                winner = _pick_canonical_folder(no_year)
+                for loser in no_year:
+                    if loser == winner:
+                        continue
+                    _verify_clean_movie(winner, loser, mode=mode)
+                    if media_files(winner) and delete_path(loser):
+                        merges.append((loser, winner))
+    return merges
+
+
+def cleanup_duplicate_folders_with_merges(
+    library_root: Path, *, mode: str = "move"
+) -> tuple[int, list[tuple[Path, Path]]]:
+    """Collapse raw and duplicate clean folders, returning `(removed_count, merges)`."""
     root = Path(library_root)
     removed = _cleanup_movie_folders(root / "movies", root, mode=mode)
     removed += _cleanup_tv_folders(root / "tv-shows", root, mode=mode)
+    merges = _merge_duplicate_clean_movie_folders(root / "movies", root, mode=mode)
+    merges += _merge_duplicate_clean_tv_folders(root / "tv-shows", root, mode=mode)
+    removed += len(merges)
+    return removed, merges
+
+
+def cleanup_duplicate_folders(library_root: Path, *, mode: str = "move") -> int:
+    """Collapse raw release folders and duplicate clean folders into one folder per title (R2.3).
+
+    Raw torrent folders left next to their imported `<Title> (<Year>)` twins,
+    and duplicate clean folders like `<Show>` beside `<Show> (<Year>)`, are
+    verified (media and subtitles imported first) and then deleted, so the
+    library holds a single folder per movie/show. Returns folders removed.
+    """
+    removed, _merges = cleanup_duplicate_folders_with_merges(library_root, mode=mode)
     return removed
 
 

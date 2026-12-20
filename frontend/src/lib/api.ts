@@ -231,6 +231,16 @@ export interface QueueItem {
   eta: number;
   total_size: number;
   media_type?: string | null;
+  group_title?: string | null;
+  group_key?: string | null;
+  year?: number | null;
+  season?: number | null;
+  episode?: number | null;
+  imdb_id?: string | null;
+  tmdb_id?: number | null;
+  created_at?: number | null;
+  seeds?: number | null;
+  uploaded?: number | null;
 }
 
 export interface MusicQueueRow {

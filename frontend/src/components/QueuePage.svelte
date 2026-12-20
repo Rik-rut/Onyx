@@ -7,6 +7,8 @@
      Open in Library links; daemon-only controls never appear on music. -->
 <script lang="ts">
   import { api, ApiError, formatBytes, formatEta, formatSpeed } from '../lib/api';
+  import { episodeLabel, groupTorrents } from '../lib/queue-groups';
+  import type { TorrentGroup } from '../lib/queue-groups';
   import { navigate, pathFor } from '../lib/router.svelte';
   import {
     backendDown,
@@ -45,14 +47,97 @@
   ];
 
   let activeFilter = $state<FilterKey>('all');
+  let queueSearch = $state('');
+  let collapsedGroups = $state<Record<string, boolean>>({});
+  let groupActionBusy = $state<string | null>(null);
   let magnet = $state('');
   let importing = $state(false);
   let addingMagnet = $state(false);
 
   const rows = $derived(torrents().map((item) => item as QueueRow));
-  const visibleRows = $derived(
+  const statusRows = $derived(
     activeFilter === 'all' ? rows : rows.filter((row) => statusGroup(row) === activeFilter),
   );
+  const visibleRows = $derived.by(() => {
+    const needle = queueSearch.trim().toLowerCase();
+    if (!needle) return statusRows;
+    return statusRows.filter(
+      (row) =>
+        row.name.toLowerCase().includes(needle) ||
+        (row.group_title ?? '').toLowerCase().includes(needle),
+    );
+  });
+  const torrentGroups = $derived(groupTorrents(visibleRows));
+  const allGroupsExpanded = $derived(
+    torrentGroups.length > 0 && torrentGroups.every((group) => !collapsedGroups[group.key]),
+  );
+
+  function toggleAllGroups(): void {
+    const shouldCollapse = allGroupsExpanded;
+    const next: Record<string, boolean> = {};
+    for (const group of torrentGroups) {
+      if (shouldCollapse) next[group.key] = true;
+    }
+    collapsedGroups = next;
+  }
+
+  function onGroupToggle(key: string, event: Event): void {
+    const details = event.currentTarget as HTMLDetailsElement;
+    if (details.open) {
+      if (collapsedGroups[key]) {
+        const next = { ...collapsedGroups };
+        delete next[key];
+        collapsedGroups = next;
+      }
+    } else if (!collapsedGroups[key]) {
+      collapsedGroups = { ...collapsedGroups, [key]: true };
+    }
+  }
+
+  function groupLink(group: TorrentGroup<QueueRow>): string | null {
+    if (group.imdbId) return pathFor('movie', { imdbId: group.imdbId });
+    if (group.tmdbId != null) return pathFor('tvshow', { showId: String(group.tmdbId) });
+    return null;
+  }
+
+  function openGroupTarget(group: TorrentGroup<QueueRow>, event: MouseEvent): void {
+    const href = groupLink(group);
+    if (!href) return;
+    event.preventDefault();
+    event.stopPropagation();
+    navigate(href);
+  }
+
+  async function actOnGroup(
+    group: TorrentGroup<QueueRow>,
+    action: 'pause' | 'resume',
+    event: MouseEvent,
+  ): Promise<void> {
+    event.preventDefault();
+    event.stopPropagation();
+    if (groupActionBusy !== null) return;
+    const targets =
+      action === 'resume'
+        ? group.rows.filter((row) => statusGroup(row) === 'paused')
+        : group.rows.filter((row) => statusGroup(row) !== 'paused');
+    if (targets.length === 0) return;
+    groupActionBusy = `${group.key}:${action}`;
+    try {
+      await Promise.all(targets.map((row) => api.queueAction(row.id, action)));
+      await refreshFromRest();
+      pushToast({
+        message: `${action === 'resume' ? 'Resumed' : 'Paused'} ${targets.length} item${targets.length === 1 ? '' : 's'} for ${group.title}`,
+        kind: 'info',
+      });
+    } catch (failure) {
+      pushToast({
+        message: `Group ${action} failed: ${failure instanceof ApiError ? failure.detail : String(failure)}`,
+        kind: 'error',
+      });
+    } finally {
+      groupActionBusy = null;
+    }
+  }
   // The music group is a second data source on the same page: its rows
   // bypass the status pills, because a track is neither active, seeding nor
   // paused in the daemon's sense.
@@ -621,7 +706,7 @@
     </button>
   </div>
 
-  <!-- Status Filter Pills -->
+  <!-- Status Filter Pills + Queue Search + Expand/Collapse -->
   <div class="flex flex-wrap items-center gap-2" role="group" aria-label="Filter torrents by status" data-testid="queue-filter-pills">
     {#each FILTERS as filter}
       {@const active = activeFilter === filter.key}
@@ -637,100 +722,244 @@
         onclick={() => (activeFilter = filter.key)}
       >{filter.label}</button>
     {/each}
+    <div class="relative w-full sm:w-52 sm:ml-2">
+      <input
+        class="w-full rounded-full px-3.5 py-1.5 bg-onyx-surface border border-onyx-border text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+        type="search"
+        placeholder="Filter by show or movie…"
+        aria-label="Filter queue by title"
+        data-testid="queue-search-input"
+        bind:value={queueSearch}
+      />
+    </div>
+    {#if torrentGroups.length > 1}
+      <button
+        class="rounded-full px-3 py-1.5 text-xs font-semibold border border-onyx-border bg-onyx-surface hover:border-slate-500 text-slate-300 hover:text-white transition-colors cursor-pointer"
+        type="button"
+        data-testid="queue-toggle-all"
+        aria-expanded={allGroupsExpanded}
+        onclick={toggleAllGroups}
+      >{allGroupsExpanded ? 'Collapse all' : 'Expand all'}</button>
+    {/if}
     <span class="ml-auto text-xs text-slate-500 font-mono">
       {counts.active} active · {counts.seeding} seeding · {counts.paused} paused
     </span>
   </div>
 
-  <!-- Torrent Rows -->
+  <!-- Torrent Groups (organized per show / movie) -->
   <div class="flex flex-col gap-3" data-testid="queue-list" aria-live="polite">
-    {#each visibleRows as row (String(row.id))}
-      {@const clamped = Math.min(100, Math.max(0, row.progress))}
-      <div
-        class="rounded-2xl p-4 sm:p-5 bg-onyx-surface hover:bg-onyx-raised/45 border border-onyx-border/80 hover:border-slate-600 transition-colors cursor-pointer space-y-3"
-        data-testid="queue-row"
-        data-id={String(row.id)}
-        data-group={statusGroup(row)}
-        role="button"
-        tabindex="0"
-        onclick={() => openMatch(row)}
-        onkeydown={onRowKey(row)}
+    {#each torrentGroups as group (group.key)}
+      {@const isOpen = !collapsedGroups[group.key]}
+      {@const href = groupLink(group)}
+      {@const typeLabel = group.mediaType === 'tv' ? 'TV' : group.mediaType === 'movie' ? 'Movie' : 'Torrent'}
+      {@const typeTone =
+        group.mediaType === 'tv'
+          ? 'bg-indigo-500/15 border-indigo-400/35 text-indigo-300'
+          : group.mediaType === 'movie'
+            ? 'bg-sky-500/15 border-sky-400/35 text-sky-300'
+            : 'bg-onyx-raised border-onyx-border text-slate-300'}
+      {@const barFill =
+        group.activeCount > 0
+          ? 'bg-indigo-500'
+          : group.pausedCount > 0 && group.seedingCount === 0
+            ? 'bg-amber-500'
+            : 'bg-emerald-500'}
+      <details
+        class="rounded-2xl bg-onyx-surface border border-onyx-border/80 shadow-md shadow-black/30 overflow-hidden"
+        data-testid="queue-group"
+        data-group-key={group.key}
+        data-media-type={group.mediaType}
+        data-count={group.rows.length}
+        open={isOpen}
+        ontoggle={(event) => onGroupToggle(group.key, event)}
       >
-        <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div class="flex items-center gap-2.5 min-w-0 flex-1">
-            <span class="w-2.5 h-2.5 rounded-full shrink-0 {groupDotTone(row)}" aria-hidden="true"></span>
-            <a
-              class="text-sm sm:text-base font-semibold text-white hover:text-indigo-300 truncate transition-colors"
-              href={rowLink(row)}
-              data-testid="queue-name"
-              onclick={onNameClick(row)}
-            >{row.name}</a>
-          </div>
+        <summary
+          class="list-none px-4 sm:px-5 py-3.5 bg-onyx-obsidian/55 hover:bg-onyx-raised/50 transition-colors cursor-pointer select-none flex flex-wrap items-center gap-3 [&::-webkit-details-marker]:hidden"
+          data-testid="queue-group-summary"
+        >
+          <svg
+            aria-hidden="true"
+            class="w-4 h-4 text-slate-400 shrink-0 transition-transform duration-150 {isOpen ? 'rotate-90' : ''}"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            viewBox="0 0 24 24"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
+          </svg>
 
-          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-            <button
-              class="w-8 h-8 rounded-lg bg-onyx-obsidian hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
-              type="button"
-              title="Increase priority"
-              data-testid="priority-up"
-              onclick={stopThen(() => void actOn(row, 'priority/up'))}
-            >↑</button>
-            <button
-              class="w-8 h-8 rounded-lg bg-onyx-obsidian hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
-              type="button"
-              title="Decrease priority"
-              data-testid="priority-down"
-              onclick={stopThen(() => void actOn(row, 'priority/down'))}
-            >↓</button>
-            {#if statusGroup(row) === 'paused'}
-              <button
-                class="rounded-lg px-3 py-1.5 bg-emerald-500/15 hover:bg-emerald-600 border border-emerald-500/35 text-emerald-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer"
-                type="button"
-                data-testid="queue-resume"
-                onclick={stopThen(() => void actOn(row, 'resume'))}
-              >Resume</button>
-            {:else}
-              <button
-                class="rounded-lg px-3 py-1.5 bg-amber-500/15 hover:bg-amber-600 border border-amber-500/35 text-amber-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer"
-                type="button"
-                data-testid="queue-pause"
-                onclick={stopThen(() => void actOn(row, 'pause'))}
-              >Pause</button>
-            {/if}
-            <button
-              class="rounded-lg px-3 py-1.5 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer"
-              type="button"
-              data-testid="delete-torrent"
-              onclick={stopThen(() => void deleteTorrent(row))}
-            >Cancel + delete</button>
-          </div>
-        </div>
-
-        <!-- Visible Progress Bar -->
-        <div class="flex items-center gap-3">
-          <div class="flex-1 h-2 rounded-full bg-onyx-obsidian overflow-hidden border border-onyx-border/60" data-testid="queue-progress-track">
-            <div
-              class="block h-full rounded-full transition-[width] duration-300 {barTone(row)}"
-              style={`width: ${clamped}%`}
-              data-testid="progress_percent"
-              data-progress={row.progress}
-            ></div>
-          </div>
-          <span class="w-12 text-right text-xs font-mono font-semibold text-slate-300 tabular-nums">
-            {clamped}%
+          <span class="rounded-md border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider shrink-0 {typeTone}">
+            {typeLabel}
           </span>
-        </div>
 
-        <!-- Transfer Stats Strip -->
-        <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs font-mono text-slate-400">
-          <span>Size <strong class="text-slate-200 font-medium" data-testid="queue-size">{formatBytes(row.total_size)}</strong></span>
-          <span>Speed <strong class="text-indigo-300 font-medium" data-testid="queue-download-rate">{formatSpeed(row.rate_download)}</strong></span>
-          <span>Transferred <strong class="text-slate-200 font-medium" data-testid="queue-uploaded">{formatBytes(Number(row.uploaded ?? (row.progress / 100) * row.total_size))}</strong></span>
-          <span>ETA <strong class="text-slate-200 font-medium" data-testid="queue-eta">{formatEta(row.eta)}</strong></span>
-          <span>Seeds <strong class="text-emerald-400 font-medium" data-testid="queue-seeds">{row.seeds ?? 0}</strong></span>
-          <span class="ml-auto text-slate-500" data-testid="queue-added">{addedLabel(row.created_at)}</span>
+          <div class="min-w-0 flex-1 flex flex-wrap items-center gap-2">
+            {#if href}
+              <a
+                class="text-sm sm:text-base font-bold text-white hover:text-indigo-300 truncate transition-colors"
+                href={href}
+                data-testid="queue-group-title"
+                onclick={(event) => openGroupTarget(group, event)}
+              >{group.title}</a>
+            {:else}
+              <span class="text-sm sm:text-base font-bold text-white truncate" data-testid="queue-group-title">
+                {group.title}
+              </span>
+            {/if}
+            {#if group.year}
+              <span class="text-xs font-mono text-slate-400">({group.year})</span>
+            {/if}
+            <span
+              class="rounded-full bg-onyx-raised border border-onyx-border px-2 py-0.5 text-[11px] font-mono text-slate-300"
+              data-testid="queue-group-count"
+            >
+              {group.rows.length} {group.rows.length === 1 ? 'item' : 'items'}
+            </span>
+            <span class="text-[11px] font-mono text-slate-400 hidden sm:inline">
+              {[
+                group.activeCount > 0 ? `${group.activeCount} active` : '',
+                group.seedingCount > 0 ? `${group.seedingCount} seeding` : '',
+                group.pausedCount > 0 ? `${group.pausedCount} paused` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          </div>
+
+          <div class="flex items-center gap-3 shrink-0 ml-auto">
+            {#if group.downloadRate > 0}
+              <span class="text-xs font-mono text-indigo-300 font-semibold">
+                ↓ {formatSpeed(group.downloadRate)}
+              </span>
+            {/if}
+            <div class="hidden sm:flex items-center gap-2 w-28">
+              <div class="flex-1 h-1.5 rounded-full bg-onyx-obsidian overflow-hidden border border-onyx-border/60">
+                <div class="block h-full rounded-full {barFill}" style={`width: ${group.progress}%`}></div>
+              </div>
+              <span class="w-9 text-right text-[11px] font-mono font-semibold text-slate-300 tabular-nums">
+                {group.progress}%
+              </span>
+            </div>
+            {#if group.rows.length > 1}
+              {#if group.pausedCount > 0}
+                <button
+                  class="rounded-lg px-2.5 py-1 bg-emerald-500/15 hover:bg-emerald-600 border border-emerald-500/35 text-emerald-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  type="button"
+                  data-testid="queue-group-resume-all"
+                  disabled={groupActionBusy !== null}
+                  onclick={(event) => void actOnGroup(group, 'resume', event)}
+                >Resume all</button>
+              {/if}
+              {#if group.activeCount + group.seedingCount > 0}
+                <button
+                  class="rounded-lg px-2.5 py-1 bg-amber-500/15 hover:bg-amber-600 border border-amber-500/35 text-amber-300 hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  type="button"
+                  data-testid="queue-group-pause-all"
+                  disabled={groupActionBusy !== null}
+                  onclick={(event) => void actOnGroup(group, 'pause', event)}
+                >Pause all</button>
+              {/if}
+            {/if}
+          </div>
+        </summary>
+
+        <div class="divide-y divide-onyx-border/60 border-t border-onyx-border/70" data-testid="queue-group-rows">
+          {#each group.rows as row (String(row.id))}
+            {@const clamped = Math.min(100, Math.max(0, row.progress))}
+            {@const epTag = group.mediaType === 'tv' ? episodeLabel(row) : null}
+            <div
+              class="px-4 sm:px-5 py-3.5 hover:bg-onyx-raised/45 transition-colors cursor-pointer space-y-2.5"
+              data-testid="queue-row"
+              data-id={String(row.id)}
+              data-group={statusGroup(row)}
+              role="button"
+              tabindex="0"
+              onclick={() => openMatch(row)}
+              onkeydown={onRowKey(row)}
+            >
+              <div class="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+                <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                  <span class="w-2.5 h-2.5 rounded-full shrink-0 {groupDotTone(row)}" aria-hidden="true"></span>
+                  {#if epTag}
+                    <span
+                      class="rounded-md bg-onyx-obsidian border border-onyx-border px-1.5 py-0.5 text-[11px] font-mono font-bold text-indigo-300 shrink-0"
+                      data-testid="queue-episode-tag"
+                    >{epTag}</span>
+                  {/if}
+                  <a
+                    class="text-xs sm:text-sm font-semibold text-white hover:text-indigo-300 truncate transition-colors"
+                    href={rowLink(row)}
+                    data-testid="queue-name"
+                    onclick={onNameClick(row)}
+                  >{row.name}</a>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    class="w-8 h-8 rounded-lg bg-onyx-obsidian hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
+                    type="button"
+                    title="Increase priority"
+                    data-testid="priority-up"
+                    onclick={stopThen(() => void actOn(row, 'priority/up'))}
+                  >↑</button>
+                  <button
+                    class="w-8 h-8 rounded-lg bg-onyx-obsidian hover:bg-slate-700 border border-onyx-border text-slate-300 hover:text-white text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
+                    type="button"
+                    title="Decrease priority"
+                    data-testid="priority-down"
+                    onclick={stopThen(() => void actOn(row, 'priority/down'))}
+                  >↓</button>
+                  {#if statusGroup(row) === 'paused'}
+                    <button
+                      class="rounded-lg px-3 py-1.5 bg-emerald-500/15 hover:bg-emerald-600 border border-emerald-500/35 text-emerald-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer"
+                      type="button"
+                      data-testid="queue-resume"
+                      onclick={stopThen(() => void actOn(row, 'resume'))}
+                    >Resume</button>
+                  {:else}
+                    <button
+                      class="rounded-lg px-3 py-1.5 bg-amber-500/15 hover:bg-amber-600 border border-amber-500/35 text-amber-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer"
+                      type="button"
+                      data-testid="queue-pause"
+                      onclick={stopThen(() => void actOn(row, 'pause'))}
+                    >Pause</button>
+                  {/if}
+                  <button
+                    class="rounded-lg px-3 py-1.5 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/35 text-rose-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer"
+                    type="button"
+                    data-testid="delete-torrent"
+                    onclick={stopThen(() => void deleteTorrent(row))}
+                  >Cancel + delete</button>
+                </div>
+              </div>
+
+              <!-- Visible Progress Bar -->
+              <div class="flex items-center gap-3">
+                <div class="flex-1 h-2 rounded-full bg-onyx-obsidian overflow-hidden border border-onyx-border/60" data-testid="queue-progress-track">
+                  <div
+                    class="block h-full rounded-full transition-[width] duration-300 {barTone(row)}"
+                    style={`width: ${clamped}%`}
+                    data-testid="progress_percent"
+                    data-progress={row.progress}
+                  ></div>
+                </div>
+                <span class="w-12 text-right text-xs font-mono font-semibold text-slate-300 tabular-nums">
+                  {clamped}%
+                </span>
+              </div>
+
+              <!-- Transfer Stats Strip -->
+              <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs font-mono text-slate-400">
+                <span>Size <strong class="text-slate-200 font-medium" data-testid="queue-size">{formatBytes(row.total_size)}</strong></span>
+                <span>Speed <strong class="text-indigo-300 font-medium" data-testid="queue-download-rate">{formatSpeed(row.rate_download)}</strong></span>
+                <span>Transferred <strong class="text-slate-200 font-medium" data-testid="queue-uploaded">{formatBytes(Number(row.uploaded ?? (row.progress / 100) * row.total_size))}</strong></span>
+                <span>ETA <strong class="text-slate-200 font-medium" data-testid="queue-eta">{formatEta(row.eta)}</strong></span>
+                <span>Seeds <strong class="text-emerald-400 font-medium" data-testid="queue-seeds">{row.seeds ?? 0}</strong></span>
+                <span class="ml-auto text-slate-500" data-testid="queue-added">{addedLabel(row.created_at)}</span>
+              </div>
+            </div>
+          {/each}
         </div>
-      </div>
+      </details>
     {:else}
       <!-- In All, music activity leads the page: with zero torrents but a
            music queue alive, the empty-torrent placeholder would push the

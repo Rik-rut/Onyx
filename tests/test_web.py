@@ -1480,3 +1480,110 @@ def test_queue_actions_accept_infohash_string(client: TestClient) -> None:
         m_remove.assert_called_with(hash_str, delete_data=True)
 
 
+def test_download_release_forwards_canonical_display_title_and_year(
+    client: TestClient,
+) -> None:
+    payload = {
+        "indexer": "eztv",
+        "title": "www.UIndex.org - The Mentalist S01E02 2008 1080p WEB-DL",
+        "display_title": "The Mentalist",
+        "infohash": "1" * 40,
+        "magnet": "magnet:?xt=urn:btih:" + "1" * 40,
+        "media_type": "tv",
+        "year": 2008,
+        "season": 1,
+        "episode": 2,
+        "tmdb_id": 116,
+    }
+    with patch(
+        "arr.web.routes.queue.enqueue_release",
+        new_callable=AsyncMock,
+        return_value=(True, "Started downloading"),
+    ) as mock_enq:
+        resp = client.post("/api/queue/download/release", json=payload)
+        assert resp.status_code == 200
+        mock_enq.assert_awaited_once()
+        _, kwargs = mock_enq.call_args
+        assert kwargs["display_title"] == "The Mentalist"
+        assert kwargs["year"] == 2008
+        assert kwargs["tmdb_id"] == 116
+
+
+def test_queue_groups_by_show_sorts_episodes_and_skips_disk_rows(
+    client: TestClient, test_cfg: Config
+) -> None:
+    from arr.pipeline import _db
+
+    db = _db(test_cfg)
+    try:
+        # Synthetic disk- row from library scan must NOT show up in the Download Queue.
+        db.add_download(
+            "disk-1234567890abcdef",
+            media_type="movie",
+            title="Kung Fu Panda",
+            state="imported",
+        )
+        db.add_download(
+            "h_s2e12",
+            media_type="tv",
+            tmdb_id=116,
+            title="The Mentalist",
+            year=2008,
+            season=2,
+            episode=12,
+            state="downloading",
+        )
+        db.add_download(
+            "h_s1e02",
+            media_type="tv",
+            tmdb_id=116,
+            title="The Mentalist",
+            year=2008,
+            season=1,
+            episode=2,
+            state="downloading",
+        )
+    finally:
+        db.close()
+
+    mock_torrents = [
+        {
+            "id": 1,
+            "hashString": "h_s2e12",
+            "name": "www.UIndex.org - The Mentalist S02E12 2008 1080p WEB-DL",
+            "percentDone": 0.5,
+            "status": 4,
+            "rateDownload": 1000,
+            "rateUpload": 0,
+            "eta": 60,
+            "totalSize": 500_000_000,
+        },
+        {
+            "id": 2,
+            "hashString": "h_s1e02",
+            "name": "The+Mentalist+S01E02+2008+1080p+WEB-DL",
+            "percentDone": 0.25,
+            "status": 4,
+            "rateDownload": 2000,
+            "rateUpload": 0,
+            "eta": 90,
+            "totalSize": 400_000_000,
+        },
+    ]
+
+    with patch(
+        "arr.transmission.process.RpcClient.list_torrents",
+        new_callable=AsyncMock,
+        return_value=mock_torrents,
+    ):
+        resp = client.get("/api/queue")
+        assert resp.status_code == 200
+        items = resp.json()
+        assert [it["infohash"] for it in items] == ["h_s1e02", "h_s2e12"]
+        assert all(it["group_title"] == "The Mentalist" for it in items)
+        assert all(it["group_key"] == "tv:tmdb:116" for it in items)
+        assert [it["season"] for it in items] == [1, 2]
+        assert [it["episode"] for it in items] == [2, 12]
+
+
+
