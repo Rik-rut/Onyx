@@ -221,11 +221,45 @@ def _title_relevant(r: Release, q: Query) -> bool:
     return False
 
 
+_ALWAYS_TITLE_VALIDATED_INDEXERS = {"eztv", "tpb", "animetosho", "torrentio"}
+
+
+def _needs_title_check(r: Release, q: Query, cfg: dict) -> bool:
+    """Whether `r` must match `q`'s title to prevent unrelated indexer results."""
+    # A verified IMDb ID match from the indexer is authoritative.
+    if q.imdb_id and r.imdb_id and q.imdb_id.lower() == r.imdb_id.lower():
+        return False
+    # Anime trackers frequently return romanized titles that differ from English
+    # metadata titles, so skip strict English title matching on anime queries.
+    if q.anime and r.indexer in ("nyaa", "animetosho"):
+        return False
+    strict = cfg.get("title_strict_indexers")
+    if strict is None:
+        strict_set = _ALWAYS_TITLE_VALIDATED_INDEXERS | {"yts"}
+    else:
+        strict_set = set(strict)
+    if r.indexer in strict_set:
+        return True
+    # Even when an older config.toml still lists only ["eztv"], never let
+    # fuzzy/fallback results from public trackers sneak into non-anime searches.
+    if not q.anime and r.indexer in _ALWAYS_TITLE_VALIDATED_INDEXERS:
+        return True
+    # Scoped non-anime TV queries (with a season number) must also title-check
+    # Nyaa so anime packs cannot hijack a Western TV show search.
+    if (
+        not q.anime
+        and q.media_type == MediaType.TV
+        and q.season is not None
+        and r.indexer == "nyaa"
+    ):
+        return True
+    return False
+
+
 def hard_filter(r: Release, q: Query, profile: QualityProfile, cfg: dict) -> str | None:
     if _is_bad(r):
         return "bad source/quality (CAM/TS/TC/R5/sample/password)"
-    strict = cfg.get("title_strict_indexers", ["eztv"]) or []
-    if r.indexer in strict and not _title_relevant(r, q):
+    if _needs_title_check(r, q, cfg) and not _title_relevant(r, q):
         return f"title {r.title!r} does not match {q.title or q.text!r}"
     min_seeders = int(cfg.get("min_seeders", profile.min_seeders))
     if r.seeds < min_seeders:
@@ -248,11 +282,15 @@ def hard_filter(r: Release, q: Query, profile: QualityProfile, cfg: dict) -> str
                 return "season pack not offered for a single-episode request"
             if r.season is not None and r.season != q.season:
                 return f"pack season {r.season} != {q.season}"
+            if r.seasons and q.season not in r.seasons:
+                return f"pack seasons {r.seasons} do not cover {q.season}"
         else:
             if r.season is not None and r.season != q.season:
                 return f"season {r.season} != {q.season}"
             if q.episode is not None and r.episode is not None and r.episode != q.episode:
                 return f"episode {r.episode} != {q.episode}"
+            if q.exclude_packs and q.episode is not None and r.episode is None:
+                return f"release has no episode number for requested E{q.episode:02d}"
     if q.media_type == MediaType.TV and q.anime:
         # Anime theatrical films never belong in TV release results
         # (NYAA's category split keeps them out at the source; this is the

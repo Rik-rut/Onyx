@@ -927,8 +927,15 @@ async def enqueue_release(
         db.close()
 
 
+_ANIME_ONLY_INDEXERS = frozenset({"nyaa", "animetosho"})
+
+
 async def _fan_out(q: Query, cfg: Config) -> list[Release]:
     adapters = [a for a in build_adapters(cfg) if a.supports(q.media_type)]
+    if q.media_type == MediaType.TV and not q.anime:
+        # Anime-only trackers (NYAA c=1_2, Anime Tosho) never carry Western TV
+        # shows and can return unrelated anime packs on fuzzy/empty queries.
+        adapters = [a for a in adapters if a.name not in _ANIME_ONLY_INDEXERS]
 
     async def _one(a):
         try:

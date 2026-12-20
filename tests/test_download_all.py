@@ -184,3 +184,53 @@ def test_download_all_size_strategy_and_anime_hints(client: TestClient) -> None:
     assert data["queued"][0]["infohash"] == "sm1"
     assert seen_calls[0]["anime"] is True
     assert seen_calls[0]["alt_title"] == "Sousou no Frieren"
+
+
+def test_download_all_unchecked_packs_sets_exclude_packs_and_skips_packs(
+    client: TestClient,
+) -> None:
+    """When prefer_packs=False on Western TV, episode search must pass exclude_packs=True."""
+    pack = _rel(
+        "Magical Sempai S01 1080p Dual Audio BDRip 10 bits AAC x265-EMBER",
+        "badpack",
+        seeds=50,
+        resolution="1080p",
+        is_pack=True,
+    )
+    seen_calls: list[dict] = []
+
+    async def fake_search(media_type: MediaType, query: str, conf: Config, **kwargs):
+        seen_calls.append({"query": query, **kwargs})
+        q = Query(media_type=media_type, text=query, season=1, episode=3)
+        return [pack], [_scored(pack, res_rank=0)], q
+
+    with (
+        patch("arr.pipeline.ensure_daemon", return_value=None),
+        patch("arr.web.routes.queue.search_candidates", side_effect=fake_search),
+        patch(
+            "arr.web.routes.queue.enqueue_release",
+            new_callable=AsyncMock,
+            return_value=(True, "queued"),
+        ) as mock_enq,
+    ):
+        resp = client.post(
+            "/api/queue/download/all",
+            json={
+                "title": "The Mentalist",
+                "tmdb_id": 116,
+                "year": 2008,
+                "anime": False,
+                "resolution": "1080p",
+                "strategy": "score",
+                "prefer_packs": False,
+                "seasons": [{"season_number": 1, "episodes": [3]}],
+            },
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert seen_calls[0]["exclude_packs"] is True
+    assert body["queued_count"] == 0
+    assert body["not_found"] == [{"season": 1, "episode": 3}]
+    mock_enq.assert_not_awaited()
+

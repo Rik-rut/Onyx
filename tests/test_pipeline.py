@@ -1740,3 +1740,46 @@ def test_search_candidates_leaves_number_match_unset_for_western_shows(tmp_path,
     )
     assert q.anime is False
     assert q.anime_number_match is None
+
+
+def test_fan_out_skips_anime_only_indexers_for_western_tv(tmp_path, monkeypatch):
+    """Western TV queries must not hit NYAA or AnimeTosho; anime queries still do."""
+    from arr.core.models import Query
+
+    cfg = make_cfg(tmp_path)
+    called: list[str] = []
+
+    class FakeAdapter:
+        def __init__(self, name: str):
+            self.name = name
+
+        def supports(self, media_type: MediaType) -> bool:
+            return True
+
+        async def search(self, q: Query) -> list[Release]:
+            called.append(self.name)
+            return []
+
+    monkeypatch.setattr(
+        pipeline,
+        "build_adapters",
+        lambda _cfg: [FakeAdapter(n) for n in ("eztv", "nyaa", "animetosho", "tpb")],
+    )
+
+    asyncio.run(
+        pipeline._fan_out(
+            Query(media_type=MediaType.TV, text="The Mentalist", season=1, episode=3, anime=False),
+            cfg,
+        )
+    )
+    assert called == ["eztv", "tpb"]
+
+    called.clear()
+    asyncio.run(
+        pipeline._fan_out(
+            Query(media_type=MediaType.TV, text="Frieren", season=1, episode=3, anime=True),
+            cfg,
+        )
+    )
+    assert called == ["eztv", "nyaa", "animetosho", "tpb"]
+

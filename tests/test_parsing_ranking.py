@@ -475,3 +475,40 @@ def test_western_gate_outcomes_unchanged():
     # A movie-typed name is not rejected for being a movie on a Western query.
     movie_like = mk("Inception.2010.1080p.BluRay.x265", media_type=MediaType.TV)
     assert _ranked(movie_like, q).rejected is None
+
+
+def test_unrelated_anime_pack_rejected_for_western_tv_even_with_legacy_config():
+    """Magical Sempai S01 must never match The Mentalist S01E03 on any real indexer."""
+    q = Query(
+        media_type=MediaType.TV,
+        text="The Mentalist",
+        title="The Mentalist",
+        season=1,
+        episode=3,
+        anime=False,
+    )
+    legacy_cfg = {"min_seeders": 1, "title_strict_indexers": ["eztv"]}
+    for indexer in ("tpb", "nyaa", "animetosho", "eztv", "torrentio"):
+        r = mk(
+            "Magical Sempai S01 1080p Dual Audio BDRip 10 bits AAC x265-EMBER",
+            media_type=MediaType.TV,
+            indexer=indexer,
+        )
+        s = rank([r], q, QualityProfile(), legacy_cfg)[0]
+        assert s.rejected is not None and "does not match" in s.rejected
+
+
+def test_single_episode_exclude_packs_rejects_unnumbered_release():
+    q = Query(
+        media_type=MediaType.TV,
+        text="The Mentalist",
+        title="The Mentalist",
+        season=1,
+        episode=3,
+        exclude_packs=True,
+        anime=False,
+    )
+    r = mk("The.Mentalist.1080p.WEB-DL.x264", media_type=MediaType.TV, indexer="tpb")
+    s = rank([r], q, QualityProfile(), {"min_seeders": 1})[0]
+    assert s.rejected is not None and "episode" in s.rejected
+

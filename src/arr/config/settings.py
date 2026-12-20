@@ -74,6 +74,7 @@ DEFAULTS: dict = {
     },
     "tpb_base_url": "https://thepiratebay.org",
     "torrentio_base_url": "http://localhost:8085",
+    "title_strict_indexers": ["eztv", "tpb", "animetosho", "torrentio", "yts"],
     "enabled_indexers": ["yts", "eztv", "nyaa", "animetosho", "tpb", "torrentio"],
     "indexer_priority": ["yts", "eztv", "nyaa", "animetosho", "tpb", "torrentio"],
     "max_download_speed_kbps": 0,
@@ -168,8 +169,8 @@ monitor_lookahead_days = 7
 unmonitor_ended_series = false
 
 # Indexers whose search results are title-validated (they may return
-# unrelated latest torrents when a query does not match).
-title_strict_indexers = ["eztv"]
+# unrelated latest or fuzzy-matched torrents when a query does not match).
+title_strict_indexers = ["eztv", "tpb", "animetosho", "torrentio", "yts"]
 # Indexer enablement and priority order.
 enabled_indexers = ["yts", "eztv", "nyaa", "animetosho", "tpb", "torrentio"]
 indexer_priority = ["yts", "eztv", "nyaa", "animetosho", "tpb", "torrentio"]

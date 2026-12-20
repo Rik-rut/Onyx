@@ -944,6 +944,7 @@ def _pick_release(
     resolution: str,
     strategy: str,
     pack_only: bool = False,
+    exclude_packs: bool = False,
 ) -> Release | None:
     """Select the highest-priority release matching resolution & strategy."""
     score_by_hash = {
@@ -960,6 +961,8 @@ def _pick_release(
         if key in rejected_hashes:
             continue
         if pack_only and not rel.is_pack:
+            continue
+        if exclude_packs and rel.is_pack:
             continue
         if not _matches_resolution(rel, resolution):
             continue
@@ -1165,6 +1168,7 @@ async def download_all_with_profile(
                 tmdb_id=body.tmdb_id,
                 title=body.title,
                 season_pack=False,
+                exclude_packs=not body.anime,
                 anime=body.anime,
                 alt_title=body.alt_title,
             )
@@ -1174,6 +1178,7 @@ async def download_all_with_profile(
                 resolution=body.resolution,
                 strategy=body.strategy,
                 pack_only=False,
+                exclude_packs=not body.anime,
             )
             if chosen_ep is not None:
                 ok = await _try_enqueue(
