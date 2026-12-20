@@ -62,11 +62,19 @@ def test_locale_fields_use_en_us_objects() -> None:
 
 
 def test_icon_points_at_the_repo_asset() -> None:
+    import struct
+
     icon = load_compose()["x-casaos"]["icon"]
     assert icon.startswith("https://raw.githubusercontent.com/")
-    assert icon.endswith("/master/assets/onyx.svg")
-    # The asset must exist in the repo (the URL path mirrors it).
-    assert (REPO_ROOT / "assets" / "onyx.svg").is_file()
+    assert icon.endswith("/master/assets/onyx.png")
+    # The raster asset must exist in the repo (valid square PNG for ZimaOS tiles).
+    png_path = REPO_ROOT / "assets" / "onyx.png"
+    assert png_path.is_file()
+    header = png_path.read_bytes()[:24]
+    assert header[:8] == b"\x89PNG\r\n\x1a\n"
+    width, height = struct.unpack(">II", header[16:24])
+    assert width == height and width >= 256
+    # Vector source remains in the repo alongside the raster icon.
     svg = (REPO_ROOT / "assets" / "onyx.svg").read_text(encoding="utf-8")
     assert "#090d16" in svg
     assert "linearGradient" in svg
